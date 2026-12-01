@@ -639,6 +639,47 @@ def test_missing_kw() -> None:
         pipeline("c", a=1)
 
 
+def test_run_checks_kwargs_before_running() -> None:
+    calls = []
+
+    @pipefunc(output_name="y")
+    def f(x):
+        calls.append("f")
+        return x + 1
+
+    @pipefunc(output_name="z")
+    def g(y, b):
+        return y + b
+
+    pipeline = Pipeline([f, g])
+    with pytest.raises(
+        ValueError,
+        match=re.escape("Missing value for argument `b` in `g(...) → z`."),
+    ):
+        pipeline.run("z", kwargs={"x": 1})
+    with pytest.raises(UnusedParametersError, match="Unused keyword arguments: `c`."):
+        pipeline.run("z", kwargs={"x": 1, "b": 2, "c": 3})
+    assert calls == []  # neither mistake let `f` run first
+
+    # A given intermediate output stands in for the inputs it is made from
+    assert pipeline.run("z", kwargs={"y": 2, "b": 3}) == 5
+    with pytest.raises(UnusedParametersError, match="Unused keyword arguments: `x`."):
+        pipeline.run("z", kwargs={"x": 1, "y": 2, "b": 3})
+    assert calls == []
+
+
+def test_run_unused_kwargs_with_cached_result() -> None:
+    @pipefunc(output_name="y", cache=True)
+    def f(x):
+        return x + 1
+
+    pipeline = Pipeline([f], cache_type="simple")
+    assert pipeline.run("y", kwargs={"x": 1}) == 2
+    # The result now comes from the cache, which must not hide the extra argument
+    with pytest.raises(UnusedParametersError, match="Unused keyword arguments: `c`."):
+        pipeline.run("y", kwargs={"x": 1, "c": 3})
+
+
 def test_join_pipelines() -> None:
     def f(a, b):
         return a + b
