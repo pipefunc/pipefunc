@@ -30,6 +30,8 @@ def test_adaptive_run(full_output: bool):
     )
     adaptive.runner.simple(learner_1d, npoints_goal=10)
     assert len(learner_1d.data) == 10
+    inner = learner_1d.learner if full_output else learner_1d
+    assert isinstance(inner, adaptive.Learner1D)
 
     learner_2d = to_adaptive_learner(
         pipeline,
@@ -40,6 +42,8 @@ def test_adaptive_run(full_output: bool):
     )
     adaptive.runner.simple(learner_2d, npoints_goal=10)
     assert len(learner_2d.data) == 10
+    inner = learner_2d.learner if full_output else learner_2d
+    assert isinstance(inner, adaptive.Learner2D)
 
     learner_3d = to_adaptive_learner(
         pipeline,
