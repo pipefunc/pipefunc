@@ -8,6 +8,7 @@ import collections
 import functools
 import hashlib
 import inspect
+import math
 import pickle
 import sys
 import time
@@ -15,15 +16,21 @@ import types
 import warnings
 from contextlib import nullcontext, suppress
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import pairwise, repeat
 from multiprocessing import Manager
+from operator import is_, itemgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import cloudpickle
+import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Iterable
+    from collections.abc import Callable, Collection, Hashable, Iterable
     from multiprocessing.managers import DictProxy, ListProxy, SyncManager
+    from types import ModuleType
 
 
 def compute_function_hash(func: Callable[..., Any]) -> str | None:
@@ -830,14 +837,79 @@ def try_to_hashable(
         return UnhashableError
 
 
-def _hashable_iterable(
-    iterable: Iterable,
-    fallback_to_pickle: bool,
-    *,
-    sort: bool = False,
-) -> tuple:
-    items = sorted(iterable) if sort else iterable
-    return tuple(to_hashable(item, fallback_to_pickle) for item in items)
+_T = TypeVar("_T")
+_ATOMIC_TYPE_IDS = frozenset(map(id, (int, float, complex, str, bytes, bool, type(None))))
+
+
+def _opaque_sort_key(obj: Any) -> tuple[str, int, bytes | str]:
+    cls = type(obj)
+    type_tag = f"{cls.__module__}.{cls.__qualname__}"
+    with suppress(Exception):
+        return type_tag, 0, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    with suppress(Exception):
+        return type_tag, 1, cloudpickle.dumps(obj)
+    with suppress(Exception):
+        return type_tag, 2, repr(obj)
+    return type_tag, 3, ""
+
+
+def _nan_sort_key(value: float) -> tuple[bool, float]:
+    return (True, 0) if math.isnan(value) else (False, value)
+
+
+def _canonical_sort_key(obj: Any) -> tuple:  # noqa: PLR0911
+    if obj is None:
+        return (0,)
+    if isinstance(obj, int):
+        return (1, False, int(obj))
+    if isinstance(obj, float):
+        return (1, *_nan_sort_key(float(obj)))
+    if isinstance(obj, complex):
+        return (2, _nan_sort_key(obj.real), _nan_sort_key(obj.imag))
+    if isinstance(obj, str):
+        return (3, obj)
+    if isinstance(obj, bytes):
+        return (4, obj)
+    if isinstance(obj, tuple):
+        return (5, tuple(map(_canonical_sort_key, obj)))
+    if isinstance(obj, frozenset):
+        return (6, tuple(sorted(map(_canonical_sort_key, obj))))
+    return (7, _opaque_sort_key(obj))
+
+
+def _has_native_order(items: Collection) -> bool:
+    first_type = type(next(iter(items), None))
+    return (first_type is int or first_type is str or first_type is bytes) and all(
+        map(is_, map(type, items), repeat(first_type)),
+    )
+
+
+def _canonical_sort(items: Iterable[_T], key: Callable[[_T], Any] | None = None) -> list[_T]:
+    items = list(items)
+    with suppress(Exception):
+        ordered = sorted(items, key=key)  # type: ignore[type-var, arg-type]
+        keys: list[Any] = ordered if key is None else list(map(key, ordered))
+        # sorted() can succeed for a partial order without actually canonicalizing it.
+        if _has_native_order(keys) or all(a < b or a == b for a, b in pairwise(keys)):
+            return ordered
+    if key is None:
+        return sorted(items, key=_canonical_sort_key)
+    return sorted(items, key=lambda item: _canonical_sort_key(key(item)))
+
+
+def _all_atomic(items: Iterable) -> bool:
+    # Type identity avoids calling an arbitrary metaclass's hash or equality methods.
+    return all(map(_ATOMIC_TYPE_IDS.__contains__, map(id, map(type, items))))
+
+
+def _hashable_iterable(iterable: Iterable, fallback_to_pickle: bool) -> tuple:
+    return tuple(to_hashable(item, fallback_to_pickle) for item in iterable)
+
+
+def _hashable_set(obj: set | frozenset, fallback_to_pickle: bool) -> tuple:
+    if _has_native_order(obj):
+        return tuple(sorted(obj))
+    return _hashable_iterable(_canonical_sort(obj), fallback_to_pickle)
 
 
 def _hashable_mapping(
@@ -846,19 +918,233 @@ def _hashable_mapping(
     *,
     sort: bool = False,
 ) -> tuple:
-    items = sorted(mapping.items()) if sort else mapping.items()
-    return tuple((k, to_hashable(v, fallback_to_pickle)) for k, v in items)
+    items = mapping.items()
+    key = itemgetter(0)
+    if _has_native_order(mapping) and _all_atomic(mapping.values()):
+        return tuple(sorted(items, key=key) if sort else items)
+    ordered = _canonical_sort(items, key=key) if sort else items
+    return tuple(
+        (to_hashable(k, fallback_to_pickle), to_hashable(v, fallback_to_pickle)) for k, v in ordered
+    )
 
 
 # Unique string added to hashable representations to avoid hash collisions
 _HASH_MARKER = "__CONVERTED__"
 
 
+@dataclass(frozen=True, slots=True)
+class _TaggedKey:
+    # A non-sequence prevents NumPy from broadcasting equality against the key.
+    kind: str
+    payload: Any = None
+
+
+_FLOAT_NAN_KEY = _TaggedKey("float.nan")
+_PANDAS_NA_KEY = _TaggedKey("pandas.NA")
+_PANDAS_NAT_KEY = _TaggedKey("pandas.NaT")
+
+
+def _normalize_hashable_tuple(obj: tuple, fallback_to_pickle: bool) -> tuple:
+    if _all_atomic(obj):
+        return obj
+    parts = _hashable_iterable(obj, fallback_to_pickle)
+    if all(map(is_, parts, obj)):
+        return obj
+    if hasattr(obj, "_make"):
+        return obj._make(parts)
+    if type(obj) is tuple:
+        return parts
+    return (_HASH_MARKER, type(obj), parts)
+
+
+def _hashable_tzinfo(tz: Any) -> tuple[str, str, Any]:
+    tz_cls = type(tz)
+    tz_id: Any = getattr(tz, "key", None) or getattr(tz, "zone", None)
+    if tz_id is None:
+        try:
+            hash(tz)
+        except TypeError:
+            tz_id = repr(tz)
+        else:
+            tz_id = tz
+    return tz_cls.__module__, tz_cls.__qualname__, tz_id
+
+
+def _hashable_missing_value(  # noqa: PLR0911
+    item: Any,
+    fallback_to_pickle: bool,
+    pandas: ModuleType | None,
+) -> Any:
+    tp = type(item)
+    if tp is float:
+        return item if item == item else _FLOAT_NAN_KEY  # noqa: PLR0124
+    if id(tp) in _ATOMIC_TYPE_IDS and (tp is not complex or item == item):  # noqa: PLR0124
+        return item
+    if isinstance(item, np.inexact) and np.isnan(item):
+        # Unlike float(), item() retains extra precision for long doubles.
+        components = _nan_sort_key(item.real.item()), _nan_sort_key(item.imag.item())
+        return _TaggedKey("numpy.nan", (tp, item.dtype.str, *components))
+    if isinstance(item, complex) and (math.isnan(item.real) or math.isnan(item.imag)):
+        components = _nan_sort_key(item.real), _nan_sort_key(item.imag)
+        return _TaggedKey("complex.nan", components)
+    if isinstance(item, float) and math.isnan(item):
+        return _FLOAT_NAN_KEY
+    if isinstance(item, np.datetime64 | np.timedelta64) and np.isnat(item):
+        return _TaggedKey("numpy.NaT", (tp, item.dtype.str))
+    if pandas is not None and item is pandas.NaT:
+        return _PANDAS_NAT_KEY
+    if isinstance(item, datetime) and item.tzinfo is not None:
+        return _TaggedKey(
+            "tz_datetime",
+            (tp, item.isoformat(), item.fold, *_hashable_tzinfo(item.tzinfo), item.utcoffset()),
+        )
+    return to_hashable(item, fallback_to_pickle)
+
+
+def _hashable_pandas_array(
+    owner: Any,
+    fallback_to_pickle: bool,
+    pandas: ModuleType,
+) -> tuple[tuple, tuple | bytes]:
+    dtype = owner.dtype
+    dtype_key = _hashable_pandas_dtype(dtype, fallback_to_pickle, pandas)
+    if isinstance(dtype, pandas.DatetimeTZDtype):
+        return dtype_key, owner.array.asi8.tobytes()
+    if isinstance(dtype, pandas.CategoricalDtype):
+        return dtype_key, owner.array.codes.tobytes()
+    convert = _hashable_missing_value
+    if isinstance(dtype, np.dtype) and dtype.kind == "O":
+        # Object cells can retain NumPy scalars, whose equality broadcasts against sequences.
+        convert = functools.partial(_hashable_array_value, tag_scalars=True)
+    values = tuple(convert(item, fallback_to_pickle, pandas) for item in owner.to_list())
+    return dtype_key, values
+
+
+def _hashable_pandas_dtype(dtype: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
+    if isinstance(dtype, np.dtype):
+        return ("np.dtype", _hashable_numpy_dtype(dtype, fallback_to_pickle))
+    if isinstance(dtype, pandas.DatetimeTZDtype):
+        return ("DatetimeTZDtype", dtype.unit, _hashable_tzinfo(dtype.tz))
+    if isinstance(dtype, pandas.CategoricalDtype):
+        return (
+            "CategoricalDtype",
+            _hashable_pandas_index(dtype.categories, fallback_to_pickle, pandas),
+            dtype.ordered,
+        )
+    return type(dtype).__qualname__, repr(dtype)
+
+
+def _hashable_pandas_index(index: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
+    if isinstance(index, pandas.RangeIndex):
+        return (
+            "RangeIndex",
+            _hashable_array_value(index.name, fallback_to_pickle, pandas, tag_scalars=True),
+            index.start,
+            index.stop,
+            index.step,
+        )
+    if isinstance(index, pandas.MultiIndex):
+        return (
+            "MultiIndex",
+            tuple(
+                _hashable_array_value(name, fallback_to_pickle, pandas, tag_scalars=True)
+                for name in index.names
+            ),
+            tuple(
+                _hashable_pandas_index(level, fallback_to_pickle, pandas) for level in index.levels
+            ),
+            tuple(tuple(code.tolist()) for code in index.codes),
+            index.sortorder,
+        )
+    freq = getattr(index, "freq", None)
+    freq_key = to_hashable(freq, fallback_to_pickle)
+    calendar = getattr(freq, "calendar", None)
+    if calendar is not None:
+        # Pandas offsets can omit an explicitly supplied calendar from equality and pickling.
+        freq_key = (freq_key, tuple(calendar.weekmask.tolist()), tuple(calendar.holidays.tolist()))
+    dtype, values = _hashable_pandas_array(index, fallback_to_pickle, pandas)
+    return (
+        type(index).__qualname__,
+        _hashable_array_value(index.name, fallback_to_pickle, pandas, tag_scalars=True),
+        dtype,
+        freq_key,
+        values,
+    )
+
+
+def _hashable_polars_series(series: Any, fallback_to_pickle: bool) -> tuple[str, str, Any]:
+    return series.name, str(series.dtype), to_hashable(series.to_list(), fallback_to_pickle)
+
+
+def _hashable_numpy_metadata(dtype: np.dtype[Any], fallback_to_pickle: bool) -> tuple | None:
+    metadata = to_hashable(dict(dtype.metadata), fallback_to_pickle) if dtype.metadata else None
+    children = None
+    if dtype.subdtype is not None:
+        children = _hashable_numpy_metadata(dtype.subdtype[0], fallback_to_pickle)
+    elif dtype.names is not None:
+        fields = dtype.fields
+        assert fields is not None
+        children = tuple(
+            _hashable_numpy_metadata(fields[name][0], fallback_to_pickle) for name in dtype.names
+        )
+        if not any(children):
+            children = None
+    return (metadata, children) if metadata is not None or children is not None else None
+
+
+def _hashable_numpy_dtype(dtype: np.dtype[Any], fallback_to_pickle: bool) -> str | tuple:
+    if dtype.names is None and dtype.subdtype is None and not dtype.metadata:
+        return dtype.str
+    metadata = _hashable_numpy_metadata(dtype, fallback_to_pickle)
+    return str(dtype) if metadata is None else (str(dtype), metadata)
+
+
+def _hashable_array_value(
+    item: Any,
+    fallback_to_pickle: bool,
+    pandas: ModuleType | None,
+    *,
+    tag_scalars: bool = False,
+) -> Any:
+    tp = type(item)
+    if tp is tuple or tp is list:
+        values = tuple(
+            _hashable_array_value(value, fallback_to_pickle, pandas, tag_scalars=tag_scalars)
+            for value in item
+        )
+        return values if tp is tuple else (_HASH_MARKER, list, values)
+    if tp is np.ndarray:  # Structured subarray fields yield ndarrays from item().
+        parts = _hashable_ndarray_parts(item, fallback_to_pickle, normalize_missing=True)
+        return (_HASH_MARKER, tp, parts)
+    value = _hashable_missing_value(item, fallback_to_pickle, pandas)
+    if tag_scalars and isinstance(value, np.generic):
+        return _TaggedKey("numpy.scalar", (type(value), value))
+    return value
+
+
+def _hashable_ndarray_parts(
+    obj: np.ndarray,
+    fallback_to_pickle: bool,
+    *,
+    normalize_missing: bool = False,
+) -> tuple:
+    unpack = obj.dtype.names is not None or obj.dtype.kind == "V"
+    if unpack or (normalize_missing and obj.dtype.kind in "fcmMO"):
+        pandas = sys.modules.get("pandas")
+        values = (item.item() for item in obj.flat) if unpack else obj.flat
+        items = tuple(_hashable_array_value(item, fallback_to_pickle, pandas) for item in values)
+    elif obj.dtype.hasobject:
+        items = _hashable_iterable(obj.flat, fallback_to_pickle)
+    else:
+        items = tuple(obj.flat)
+    return obj.shape, _hashable_numpy_dtype(obj.dtype, fallback_to_pickle), items
+
+
 def to_hashable(  # noqa: C901, PLR0911, PLR0912
     obj: Any,
     fallback_to_pickle: bool = True,  # noqa: FBT002
 ) -> Any:
-    """Convert any object to a hashable representation if not hashable yet.
+    """Convert an object to a hashable representation for use as a cache key.
 
     Parameters
     ----------
@@ -884,34 +1170,56 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     numpy arrays and pandas Series/DataFrames.
 
     """
+    tp: type | str = type(obj)
+    if id(tp) in _ATOMIC_TYPE_IDS:
+        return obj
+
+    m = _HASH_MARKER
+    if tp is frozenset:
+        return (m, tp, _hashable_set(obj, fallback_to_pickle))
+
+    pandas = sys.modules.get("pandas")
+    if pandas is not None and obj is pandas.NA:
+        return _PANDAS_NA_KEY
+
+    # A read-only structured scalar may pass hash() without encoding its dtype.
+    if isinstance(obj, np.void):
+        return (
+            m,
+            tp,
+            (
+                _hashable_numpy_dtype(obj.dtype, fallback_to_pickle),
+                _hashable_array_value(obj.item(), fallback_to_pickle, pandas),
+            ),
+        )
+
     try:
         hash(obj)
     except Exception:  # noqa: BLE001, S110
         pass
     else:
-        return obj
+        return _normalize_hashable_tuple(obj, fallback_to_pickle) if isinstance(obj, tuple) else obj
 
-    tp: type | str = type(obj)
     try:
         hash(tp)
     except Exception:  # noqa: BLE001
         tp = tp.__name__  # type: ignore[union-attr]
 
-    m = _HASH_MARKER
     if isinstance(obj, collections.OrderedDict):
         return (m, tp, _hashable_mapping(obj, fallback_to_pickle))
     if isinstance(obj, collections.defaultdict):
-        data = (
-            to_hashable(obj.default_factory, fallback_to_pickle),
-            _hashable_mapping(obj, fallback_to_pickle, sort=True),
+        return (
+            m,
+            tp,
+            (
+                to_hashable(obj.default_factory, fallback_to_pickle),
+                _hashable_mapping(obj, fallback_to_pickle, sort=True),
+            ),
         )
-        return (m, tp, data)
-    if isinstance(obj, collections.Counter):
-        return (m, tp, tuple(sorted(obj.items())))
     if isinstance(obj, dict):
         return (m, tp, _hashable_mapping(obj, fallback_to_pickle, sort=True))
     if isinstance(obj, set | frozenset):
-        return (m, tp, _hashable_iterable(obj, fallback_to_pickle, sort=True))
+        return (m, tp, _hashable_set(obj, fallback_to_pickle))
     if isinstance(obj, list | tuple):
         return (m, tp, _hashable_iterable(obj, fallback_to_pickle))
     if isinstance(obj, collections.deque):
@@ -921,34 +1229,44 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     if isinstance(obj, array.array):
         return (m, tp, (obj.typecode, tuple(obj)))
 
-    # Handle numpy arrays
-    if "numpy" in sys.modules and isinstance(obj, sys.modules["numpy"].ndarray):
-        flat = obj.flatten()
-        # Object arrays can hold unhashable elements (e.g., lists or arrays)
-        items = _hashable_iterable(flat, fallback_to_pickle) if obj.dtype.hasobject else tuple(flat)
-        return (m, tp, (obj.shape, obj.dtype.str, items))
+    if isinstance(obj, np.ma.MaskedArray):
+        # The MaskedConstant singleton does not allow the fill_value property to initialize.
+        fill = np.ma.default_fill_value(obj) if obj is np.ma.masked else obj.fill_value
+        masked_parts = (
+            _hashable_ndarray_parts(obj.data, fallback_to_pickle, normalize_missing=True),
+            _hashable_ndarray_parts(np.ma.getmaskarray(obj), fallback_to_pickle),
+            obj.hardmask,
+            _hashable_missing_value(fill, fallback_to_pickle, pandas),
+        )
+        return (m, tp, masked_parts)
+    if isinstance(obj, np.ndarray):
+        return (m, tp, _hashable_ndarray_parts(obj, fallback_to_pickle))
 
-    # Handle pandas Series and DataFrames
-    if "pandas" in sys.modules:
-        if isinstance(obj, sys.modules["pandas"].Series):
-            return (m, tp, (obj.name, to_hashable(obj.to_dict(), fallback_to_pickle)))
-        if isinstance(obj, sys.modules["pandas"].DataFrame):
-            return (m, tp, to_hashable(obj.to_dict("list"), fallback_to_pickle))
-
-    # Handle polars Series and DataFrames
-    if "polars" in sys.modules:
-        polars = sys.modules["polars"]
-        if isinstance(obj, polars.Series):
-            # Include dtype to distinguish Series with different dtypes but same values
-            hsh = (
-                obj.name,
-                str(obj.dtype),
-                to_hashable(obj.to_list(), fallback_to_pickle),
+    if pandas is not None:
+        if isinstance(obj, pandas.Series):
+            dtype, values = _hashable_pandas_array(obj, fallback_to_pickle, pandas)
+            series_parts = (
+                _hashable_array_value(obj.name, fallback_to_pickle, pandas, tag_scalars=True),
+                dtype,
+                _hashable_pandas_index(obj.index, fallback_to_pickle, pandas),
+                values,
             )
-            return (m, tp, hsh)
+            return (m, tp, series_parts)
+        if isinstance(obj, pandas.DataFrame):
+            columns = (obj.iloc[:, i] for i in range(len(obj.columns)))
+            frame_parts = (
+                _hashable_pandas_index(obj.index, fallback_to_pickle, pandas),
+                _hashable_pandas_index(obj.columns, fallback_to_pickle, pandas),
+                tuple(_hashable_pandas_array(col, fallback_to_pickle, pandas) for col in columns),
+            )
+            return (m, tp, frame_parts)
+
+    polars = sys.modules.get("polars")
+    if polars is not None:
+        if isinstance(obj, polars.Series):
+            return (m, tp, _hashable_polars_series(obj, fallback_to_pickle))
         if isinstance(obj, polars.DataFrame):
-            hsh = to_hashable(obj.to_dict(as_series=False), fallback_to_pickle)
-            return (m, tp, hsh)
+            return (m, tp, tuple(_hashable_polars_series(col, fallback_to_pickle) for col in obj))
         if isinstance(obj, polars.LazyFrame):
             # Hash the serialized query plan; collecting the data here would
             # defeat the purpose of using a LazyFrame.

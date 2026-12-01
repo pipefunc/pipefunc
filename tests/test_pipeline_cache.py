@@ -247,6 +247,30 @@ def test_map_subpipeline_shares_cache(
     assert len(pipeline.cache) == 6
 
 
+@pytest.mark.parametrize("library", ["pandas", "polars"])
+def test_map_caches_distinct_dataframe_inputs(library: str) -> None:
+    lib = pytest.importorskip(library)
+    variants = (10, 20) if library == "pandas" else (lib.Int32, lib.Int64)
+    calls = 0
+
+    @pipefunc(output_name="metadata", cache=True)
+    def metadata(df: Any) -> str:
+        nonlocal calls
+        calls += 1
+        return str(df.index[0] if library == "pandas" else df.dtypes[0])
+
+    pipeline = Pipeline([metadata], cache_type="simple")
+    for n, variant in enumerate(variants, start=1):
+        kwargs: dict[str, Any] = (
+            {"index": [variant]} if library == "pandas" else {"schema": {"value": variant}}
+        )
+        df = lib.DataFrame({"value": [1]}, **kwargs)
+        for _ in range(2):
+            result = pipeline.map({"df": df}, parallel=False, storage="dict")
+            assert result["metadata"].output == str(variant)
+            assert calls == n
+
+
 def test_autoset_cache() -> None:
     @pipefunc(output_name="y", cache=True)
     def f(a):
