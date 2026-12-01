@@ -6,6 +6,9 @@ import pickle
 import subprocess
 import sys
 from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Callable
+from itertools import count
+from types import ModuleType
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -17,15 +20,31 @@ from pipefunc.cache import (
     SimpleCache,
     UnhashableError,
     _cloudpickle_key,
+    _MissingToken,
     _pickle_key,
     memoize,
     to_hashable,
 )
 
-has_pandas = importlib.util.find_spec("pandas") is not None
-has_polars = importlib.util.find_spec("polars") is not None
-
 M = _HASH_MARKER
+
+
+@pytest.fixture
+def pd() -> ModuleType:
+    if importlib.util.find_spec("pandas") is None:
+        pytest.skip("pandas not installed")
+    import pandas as pd
+
+    return pd
+
+
+@pytest.fixture
+def pl() -> ModuleType:
+    if importlib.util.find_spec("polars") is None:
+        pytest.skip("polars not installed")
+    import polars as pl
+
+    return pl
 
 
 class _Pair(NamedTuple):
@@ -35,6 +54,19 @@ class _Pair(NamedTuple):
 
 class _Node:
     peers: frozenset["_Node"]
+
+
+class _ComplexSubclass(complex):
+    pass
+
+
+class _FloatSubclass(float):
+    pass
+
+
+def _counted_lookup(cache: SimpleCache | LRUCache) -> Callable[..., int]:
+    calls = count(1)
+    return memoize(cache=cache)(lambda *_: next(calls))
 
 
 def _dtype_key(dtype: Any) -> tuple[str, str]:
@@ -81,105 +113,44 @@ def test_to_hashable_numpy_array() -> None:
     assert result[2][2] == (1, 2, 3, 4)  # type: ignore[index]
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_series() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_series(pd: ModuleType) -> None:
     series = pd.Series([1, 2, 3], name="test")
-    result = to_hashable(series)
-    assert isinstance(result, tuple)
-    assert result[0] == M
-    assert result[1] == pd.Series
-    assert result[2] == (  # type: ignore[index]
+    payload = (
         "test",
         _dtype_key(series.dtype),
         ("RangeIndex", None, 0, 3, 1),
         (1, 2, 3),
     )
+    assert to_hashable(series) == (M, pd.Series, payload)
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_dataframe() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_dataframe(pd: ModuleType) -> None:
     df = pd.DataFrame({"A": [1, 2], "B": [3, 4]})
-    result = to_hashable(df)
-    assert isinstance(result, tuple)
-    assert result[0] == M
-    assert result[1] == pd.DataFrame
-    assert result[2] == (
+    payload = (
         ("RangeIndex", None, 0, 2, 1),
         ("Index", None, _dtype_key(df.columns.dtype), None, ("A", "B")),
         ((_dtype_key(df["A"].dtype), (1, 2)), (_dtype_key(df["B"].dtype), (3, 4))),
     )
+    assert to_hashable(df) == (M, pd.DataFrame, payload)
 
 
-@pytest.mark.skipif(not has_polars, reason="polars not installed")
-def test_to_hashable_polars_dataframe() -> None:
-    import polars as pl
-
+def test_to_hashable_polars_dataframe(pl: ModuleType) -> None:
     df = pl.DataFrame({"A": [1, 2], "B": [3, 4]})
-    result = to_hashable(df)
-    assert isinstance(result, tuple)
-    assert result[0] == M
-    assert result[1] == pl.DataFrame
-    assert result[2] == (("A", "Int64", (M, list, (1, 2))), ("B", "Int64", (M, list, (3, 4))))
+    payload = (("A", "Int64", (M, list, (1, 2))), ("B", "Int64", (M, list, (3, 4))))
+    assert to_hashable(df) == (M, pl.DataFrame, payload)
 
 
-@pytest.mark.skipif(not has_polars, reason="polars not installed")
-def test_to_hashable_polars_series() -> None:
-    import polars as pl
-
-    series = pl.Series("test", [1, 2, 3])
-    result = to_hashable(series)
-    assert isinstance(result, tuple)
-    assert result[0] == M
-    assert result[1] == pl.Series
-    assert result[2][0] == "test"
-    # Check that dtype is included in the hash (second element)
-    assert result[2][1] == str(series.dtype)
-    assert result[2][2] == (M, list, (1, 2, 3))
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [("Int64", (1, 2, 3)), ("Int32", (1, 2, 3)), ("Int64", (1, None, 3))],
+)
+def test_to_hashable_polars_series(pl: ModuleType, dtype: str, values: tuple) -> None:
+    series = pl.Series("test", values, dtype=getattr(pl, dtype))
+    assert to_hashable(series) == (M, pl.Series, ("test", dtype, (M, list, values)))
 
 
-@pytest.mark.skipif(not has_polars, reason="polars not installed")
-def test_to_hashable_polars_series_different_dtypes() -> None:
-    """Test that Series with same values but different dtypes hash differently."""
-    import polars as pl
-
-    series_int64 = pl.Series("test", [1, 2, 3], dtype=pl.Int64)
-    series_int32 = pl.Series("test", [1, 2, 3], dtype=pl.Int32)
-
-    result_int64 = to_hashable(series_int64)
-    result_int32 = to_hashable(series_int32)
-
-    # The hashes should be different due to different dtypes
-    assert result_int64 != result_int32
-
-    # Verify dtype is included in hash
-    assert result_int64[2][1] == "Int64"
-    assert result_int32[2][1] == "Int32"
-
-
-@pytest.mark.skipif(not has_polars, reason="polars not installed")
-def test_to_hashable_polars_series_with_nulls() -> None:
-    """Test that Series with null values can be hashed."""
-    import polars as pl
-
-    series = pl.Series("test", [1, None, 3])
-    result = to_hashable(series)
-    assert isinstance(result, tuple)
-    assert result[0] == M
-    assert result[1] == pl.Series
-    assert result[2][0] == "test"
-    assert result[2][1] == str(series.dtype)
-    assert result[2][2] == (M, list, (1, None, 3))
-
-
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
 @pytest.mark.parametrize("kind", ["index", "series", "dataframe"])
-def test_to_hashable_pandas_index_labels(kind: str) -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_index_labels(pd: ModuleType, kind: str) -> None:
     def make(index: Any) -> Any:
         if kind == "series":
             return pd.Series([1, 2], index=index)
@@ -194,15 +165,17 @@ def test_to_hashable_pandas_index_labels(kind: str) -> None:
     assert key != _strict_key(make(pd.Index([1, 1], name="b")))
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_multiindex() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_multiindex(pd: ModuleType) -> None:
     idx = pd.MultiIndex.from_tuples([("x", 1), ("y", 2)], names=[1, 0])
     key = _strict_key(idx)
     assert key == _strict_key(idx.copy())
     assert key != _strict_key(idx.set_names([0, 1]))
     assert key != _strict_key(idx[::-1])
+    sorted_idx = pd.MultiIndex.from_tuples(idx.to_list(), names=idx.names, sortorder=0)
+    assert key != _strict_key(sorted_idx)
+    sortorder = memoize(cache=SimpleCache())(lambda index: index.sortorder)
+    assert sortorder(idx) is None
+    assert sortorder(sorted_idx) == 0
     subset = idx[:1]
     assert _strict_key(subset) != _strict_key(subset.remove_unused_levels())
     empty_int = pd.MultiIndex.from_arrays([np.array([], dtype="int64"), []], names=[1, 0])
@@ -216,10 +189,7 @@ def test_to_hashable_with_pandas_blocked(monkeypatch: pytest.MonkeyPatch) -> Non
     assert to_hashable([1]) == (M, list, (1,))
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_range_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_range_index(pd: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(self):
         pytest.fail("A RangeIndex key must not materialize its labels")
 
@@ -229,10 +199,7 @@ def test_to_hashable_pandas_range_index(monkeypatch: pytest.MonkeyPatch) -> None
     assert _strict_key(pd.RangeIndex(3)) != _strict_key(pd.Index([0, 1, 2]))
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_index_frequency() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_index_frequency(pd: ModuleType) -> None:
     index = pd.date_range("2025-01-01", periods=3, freq="D")
     no_freq = pd.DatetimeIndex(index.to_numpy())
     assert _strict_key(index) != _strict_key(no_freq)
@@ -242,8 +209,7 @@ def test_to_hashable_pandas_index_frequency() -> None:
 
 
 @pytest.mark.parametrize("calendar_type", ["holidays", "weekmask"])
-def test_to_hashable_pandas_business_day_calendars(calendar_type: str) -> None:
-    pd = pytest.importorskip("pandas")
+def test_to_hashable_pandas_business_day_calendars(pd: ModuleType, calendar_type: str) -> None:
     if calendar_type == "holidays":
         offsets = [
             pd.offsets.CustomBusinessDay(holidays=[day]) for day in ("2025-01-06", "2025-01-07")
@@ -260,31 +226,23 @@ def test_to_hashable_pandas_business_day_calendars(calendar_type: str) -> None:
     assert first_key != second_key
     assert _pickle_key(first_key) != _pickle_key(second_key)
 
-    @memoize(cache=SimpleCache())
-    def shift(index):
-        return index.shift(1)[0]
-
+    shift = memoize(cache=SimpleCache())(lambda index: index.shift(1)[0])
     assert shift(first) == pd.Timestamp("2025-01-07")
     assert shift(second) == pd.Timestamp("2025-01-06")
 
 
-@pytest.mark.parametrize("scalar", [complex, np.complex64])
-def test_complex_missing_values_hit_cache_and_keep_finite_parts(scalar: type) -> None:
-    pd = pytest.importorskip("pandas")
+@pytest.mark.parametrize("scalar", [complex, np.complex64, _ComplexSubclass])
+def test_complex_missing_values_hit_cache_and_keep_finite_parts(
+    pd: ModuleType,
+    scalar: type,
+) -> None:
     # Pandas 3.1's dtype inference can replace both components with NaN.
-    dtype = object if scalar is np.complex64 else "complex128"
+    dtype = "complex128" if scalar is complex else object
 
     def make(real: float) -> Any:
         return pd.Index([scalar(complex(real, float("nan")))], dtype=dtype)
 
-    calls = 0
-
-    @memoize(cache=SimpleCache())
-    def lookup(value: Any) -> int:
-        nonlocal calls
-        calls += 1
-        return calls
-
+    lookup = _counted_lookup(SimpleCache())
     assert (
         lookup(pd.Index([1 + 2j, complex("nan")]))
         == lookup(pd.Index([1 + 2j, complex("nan")]))
@@ -297,81 +255,34 @@ def test_complex_missing_values_hit_cache_and_keep_finite_parts(scalar: type) ->
     assert lookup(pd.Index(missing)) == lookup(pd.Index(missing))
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_na_in_hashable_tuples() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_na_in_hashable_tuples(pd: ModuleType) -> None:
     pair = _Pair(1, (2, 3))
     assert to_hashable(pair) is pair
     assert to_hashable((pd.NA,)) != to_hashable((1,))
-    assert to_hashable(_Pair(1, (pd.NA,))) == _Pair(1, ((M, "pandas.NA"),))
-    assert type(to_hashable(_Pair(1, (pd.NA,)))) is _Pair
+    normalized = to_hashable(_Pair(1, (pd.NA,)))
+    assert type(normalized) is _Pair
+    assert normalized == _Pair(1, (to_hashable(pd.NA),))
+
+    class Tag(tuple):
+        __slots__ = ()
+
+        def __hash__(self) -> int:
+            return 42
+
+    tag = to_hashable(Tag((pd.NA, [1])))
+    assert type(tag) is Tag
+    assert tag == (to_hashable(pd.NA), (M, list, (1,)))
     assert _strict_key(pd.Series([(pd.NA,)], dtype=object)) != _strict_key(
         pd.Series([(1,)], dtype=object),
     )
 
-    calls = 0
-
-    @memoize(cache=LRUCache(shared=False))
-    def lookup(a: Any, b: int) -> int:
-        nonlocal calls
-        calls += 1
-        return calls
-
+    lookup = _counted_lookup(LRUCache(shared=False))
     assert lookup(pd.NA, 1) == lookup(pd.NA, 1) == 1
     assert lookup(2, 1) == lookup(2, 1) == 2
 
 
-@pytest.mark.parametrize(
-    "kind",
-    ["index", "series", "dates", "object", "datetime-mask", "timedelta-mask", "float-mask"],
-)
-def test_missing_tabular_values_hit_cache_on_repeat(kind: str) -> None:
-    def make() -> Any:
-        if kind in {"datetime-mask", "timedelta-mask"}:
-            dtype = "datetime64[D]" if kind == "datetime-mask" else "timedelta64[s]"
-            data = ["2025-01-01" if kind == "datetime-mask" else 1]
-            return np.ma.array(data, dtype=dtype)
-        if kind == "float-mask":
-            return np.ma.array([1], dtype="float32", fill_value=np.float32("nan"))
-        pd = pytest.importorskip("pandas")
-        if kind == "index":
-            return pd.Index([1.0, np.nan])
-        if kind == "series":
-            return pd.Series([1.0, np.nan])
-        if kind == "dates":
-            return pd.Series([pd.Timestamp("2025-01-01"), pd.NaT])
-
-        class FloatSubclass(float):
-            pass
-
-        return pd.Series(
-            [
-                FloatSubclass("nan"),
-                np.float64("nan"),
-                np.datetime64("NaT", "D"),
-                np.timedelta64("NaT", "s"),
-            ],
-            dtype=object,
-        )
-
-    calls = 0
-
-    @memoize(cache=LRUCache(shared=False))
-    def lookup(value: Any) -> int:
-        nonlocal calls
-        calls += 1
-        return calls
-
-    obj = make()
-    assert lookup(obj) == lookup(obj) == lookup(make()) == 1
-
-
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_nullable_values() -> None:
-    import pandas as pd
-
-    assert _strict_key(pd.NA) == (M, "pandas.NA")
+def test_to_hashable_pandas_nullable_values(pd: ModuleType) -> None:
+    assert _strict_key(pd.NA) != _strict_key((M, "pandas.NA"))
     assert _strict_key([1, pd.NA]) != _strict_key([1, 2])
     series = pd.Series([1, pd.NA], dtype="Int64", name=pd.NA)
     assert _strict_key(series) == _strict_key(series.copy())
@@ -383,10 +294,7 @@ def test_to_hashable_pandas_nullable_values() -> None:
     assert _strict_key(mapping) != _strict_key({1: "one", "missing": "missing"})
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_categorical_dtype() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_categorical_dtype(pd: ModuleType) -> None:
     categories = list(range(50))
     series = pd.Series(pd.Categorical([0], categories=categories))
     for other in (
@@ -397,10 +305,7 @@ def test_to_hashable_pandas_categorical_dtype() -> None:
         assert _strict_key(series) != _strict_key(other)
 
 
-@pytest.mark.skipif(not has_pandas, reason="pandas not installed")
-def test_to_hashable_pandas_column_metadata() -> None:
-    import pandas as pd
-
+def test_to_hashable_pandas_column_metadata(pd: ModuleType) -> None:
     df = pd.DataFrame([[1, 2]], columns=["x", "x"])
     assert _strict_key(df) != _strict_key(df.iloc[:, ::-1])
     assert _strict_key(df) != _strict_key(df.iloc[:, 1:])
@@ -411,11 +316,8 @@ def test_to_hashable_pandas_column_metadata() -> None:
     assert _strict_key(dates) != _strict_key(dates.dt.tz_convert("Europe/Paris"))
 
 
-@pytest.mark.skipif(not has_polars, reason="polars not installed")
 @pytest.mark.parametrize("as_frame", [False, True])
-def test_to_hashable_polars_schema(as_frame: bool) -> None:
-    import polars as pl
-
+def test_to_hashable_polars_schema(pl: ModuleType, as_frame: bool) -> None:
     def key(dtype: Any, values: list) -> Any:
         series = pl.Series("x", values, dtype=dtype)
         return _strict_key(series.to_frame() if as_frame else series)
@@ -431,26 +333,26 @@ def test_to_hashable_polars_schema(as_frame: bool) -> None:
         assert key(lhs, values) != key(rhs, values)
 
 
-@pytest.mark.skipif(not has_polars, reason="polars not installed")
-def test_to_hashable_polars_column_order() -> None:
-    import polars as pl
-
+def test_to_hashable_polars_column_order(pl: ModuleType) -> None:
     df = pl.DataFrame({"a": [1], "b": [2]})
     assert _strict_key(df) != _strict_key(df.select("b", "a"))
 
 
 @pytest.mark.parametrize("library", ["pandas", "polars", "numpy"])
-def test_to_hashable_object_values_without_pickle(library: str) -> None:
+def test_to_hashable_object_values_without_pickle(
+    library: str,
+    request: pytest.FixtureRequest,
+) -> None:
     class Unsupported:
         __hash__ = None  # type: ignore[assignment]
 
     def containers(value: Any) -> tuple:
         if library == "pandas":
-            pd = pytest.importorskip("pandas")
+            pd = request.getfixturevalue("pd")
             series = pd.Series([value], dtype=object)
             return series, series.to_frame()
         if library == "polars":
-            pl = pytest.importorskip("polars")
+            pl = request.getfixturevalue("pl")
             series = pl.Series("x", [value], dtype=pl.Object)
             return series, series.to_frame()
         return np.array([value], dtype=object), np.array([(value,)], dtype=[("x", object)])
@@ -636,32 +538,60 @@ def test_to_hashable_numpy_masked_array(dtype: Any) -> None:
     assert _strict_key(array) != _strict_key(data)
     explicit.fill_value = 2
     assert _strict_key(array) != _strict_key(explicit)
+    before = _strict_key(masked)
+    masked.harden_mask()
+    assert before != _strict_key(masked)
 
 
 @pytest.mark.parametrize("cache_type", ["simple", "lru"])
-@pytest.mark.parametrize("kind", ["masked", "structured", "structured-list", "structured-subarray"])
-def test_missing_numpy_data_hits_cache_on_repeat(cache_type: str, kind: str) -> None:
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "pandas-index",
+        "pandas-series",
+        "pandas-dates",
+        "pandas-object",
+        "datetime-mask",
+        "timedelta-mask",
+        "float-mask",
+        "masked",
+        "structured",
+        "structured-list",
+        "structured-subarray",
+    ],
+)
+def test_missing_values_hit_cache_on_repeat(
+    cache_type: str,
+    kind: str,
+    request: pytest.FixtureRequest,
+) -> None:
     def make() -> Any:
-        if kind == "masked":
-            return np.ma.masked_invalid([1.0, float("nan")])
-        if kind == "structured-list":
-            return np.array([([float("nan"), (np.datetime64("NaT", "D"),)],)], dtype=[("x", "O")])
-        if kind == "structured-subarray":
-            return np.array([([1.0, float("nan")],)], dtype=[("x", "f8", (2,))])
-        return np.array(
-            [(float("nan"), (np.datetime64("NaT", "D"),))],
-            dtype=[("x", "f8"), ("nested", [("date", "M8[D]")])],
-        )
+        nan, nat = float("nan"), np.datetime64("NaT", "D")
+        if kind.startswith("pandas-"):
+            pd = request.getfixturevalue("pd")
+            return {
+                "pandas-index": lambda: pd.Index([1.0, nan]),
+                "pandas-series": lambda: pd.Series([1.0, nan]),
+                "pandas-dates": lambda: pd.Series([pd.Timestamp("2025-01-01"), pd.NaT]),
+                "pandas-object": lambda: pd.Series(
+                    [_FloatSubclass("nan"), np.float64(nan), nat, np.timedelta64("NaT", "s")],
+                    dtype=object,
+                ),
+            }[kind]()
+        return {
+            "datetime-mask": lambda: np.ma.array(["2025-01-01"], dtype="datetime64[D]"),
+            "timedelta-mask": lambda: np.ma.array([1], dtype="timedelta64[s]"),
+            "float-mask": lambda: np.ma.array([1], dtype="float32", fill_value=np.float32(nan)),
+            "masked": lambda: np.ma.masked_invalid([1.0, nan]),
+            "structured": lambda: np.array(
+                [(nan, (nat,))],
+                dtype=[("x", "f8"), ("nested", [("date", "M8[D]")])],
+            ),
+            "structured-list": lambda: np.array([([nan, (nat,)],)], dtype=[("x", "O")]),
+            "structured-subarray": lambda: np.array([([1.0, nan],)], dtype=[("x", "f8", (2,))]),
+        }[kind]()
 
-    calls = 0
-    cache = SimpleCache() if cache_type == "simple" else LRUCache(shared=False)
-
-    @memoize(cache=cache)
-    def lookup(value: Any) -> int:
-        nonlocal calls
-        calls += 1
-        return calls
-
+    lookup = _counted_lookup(SimpleCache() if cache_type == "simple" else LRUCache(shared=False))
     obj = make()
     assert lookup(obj) == lookup(obj) == lookup(make()) == 1
 
@@ -684,10 +614,9 @@ def test_to_hashable_numpy_masked_constant() -> None:
     assert _strict_key(np.ma.masked) == _strict_key(np.ma.masked)
 
 
-def test_to_hashable_numpy_masked_pandas_nat_fill() -> None:
-    pd = pytest.importorskip("pandas")
+def test_to_hashable_numpy_masked_pandas_nat_fill(pd: ModuleType) -> None:
     key = _strict_key(np.ma.array([1], dtype=object, fill_value=pd.NaT))
-    assert key[2][-1] == (M, "pandas.NaT")
+    assert key[2][-1] == (M, _MissingToken.PANDAS_NAT)
 
 
 def test_to_hashable_nested_structures() -> None:

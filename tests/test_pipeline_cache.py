@@ -250,14 +250,7 @@ def test_map_subpipeline_shares_cache(
 @pytest.mark.parametrize("library", ["pandas", "polars"])
 def test_map_caches_distinct_dataframe_inputs(library: str) -> None:
     lib = pytest.importorskip(library)
-    if library == "pandas":
-        first = lib.DataFrame({"value": [1]}, index=[10])
-        second = lib.DataFrame({"value": [1]}, index=[20])
-        expected = ["10", "20"]
-    else:
-        first = lib.DataFrame({"value": [1]}, schema={"value": lib.Int32})
-        second = lib.DataFrame({"value": [1]}, schema={"value": lib.Int64})
-        expected = ["Int32", "Int64"]
+    variants = (10, 20) if library == "pandas" else (lib.Int32, lib.Int64)
     calls = 0
 
     @pipefunc(output_name="metadata", cache=True)
@@ -267,10 +260,14 @@ def test_map_caches_distinct_dataframe_inputs(library: str) -> None:
         return str(df.index[0] if library == "pandas" else df.dtypes[0])
 
     pipeline = Pipeline([metadata], cache_type="simple")
-    for n, (df, value) in enumerate(zip((first, second), expected), start=1):
+    for n, variant in enumerate(variants, start=1):
+        kwargs: dict[str, Any] = (
+            {"index": [variant]} if library == "pandas" else {"schema": {"value": variant}}
+        )
+        df = lib.DataFrame({"value": [1]}, **kwargs)
         for _ in range(2):
             result = pipeline.map({"df": df}, parallel=False, storage="dict")
-            assert result["metadata"].output == value
+            assert result["metadata"].output == str(variant)
             assert calls == n
 
 
