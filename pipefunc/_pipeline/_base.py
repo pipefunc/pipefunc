@@ -555,6 +555,13 @@ class Pipeline:
             # `clear_pipelines=False` to avoid infinite recursion
             f._clear_internal_cache(clear_pipelines=False)
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore the pipeline and reconnect cache invalidation after unpickling."""
+        self.__dict__.update(state)
+        self.__dict__.pop("_internal_cache", None)
+        for f in self.functions:
+            f._pipelines.add(self)
+
     def __call__(
         self,
         __output_name__: OUTPUT_TYPE | list[OUTPUT_TYPE] | None = None,
@@ -608,7 +615,7 @@ class Pipeline:
                 )
             elif arg in self.defaults:
                 value = self.defaults[arg]
-            else:
+            else:  # pragma: no cover
                 msg = f"Missing value for argument `{arg}` in `{func}`."
                 raise ValueError(msg)
             func_args[arg] = value
@@ -710,7 +717,7 @@ class Pipeline:
 
     def _check_run_kwargs(
         self,
-        output_names: list[OUTPUT_TYPE],
+        output_name: OUTPUT_TYPE | list[OUTPUT_TYPE],
         flat_scope_kwargs: dict[str, Any],
         kwargs: dict[str, Any],
         *,
@@ -722,12 +729,32 @@ class Pipeline:
         ``_get_func_args`` does, without calling any, so a mistake in
         ``kwargs`` is reported before the functions that come before it run.
         """
+        output_key: OUTPUT_TYPE | frozenset[OUTPUT_TYPE] = (
+            frozenset(output_name) if isinstance(output_name, list) else output_name
+        )
+        cache_key = (output_key, frozenset(flat_scope_kwargs))
+        validated = self._internal_cache.validated_run_kwargs
+        if cache_key in validated:
+            return
+
+        output_names = output_name if isinstance(output_name, list) else (output_name,)
+        # Also reject requested outputs supplied in nested scopes.
+        for name in output_names:
+            if name in flat_scope_kwargs:
+                msg = (
+                    f"The `output_name='{name}'` argument cannot be provided in `kwargs={kwargs}`."
+                )
+                raise ValueError(msg)
+
         used: set[str] = set()
         visited: set[OUTPUT_TYPE] = set()
-
-        for output_name in output_names:
-            self._visit_run_kwargs(output_name, flat_scope_kwargs, used, visited)
-        if not allow_unused and (unused := flat_scope_kwargs.keys() - used):
+        for name in output_names:
+            self._visit_run_kwargs(name, flat_scope_kwargs, used, visited)
+        unused = flat_scope_kwargs.keys() - used
+        if not unused:
+            # Cache only signatures valid regardless of `allow_unused`.
+            validated.add(cache_key)
+        elif not allow_unused:
             unused_str = ", ".join(sorted(unused))
             msg = f"Unused keyword arguments: `{unused_str}`. {kwargs=}, used_parameters={used}"
             raise UnusedParametersError(msg)
@@ -794,20 +821,13 @@ class Pipeline:
         self._validate_run_output_name(kwargs, output_name)
         self._validate_scoped_parameters(kwargs)
         flat_scope_kwargs = self._flatten_scopes(kwargs)
-        output_names = [output_name] if not isinstance(output_name, list) else output_name
-        # Also reject requested outputs supplied in nested scopes.
-        for name in output_names:
-            if name in flat_scope_kwargs:
-                msg = (
-                    f"The `output_name='{name}'` argument cannot be provided in `kwargs={kwargs}`."
-                )
-                raise ValueError(msg)
-        self._check_run_kwargs(output_names, flat_scope_kwargs, kwargs, allow_unused=allow_unused)
+        self._check_run_kwargs(output_name, flat_scope_kwargs, kwargs, allow_unused=allow_unused)
 
         all_results: dict[OUTPUT_TYPE, Any] = flat_scope_kwargs.copy()  # type: ignore[assignment]
-        for _output_name in output_names:
+        output_names = output_name if isinstance(output_name, list) else (output_name,)
+        for name in output_names:
             self._run(
-                output_name=_output_name,
+                output_name=name,
                 flat_scope_kwargs=flat_scope_kwargs,
                 all_results=all_results,
                 full_output=full_output,
@@ -2849,6 +2869,9 @@ class _PipelineInternalCache:
     root_args: dict[OUTPUT_TYPE | None, tuple[str, ...]] = field(default_factory=dict)
     func: dict[OUTPUT_TYPE | tuple[OUTPUT_TYPE, ...], _PipelineAsFunc] = field(default_factory=dict)
     func_defaults: dict[OUTPUT_TYPE, dict[str, Any]] = field(default_factory=dict)
+    validated_run_kwargs: set[tuple[OUTPUT_TYPE | frozenset[OUTPUT_TYPE], frozenset[str]]] = field(
+        default_factory=set,
+    )
 
 
 def _rich_info_table(info: dict[str, tuple[str, ...]], *, prints: bool = False) -> Table:

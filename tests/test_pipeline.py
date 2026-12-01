@@ -694,6 +694,66 @@ def test_run_checks_kwargs_before_running(full_output: bool) -> None:
     assert calls == []
 
 
+@pytest.mark.parametrize("mutation", ["defaults", "bound", "renames", "replace"])
+def test_run_invalidates_kwargs_validation_cache(mutation: str) -> None:
+    calls = []
+
+    @pipefunc(output_name="y")
+    def f(x=1):
+        calls.append(x)
+        return x + 1
+
+    def g(y, b):
+        return y + b
+
+    bound = {"b": 2} if mutation == "bound" else {}
+    defaults = {} if bound else {"b": 2}
+    pipeline = Pipeline([f, PipeFunc(g, output_name="z", defaults=defaults, bound=bound)])
+    kwargs = {"x": 1}
+    assert pipeline.run("z", kwargs=kwargs) == 4
+    assert pipeline._internal_cache.validated_run_kwargs == {("z", frozenset(kwargs))}
+
+    error: type[Exception] = ValueError
+    match = "Missing value for argument `b`"
+    if mutation == "defaults":
+        pipeline.update_defaults({}, overwrite=True)
+    elif mutation == "bound":
+        pipeline["z"].update_bound({}, overwrite=True)
+    elif mutation == "renames":
+        pipeline.update_renames({"x": "other"})
+        error, match = UnusedParametersError, r"Unused keyword arguments: `x`\."
+    else:
+        pipeline.replace(PipeFunc(lambda y, b: y * b, output_name="z"))
+
+    with pytest.raises(error, match=match):
+        pipeline.run("z", kwargs=kwargs)
+    assert calls == [1]  # None of the invalid runs executed `f`.
+
+
+def test_run_does_not_cache_unused_kwargs() -> None:
+    pipeline = Pipeline([PipeFunc(lambda x: x + 1, output_name="y")])
+    assert pipeline.run("y", kwargs={"x": 1}, allow_unused=True) == 2
+    for extra in ("extra1", "extra2"):
+        kwargs = {"x": 1, extra: 2}
+        assert pipeline.run("y", kwargs=kwargs, allow_unused=True) == 2
+        with pytest.raises(UnusedParametersError, match=f"Unused keyword arguments: `{extra}`"):
+            pipeline.run("y", kwargs=kwargs, allow_unused=False)
+    assert pipeline._internal_cache.validated_run_kwargs == {("y", frozenset({"x"}))}
+
+
+def test_pickle_pipeline_after_run() -> None:
+    pipeline = Pipeline([PipeFunc(lambda x=1: x + 1, output_name="y")])
+    kwargs = {"x": 2}
+    assert pipeline.run("y", kwargs=kwargs) == 3
+    restored = pickle.loads(pickle.dumps(pipeline))  # noqa: S301
+    assert restored.run("y", kwargs=kwargs) == 3
+    with pytest.raises(UnusedParametersError, match=r"Unused keyword arguments: `extra`\."):
+        restored.run("y", kwargs={**kwargs, "extra": 2})
+    restored["y"].update_renames({"x": "other"})
+    with pytest.raises(UnusedParametersError, match=r"Unused keyword arguments: `x`\."):
+        restored.run("y", kwargs=kwargs)
+
+
 @pytest.mark.parametrize("full_output", [False, True])
 def test_run_unused_kwargs_with_cached_result(full_output: bool) -> None:
     @pipefunc(output_name="y", cache=True)
