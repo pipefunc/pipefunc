@@ -20,8 +20,8 @@ from pipefunc.cache import (
     SimpleCache,
     UnhashableError,
     _cloudpickle_key,
-    _MissingToken,
     _pickle_key,
+    _TaggedKey,
     memoize,
     to_hashable,
 )
@@ -52,6 +52,13 @@ class _Pair(NamedTuple):
     second: Any
 
 
+class _TwoArgumentTuple(tuple):
+    __slots__ = ()
+
+    def __new__(cls, a: Any, b: Any) -> "_TwoArgumentTuple":
+        return super().__new__(cls, (a, b))
+
+
 class _Node:
     peers: frozenset["_Node"]
 
@@ -70,6 +77,8 @@ def _counted_lookup(cache: SimpleCache | LRUCache) -> Callable[..., int]:
 
 
 def _dtype_key(dtype: Any) -> tuple[str, str]:
+    if isinstance(dtype, np.dtype):
+        return "np.dtype", dtype.str
     return type(dtype).__qualname__, repr(dtype)
 
 
@@ -281,6 +290,12 @@ def test_to_hashable_pandas_na_in_hashable_tuples(pd: ModuleType) -> None:
     assert lookup(2, 1) == lookup(2, 1) == 2
 
 
+def test_to_hashable_pandas_na_in_custom_tuple_constructor(pd: ModuleType) -> None:
+    key = _strict_key(_TwoArgumentTuple(1, pd.NA))
+    assert key == _strict_key(_TwoArgumentTuple(1, pd.NA))
+    assert key != _strict_key((1, pd.NA))
+
+
 def test_to_hashable_pandas_nullable_values(pd: ModuleType) -> None:
     assert _strict_key(pd.NA) != _strict_key((M, "pandas.NA"))
     assert _strict_key([1, pd.NA]) != _strict_key([1, 2])
@@ -303,6 +318,36 @@ def test_to_hashable_pandas_categorical_dtype(pd: ModuleType) -> None:
         series.cat.as_ordered(),
     ):
         assert _strict_key(series) != _strict_key(other)
+
+
+def test_pandas_index_preserves_numpy_dtype_metadata(pd: ModuleType) -> None:
+    indices = [pd.Index([12.0], dtype=np.dtype("f8", metadata={"unit": u})) for u in ("m", "s")]
+    first, second = map(_strict_key, indices)
+    assert first != second
+    assert _pickle_key(first) != _pickle_key(second)
+    unit = memoize(cache=SimpleCache())(lambda idx: idx.dtype.metadata["unit"])
+    assert [unit(idx) for idx in indices] == ["m", "s"]
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "lru"])
+@pytest.mark.parametrize("as_datetime", [False, True])
+def test_mixed_timezone_index_cache_keys(
+    pd: ModuleType,
+    cache_type: str,
+    as_datetime: bool,
+) -> None:
+    cache = SimpleCache() if cache_type == "simple" else LRUCache(shared=False)
+    hour = memoize(cache=cache)(lambda idx: pd.Timestamp(idx[0]).hour)
+    utc = pd.Timestamp("2025-01-01 09:00", tz="UTC")
+    new_york = utc.tz_convert("America/New_York")
+    berlin = utc.tz_convert("Europe/Berlin")
+    if as_datetime:
+        utc, new_york, berlin = [value.to_pydatetime() for value in (utc, new_york, berlin)]
+    first, second = [pd.Index([value, berlin], dtype=object) for value in (utc, new_york)]
+    if cache_type == "lru":
+        assert hour(pd.Index([np.datetime64("2025-01-01"), berlin], dtype=object)) == 0
+    assert hour(first) == 9
+    assert hour(second) == hour(second) == 4
 
 
 def test_to_hashable_pandas_column_metadata(pd: ModuleType) -> None:
@@ -596,6 +641,23 @@ def test_missing_values_hit_cache_on_repeat(
     assert lookup(obj) == lookup(obj) == lookup(make()) == 1
 
 
+@pytest.mark.parametrize(
+    ("missing", "finite", "dtype"),
+    [(float("nan"), 1.0, "float64"), ("NaT", "2025-01-01", "datetime64[D]")],
+)
+def test_lru_cache_hits_with_missing_and_finite_numpy_values(
+    missing: Any,
+    finite: Any,
+    dtype: str,
+) -> None:
+    cache = LRUCache(shared=False)
+    lookup = memoize(cache=cache)(len)
+    assert lookup(np.ma.array([missing], dtype=dtype)) == 1
+    assert lookup(np.ma.array([finite], dtype=dtype)) == 1
+    assert lookup(np.ma.array([finite], dtype=dtype)) == 1
+    assert len(cache) == 2
+
+
 def test_memoize_distinguishes_readonly_numpy_void_dtypes() -> None:
     @memoize(cache=SimpleCache())
     def name(value: np.void) -> str:
@@ -616,7 +678,7 @@ def test_to_hashable_numpy_masked_constant() -> None:
 
 def test_to_hashable_numpy_masked_pandas_nat_fill(pd: ModuleType) -> None:
     key = _strict_key(np.ma.array([1], dtype=object, fill_value=pd.NaT))
-    assert key[2][-1] == (M, _MissingToken.PANDAS_NAT)
+    assert key[2][-1] == _TaggedKey("pandas.NaT")
 
 
 def test_to_hashable_nested_structures() -> None:

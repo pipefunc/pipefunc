@@ -17,7 +17,8 @@ import warnings
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
-from enum import Enum
+from dataclasses import dataclass
+from datetime import datetime
 from io import BytesIO
 from itertools import pairwise, repeat
 from multiprocessing import Manager
@@ -962,16 +963,16 @@ def _hashable_mapping(
 _HASH_MARKER = "__CONVERTED__"
 
 
-class _MissingToken(Enum):
-    PANDAS_NA = "pandas.NA"
-    PANDAS_NAT = "pandas.NaT"
-    FLOAT_NAN = "float.nan"
-    COMPLEX_NAN = "complex.nan"
-    NUMPY_NAN = "numpy.nan"
-    NUMPY_NAT = "numpy.NaT"
+@dataclass(frozen=True, slots=True)
+class _TaggedKey:
+    # A non-sequence prevents NumPy from broadcasting equality against the key.
+    kind: str
+    payload: Any = None
 
 
-_FLOAT_NAN_KEY = (_HASH_MARKER, _MissingToken.FLOAT_NAN)
+_FLOAT_NAN_KEY = _TaggedKey("float.nan")
+_PANDAS_NA_KEY = _TaggedKey("pandas.NA")
+_PANDAS_NAT_KEY = _TaggedKey("pandas.NaT")
 
 
 def _normalize_hashable_tuple(obj: tuple, fallback_to_pickle: bool) -> tuple:
@@ -980,7 +981,14 @@ def _normalize_hashable_tuple(obj: tuple, fallback_to_pickle: bool) -> tuple:
     parts = _hashable_iterable(obj, fallback_to_pickle)
     if all(map(is_, parts, obj)):
         return obj
-    return obj._make(parts) if hasattr(obj, "_make") else type(obj)(parts)
+    if hasattr(obj, "_make"):
+        return obj._make(parts)
+    if type(obj) is tuple:
+        return parts
+    try:
+        return type(obj)(parts)
+    except TypeError:
+        return (_HASH_MARKER, type(obj), parts)
 
 
 def _hashable_missing_value(  # noqa: PLR0911
@@ -994,18 +1002,21 @@ def _hashable_missing_value(  # noqa: PLR0911
     if id(tp) in _ATOMIC_TYPE_IDS and (tp is not complex or item == item):  # noqa: PLR0124
         return item
     if isinstance(item, np.inexact) and np.isnan(item):
-        tag = (_HASH_MARKER, _MissingToken.NUMPY_NAN, tp, item.dtype.str)
         # Unlike float(), item() retains extra precision for long doubles.
-        return (*tag, _nan_sort_key(item.real.item()), _nan_sort_key(item.imag.item()))
+        components = _nan_sort_key(item.real.item()), _nan_sort_key(item.imag.item())
+        return _TaggedKey("numpy.nan", (tp, item.dtype.str, *components))
     if isinstance(item, complex) and (math.isnan(item.real) or math.isnan(item.imag)):
         components = _nan_sort_key(item.real), _nan_sort_key(item.imag)
-        return (_HASH_MARKER, _MissingToken.COMPLEX_NAN, *components)
+        return _TaggedKey("complex.nan", components)
     if isinstance(item, float) and math.isnan(item):
         return _FLOAT_NAN_KEY
     if isinstance(item, np.datetime64 | np.timedelta64) and np.isnat(item):
-        return (_HASH_MARKER, _MissingToken.NUMPY_NAT, tp, item.dtype.str)
-    if pandas is not None and item is pandas.NaT:
-        return (_HASH_MARKER, _MissingToken.PANDAS_NAT)
+        return _TaggedKey("numpy.NaT", (tp, item.dtype.str))
+    if pandas is not None:
+        if item is pandas.NaT:
+            return _PANDAS_NAT_KEY
+        if isinstance(item, datetime) and item.tzinfo is not None:
+            return _TaggedKey("tz_datetime", (tp, item, repr(item.tzinfo)))
     return to_hashable(item, fallback_to_pickle)
 
 
@@ -1019,6 +1030,8 @@ def _hashable_pandas_array(
 
 
 def _hashable_pandas_dtype(dtype: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
+    if isinstance(dtype, np.dtype):
+        return ("np.dtype", _hashable_numpy_dtype(dtype, fallback_to_pickle))
     if isinstance(dtype, pandas.CategoricalDtype):
         return (
             "CategoricalDtype",
@@ -1156,7 +1169,7 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     m = _HASH_MARKER
     pandas = sys.modules.get("pandas")
     if pandas is not None and obj is pandas.NA:
-        return (m, _MissingToken.PANDAS_NA)
+        return _PANDAS_NA_KEY
 
     # A read-only structured scalar may pass hash() without encoding its dtype.
     if isinstance(obj, np.void):
