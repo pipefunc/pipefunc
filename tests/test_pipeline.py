@@ -829,11 +829,15 @@ def test_pickle_pipefunc_with_hook_referencing_its_pipeline() -> None:
         restored.run("y", kwargs={})
 
 
-def test_pickle_pipeline_functions_with_hook_referencing_their_pipeline() -> None:
+@pytest.mark.parametrize("method", ["pickle", "deepcopy"])
+def test_pickle_pipeline_functions_with_hook_referencing_their_pipeline(method: str) -> None:
     pipeline = Pipeline([PipeFunc(lambda x: x + 1, "y"), PipeFunc(lambda y: y + 1, "z")])
     pipeline["z"].post_execution_hook = _PipelineHook(pipeline)
 
-    functions = pickle.loads(pickle.dumps(pipeline.functions))  # noqa: S301
+    if method == "pickle":
+        functions = pickle.loads(pickle.dumps(pipeline.functions))  # noqa: S301
+    else:
+        functions = copy.deepcopy(pipeline.functions)
     restored_g = functions[1]
     restored_pipeline = restored_g.post_execution_hook.pipeline
     assert restored_pipeline.functions is functions

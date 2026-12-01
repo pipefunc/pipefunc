@@ -576,13 +576,11 @@ class Pipeline:
         self.__dict__.pop("_internal_cache", None)
         self.__dict__.pop("_last_validated_run_kwargs", None)
         functions = getattr(self, "functions", None)
-        if functions:
+        if functions is not None:
             for f in functions:
                 # A cyclic reference can restore the pipeline before the function's state.
                 f.__dict__.setdefault("_pipelines", weakref.WeakSet()).add(self)
-            self.__dict__.pop("_relink_functions_pending", None)
-        elif functions is not None:
-            # When the pickled root is the functions list, it is still being populated.
+            # A cyclic restore may still be populating the functions list.
             self._relink_functions_pending = True
 
     def __call__(
@@ -776,10 +774,9 @@ class Pipeline:
             self._visit_run_kwargs(name, flat_scope_kwargs, used, visited)
         unused = flat_scope_kwargs.keys() - used
         if not unused:
-            if self.__dict__.get("_relink_functions_pending") and self.functions:
+            if self.__dict__.pop("_relink_functions_pending", False):
                 for f in self.functions:
                     f._pipelines.add(self)
-                self.__dict__.pop("_relink_functions_pending", None)
             # Cache only signatures valid regardless of `allow_unused`.
             cached_output = output_name.copy() if isinstance(output_name, list) else output_name
             last_validated[0] = (cached_output, frozenset(flat_scope_kwargs))
