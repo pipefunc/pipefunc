@@ -1013,12 +1013,27 @@ def _hashable_missing_value(  # noqa: PLR0911
         return _PANDAS_NAT_KEY
     if isinstance(item, datetime) and item.tzinfo is not None:
         tz = item.tzinfo
-        tz_id = (
-            getattr(tz, "key", None)
-            or getattr(tz, "zone", None)
-            or to_hashable(tz, fallback_to_pickle)
+        tz_cls = type(tz)
+        tz_id: Any = getattr(tz, "key", None) or getattr(tz, "zone", None)
+        if tz_id is None:
+            try:
+                hash(tz)
+            except TypeError:
+                tz_id = repr(tz)
+            else:
+                tz_id = tz
+        return _TaggedKey(
+            "tz_datetime",
+            (
+                tp,
+                item.isoformat(),
+                item.fold,
+                tz_cls.__module__,
+                tz_cls.__qualname__,
+                tz_id,
+                item.utcoffset(),
+            ),
         )
-        return _TaggedKey("tz_datetime", (tp, item.isoformat(), item.fold, tz_id, item.utcoffset()))
     return to_hashable(item, fallback_to_pickle)
 
 

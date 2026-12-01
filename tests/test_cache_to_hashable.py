@@ -785,6 +785,37 @@ def test_numpy_aware_datetime_keys_distinguish_zones_with_same_abbreviation() ->
     assert _pickle_key(first) != _pickle_key(second)
 
 
+def test_dateutil_timezone_keys_without_pickle_fallback(pd: ModuleType) -> None:
+    tz = pytest.importorskip("dateutil.tz")
+
+    for series in (
+        pd.Series(pd.date_range("2026-01-01", periods=2, tz=tz.UTC)),
+        pd.Series(pd.date_range("2026-01-01", periods=2, tz=tz.gettz("America/New_York"))),
+        pd.Series([datetime(2026, 1, 1, tzinfo=tz.tzoffset(None, 19800))], dtype=object),
+    ):
+        _strict_key(series)
+
+    first, second = (
+        _strict_key(pd.Series([datetime(2026, 1, 1, tzinfo=tz.gettz(name))], dtype=object))
+        for name in ("America/Chicago", "America/Mexico_City")
+    )
+    assert first != second
+    assert _pickle_key(first) != _pickle_key(second)
+
+
+def test_datetime_keys_distinguish_timezone_providers_with_the_same_name() -> None:
+    # Pickle cannot serialize this local type, just as with pytz's dynamic classes.
+    class LocalChicago(_CentralTime):
+        zone = "America/Chicago"
+
+    first, second = (
+        _strict_key(np.ma.array([datetime(2026, 1, 1, tzinfo=zone)], dtype=object))
+        for zone in (ZoneInfo(LocalChicago.zone), LocalChicago(LocalChicago.zone))
+    )
+    assert first != second
+    assert _pickle_key(first) != _pickle_key(second)
+
+
 def test_numpy_aware_datetime_keys_independent_of_pandas(
     pd: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
