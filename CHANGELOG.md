@@ -5,6 +5,185 @@ If it is out of date, please run
 
 GITHUB_TOKEN=$(gh auth token) uv run .github/generate-release-notes.py
 
+## v0.93.4 (2026-12-01)
+
+### Closed Issues
+
+- to_hashable doesn't recursively convert numpy object-array elements, breaking map() caching for list/array-valued mapped outputs ([#987](https://github.com/pipefunc/pipefunc/issues/987))
+
+### 🐛 Bug Fixes
+
+- Fix to_hashable cache-key collisions and edge cases ([#1005](https://github.com/pipefunc/pipefunc/pull/1005))
+- Recursively hash elements of numpy object arrays in to_hashable ([#1000](https://github.com/pipefunc/pipefunc/pull/1000))
+
+### 📦 Dependencies
+
+- ⬆️ Update astral-sh/setup-uv action to v10.4.0 ([#1002](https://github.com/pipefunc/pipefunc/pull/1002))
+
+### 📊 Stats
+
+- `.yml`: +3 lines, -3 lines
+- `.py`: +1250 lines, -115 lines
+
+## v0.93.3 (2026-12-01)
+
+### Closed Issues
+
+- kwargs are not checked for validity before running when using pipeline.run ([#375](https://github.com/pipefunc/pipefunc/issues/375))
+
+### 🐛 Bug Fixes
+
+- Make one adaptive dimension a Learner1D again ([#1004](https://github.com/pipefunc/pipefunc/pull/1004))
+- Check `Pipeline.run` arguments before running any function ([#1003](https://github.com/pipefunc/pipefunc/pull/1003))
+
+### 📦 Dependencies
+
+- ⬆️ Update release-drafter/release-drafter action to v7.11.0 ([#1001](https://github.com/pipefunc/pipefunc/pull/1001))
+- ⬆️ Update astral-sh/setup-uv action to v10.3.3 ([#999](https://github.com/pipefunc/pipefunc/pull/999))
+- ⬆️ Update astral-sh/setup-uv action to v10.3.2 ([#997](https://github.com/pipefunc/pipefunc/pull/997))
+- ⬆️ Update python to v3.15.2 ([#998](https://github.com/pipefunc/pipefunc/pull/998))
+- ⬆️ Update astral-sh/setup-uv action to v10.3.1 ([#996](https://github.com/pipefunc/pipefunc/pull/996))
+- ⬆️ Update python to v3.15.1 ([#995](https://github.com/pipefunc/pipefunc/pull/995))
+- ⬆️ Update python to v3.15.0 ([#994](https://github.com/pipefunc/pipefunc/pull/994))
+- ⬆️ Update release-drafter/release-drafter action to v7.10.0 ([#992](https://github.com/pipefunc/pipefunc/pull/992))
+- ⬆️ Update astral-sh/setup-uv action to v10.3.0 ([#993](https://github.com/pipefunc/pipefunc/pull/993))
+- ⬆️ Update release-drafter/release-drafter action to v7.9.0 ([#990](https://github.com/pipefunc/pipefunc/pull/990))
+- ⬆️ Update release-drafter/release-drafter action to v7.8.0 ([#989](https://github.com/pipefunc/pipefunc/pull/989))
+- ⬆️ Update python to v3.14.8 ([#988](https://github.com/pipefunc/pipefunc/pull/988))
+
+### 📊 Stats
+
+- `.yml`: +4 lines, -4 lines
+- `.yaml`: +2 lines, -2 lines
+- `.py`: +195 lines, -25 lines
+
+## v0.93.2 (2026-09-21)
+
+### Closed Issues
+
+- ImportError: The 'graphviz_anywidget' package is required when `Pipefunc[plotting]` is installed ([#984](https://github.com/pipefunc/pipefunc/issues/984))
+- `map(output_names=...)` doesn't persist the pipeline cache across calls ([#974](https://github.com/pipefunc/pipefunc/issues/974))
+
+### 🤖 CI
+
+- Avoid Python 3.13t dependency build timeouts ([#986](https://github.com/pipefunc/pipefunc/pull/986))
+
+### 📦 Dependencies
+
+- ⬆️ Update astral-sh/setup-uv action to v10 ([#983](https://github.com/pipefunc/pipefunc/pull/983))
+- ⬆️ Update python to v3.14.7 ([#982](https://github.com/pipefunc/pipefunc/pull/982))
+- ⬆️ Update CodSpeedHQ/action action to v5 ([#981](https://github.com/pipefunc/pipefunc/pull/981))
+- ⬆️ Update release-drafter/release-drafter action to v7.7.0 ([#980](https://github.com/pipefunc/pipefunc/pull/980))
+- ⬆️ Update ghcr.io/astral-sh/uv Docker tag to v0.11.30 ([#962](https://github.com/pipefunc/pipefunc/pull/962))
+- ⬆️ Update actions/checkout action to v7 ([#970](https://github.com/pipefunc/pipefunc/pull/970))
+- ⬆️ Update actions/setup-python action to v7 ([#977](https://github.com/pipefunc/pipefunc/pull/977))
+- ⬆️ Update release-drafter/release-drafter action to v7.6.0 ([#971](https://github.com/pipefunc/pipefunc/pull/971))
+- ⬆️ Update astral-sh/setup-uv action to v8.3.2 ([#973](https://github.com/pipefunc/pipefunc/pull/973))
+- ⬆️ Update marocchino/sticky-pull-request-comment action to v3.0.5 ([#972](https://github.com/pipefunc/pipefunc/pull/972))
+
+### 📝 Other
+
+- Changing Required Extra in Error Message ([#985](https://github.com/pipefunc/pipefunc/pull/985))
+
+### 📊 Stats
+
+- `.yml`: +14 lines, -14 lines
+- `.yaml`: +4 lines, -4 lines
+- `.py`: +18 lines, -9 lines
+- `other`: +1 lines, -1 lines
+
+## v0.93.1 (2026-07-19)
+
+### Closed Issues
+
+- Cache returns stale results after editing a function (function body not part of cache key) ([#964](https://github.com/pipefunc/pipefunc/issues/964))
+- First-class `polars.DataFrame` support ([#879](https://github.com/pipefunc/pipefunc/issues/879))
+
+### 🐛 Bug Fixes
+
+- Preserve cache for map subpipelines ([#975](https://github.com/pipefunc/pipefunc/pull/975))
+- Include a fingerprint of the function body in cache keys ([#965](https://github.com/pipefunc/pipefunc/pull/965))
+
+### 🧹 Maintenance
+
+- Restore NumPy 2.5 CI compatibility ([#976](https://github.com/pipefunc/pipefunc/pull/976))
+
+### 📦 Dependencies
+
+- ⬆️ Update python to v3.14.6 ([#963](https://github.com/pipefunc/pipefunc/pull/963))
+- ⬆️ Update release-drafter/release-drafter action to v7.4.0 ([#969](https://github.com/pipefunc/pipefunc/pull/969))
+
+### 📚 Documentation
+
+- Add polars to docs/conda environments to fix Read the Docs build ([#967](https://github.com/pipefunc/pipefunc/pull/967))
+
+### 📊 Stats
+
+- `.py`: +295 lines, -18 lines
+- `.yml`: +5 lines, -1 lines
+- `.yaml`: +3 lines, -2 lines
+- `.md`: +11 lines, -3 lines
+
+## v0.93.0 (2026-06-10)
+
+### Closed Issues
+
+- Improvements / suggestions by ([#902](https://github.com/pipefunc/pipefunc/issues/902))
+
+### ✨ Enhancements
+
+- Store polars DataFrames as Parquet and support `pl.LazyFrame` inputs ([#966](https://github.com/pipefunc/pipefunc/pull/966))
+
+### 📊 Stats
+
+- `.md`: +41 lines, -0 lines
+- `.py`: +356 lines, -7 lines
+
+## v0.92.0 (2026-06-10)
+
+### 🐛 Bug Fixes
+
+- Mutating returned results leaks into cached copy reused by Pipeline.run ([#905](https://github.com/pipefunc/pipefunc/pull/905))
+- Avoid unsafe fork in threaded process pools ([#958](https://github.com/pipefunc/pipefunc/pull/958))
+
+### ✨ Enhancements
+
+- Accept flexible `output_names` types in `map`, `map_async`, and `subpipeline` ([#961](https://github.com/pipefunc/pipefunc/pull/961))
+- Preserve signature and docs of functions wrapped by `@pipefunc` ([#960](https://github.com/pipefunc/pipefunc/pull/960))
+- Make `output_name` optional in `Pipeline.run` ([#959](https://github.com/pipefunc/pipefunc/pull/959))
+
+### 📦 Dependencies
+
+- ⬆️ Update ghcr.io/astral-sh/uv Docker tag to v0.11.19 ([#944](https://github.com/pipefunc/pipefunc/pull/944))
+- ⬆️ Update release-drafter/release-drafter action to v7 ([#947](https://github.com/pipefunc/pipefunc/pull/947))
+- ⬆️ Update mamba-org/setup-micromamba action to v3 ([#949](https://github.com/pipefunc/pipefunc/pull/949))
+- ⬆️ Update codecov/codecov-action action to v7 ([#957](https://github.com/pipefunc/pipefunc/pull/957))
+- ⬆️ Update astral-sh/setup-uv action to v8 ([#952](https://github.com/pipefunc/pipefunc/pull/952))
+- ⬆️ Update marocchino/sticky-pull-request-comment action to v3 ([#953](https://github.com/pipefunc/pipefunc/pull/953))
+- ⬆️ Update python to v3.14.5 ([#954](https://github.com/pipefunc/pipefunc/pull/954))
+- ⬆️ Update python to v3.14.4 ([#950](https://github.com/pipefunc/pipefunc/pull/950))
+- ⬆️ Update release-drafter/release-drafter action to v6.4.0 ([#945](https://github.com/pipefunc/pipefunc/pull/945))
+
+### 📝 Other
+
+- Tone down README emojis ([#955](https://github.com/pipefunc/pipefunc/pull/955))
+
+### 🧪 Testing
+
+- Stabilize failed heartbeat status test ([#956](https://github.com/pipefunc/pipefunc/pull/956))
+
+### 📚 Documentation
+
+- Update `CHANGELOG.md` until v0.91.1 ([#943](https://github.com/pipefunc/pipefunc/pull/943))
+
+### 📊 Stats
+
+- `.yml`: +9 lines, -9 lines
+- `.yaml`: +2 lines, -2 lines
+- `.md`: +366 lines, -18 lines
+- `.py`: +580 lines, -83 lines
+- `other`: +1 lines, -1 lines
+
 ## v0.91.1 (2026-03-06)
 
 ### 🧹 Maintenance
@@ -886,18 +1065,17 @@ GITHUB_TOKEN=$(gh auth token) uv run .github/generate-release-notes.py
 
 - Allow adding ND axis with `add_mapspec_axis` ([#717](https://github.com/pipefunc/pipefunc/pull/717))
 
-### 🤖 CI
-
-- Set `fetch-depth: 0` ([#713](https://github.com/pipefunc/pipefunc/pull/713))
-
 ### 📊 Stats
 
 - `.py`: +127 lines, -5 lines
-- `.yml`: +2 lines, -0 lines
 - `.yaml`: +1 lines, -1 lines
 - `.md`: +44 lines, -0 lines
 
 ## v0.66.0 (2025-04-08)
+
+### 🤖 CI
+
+- Set `fetch-depth: 0` ([#713](https://github.com/pipefunc/pipefunc/pull/713))
 
 ### 🧹 Maintenance
 
@@ -909,6 +1087,7 @@ GITHUB_TOKEN=$(gh auth token) uv run .github/generate-release-notes.py
 
 ### 📊 Stats
 
+- `.yml`: +2 lines, -0 lines
 - `.py`: +150 lines, -48 lines
 
 ## v0.65.1 (2025-04-08)
