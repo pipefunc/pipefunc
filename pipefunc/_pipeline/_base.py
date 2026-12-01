@@ -17,7 +17,6 @@ import inspect
 import os
 import time
 import warnings
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -550,38 +549,11 @@ class Pipeline:
     def _internal_cache(self) -> _PipelineInternalCache:
         return _PipelineInternalCache()
 
-    @functools.cached_property
-    def _last_validated_run_kwargs(
-        self,
-    ) -> list[tuple[OUTPUT_TYPE | list[OUTPUT_TYPE], frozenset[str]] | None]:
-        # Use one fixed slot outside _internal_cache's existing pickle layout.
-        return [None]
-
     def _clear_internal_cache(self) -> None:
-        clear_cached_properties(self, Pipeline)
+        clear_cached_properties(self)
         for f in self.functions:
             # `clear_pipelines=False` to avoid infinite recursion
             f._clear_internal_cache(clear_pipelines=False)
-
-    def __setstate__(
-        self,
-        state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any]],
-    ) -> None:
-        """Restore the pipeline and reconnect cache invalidation after unpickling."""
-        dict_state, slot_state = state if isinstance(state, tuple) else (state, {})
-        if dict_state is not None:
-            self.__dict__.update(dict_state)
-        for name, value in slot_state.items():
-            setattr(self, name, value)
-        self.__dict__.pop("_internal_cache", None)
-        self.__dict__.pop("_last_validated_run_kwargs", None)
-        functions = getattr(self, "functions", None)
-        if functions is not None:
-            for f in functions:
-                # A cyclic reference can restore the pipeline before the function's state.
-                f.__dict__.setdefault("_pipelines", weakref.WeakSet()).add(self)
-            # A cyclic restore may still be populating the functions list.
-            self._relink_functions_pending = True
 
     def __call__(
         self,
@@ -750,14 +722,12 @@ class Pipeline:
         ``_get_func_args`` does, without calling any, so a mistake in
         ``kwargs`` is reported before the functions that come before it run.
         """
-        last_validated = self._last_validated_run_kwargs
-        cached = last_validated[0]
-        if (
-            cached is not None
-            and cached[0] == output_name
-            and flat_scope_kwargs.keys() == cached[1]
-        ):
-            return
+        if not isinstance(output_name, list):
+            # Fast path for the common case where only root inputs are supplied.
+            root_args = set(self.root_args(output_name))
+            kw_keys = flat_scope_kwargs.keys()
+            if kw_keys <= root_args <= kw_keys | self.defaults.keys():
+                return
 
         output_names = output_name if isinstance(output_name, list) else (output_name,)
         # Also reject requested outputs supplied in nested scopes.
@@ -772,15 +742,7 @@ class Pipeline:
         visited: set[OUTPUT_TYPE] = set()
         for name in output_names:
             self._visit_run_kwargs(name, flat_scope_kwargs, used, visited)
-        unused = flat_scope_kwargs.keys() - used
-        if not unused:
-            if self.__dict__.pop("_relink_functions_pending", False):
-                for f in self.functions:
-                    f._pipelines.add(self)
-            # Cache only signatures valid regardless of `allow_unused`.
-            cached_output = output_name.copy() if isinstance(output_name, list) else output_name
-            last_validated[0] = (cached_output, frozenset(flat_scope_kwargs))
-        elif not allow_unused:
+        if not allow_unused and (unused := flat_scope_kwargs.keys() - used):
             unused_str = ", ".join(sorted(unused))
             msg = f"Unused keyword arguments: `{unused_str}`. {kwargs=}, used_parameters={used}"
             raise UnusedParametersError(msg)

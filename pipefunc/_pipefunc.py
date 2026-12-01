@@ -260,7 +260,7 @@ class PipeFunc(Generic[P, R]):
         self.profile = profile
         self._renames: dict[str, str] = renames or {}
         self._defaults: dict[str, Any] = defaults or {}
-        self._bound: dict[str, Any] = bound.copy() if bound else {}
+        self._bound: dict[str, Any] = bound or {}
         self.resources = Resources.maybe_from_dict(resources)
         self.resources_variable = resources_variable
         self.resources_scope: Literal["map", "element"] = resources_scope
@@ -997,7 +997,7 @@ class PipeFunc(Generic[P, R]):
 
         """
         self.__dict__.update(state)
-        self.__dict__.setdefault("_pipelines", weakref.WeakSet())
+        self._pipelines = weakref.WeakSet()
         self.func = cloudpickle.loads(self.func)
         self.resources = cloudpickle.loads(self.resources) if self.resources is not None else None
 
@@ -1377,7 +1377,7 @@ class NestedPipeFunc(PipeFunc):
         self._profile = False
         self.print_error = True
         self._renames: dict[str, str] = renames or {}
-        self._bound: dict[str, Any] = bound.copy() if bound else {}
+        self._bound: dict[str, Any] = bound or {}
         self._defaults: dict[str, Any] = {
             k: v
             for k, v in self.pipeline.defaults.items()
