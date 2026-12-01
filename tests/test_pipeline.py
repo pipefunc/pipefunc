@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import gc
 import importlib.util
 import pickle
 import re
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -210,6 +212,29 @@ def test_output_name_in_kwargs() -> None:
     p = Pipeline([f])
     with pytest.raises(ValueError, match="cannot be provided in"):
         assert p("a", a=1)
+
+
+def test_scoped_output_name_in_nested_kwargs() -> None:
+    @pipefunc(output_name="y")
+    def f(x):
+        pytest.fail("f should not run")
+
+    @pipefunc(output_name="z")
+    def g(y):
+        return 2 * y
+
+    pipeline = Pipeline([f, g])
+    pipeline.update_scope("s", inputs="*", outputs="*")
+    with pytest.raises(ValueError, match="cannot be provided in"):
+        pipeline.run("s.y", kwargs={"s": {"y": 7}})
+    with pytest.raises(ValueError, match="cannot be provided in"):
+        pipeline.run(["s.y", "s.z"], kwargs={"s": {"y": 7}})
+    with pytest.raises(ValueError, match="cannot be provided in"):
+        pipeline.run(["s.y", "s.z"], kwargs={"s": {"y": 7, "x": 1}})
+
+    assert pipeline.run("s.z", kwargs={"s": {"y": 7}}) == 14
+    with pytest.raises(UnusedParametersError, match=r"Unused keyword arguments: `s\.x`\."):
+        pipeline.run("s.z", kwargs={"s": {"y": 7, "x": 1}})
 
 
 @pytest.mark.skipif(not has_psutil, reason="psutil not installed")
@@ -637,6 +662,106 @@ def test_missing_kw() -> None:
         match=re.escape("Missing value for argument `b` in `f(...) → c`."),
     ):
         pipeline("c", a=1)
+
+
+@pytest.mark.parametrize("full_output", [False, True])
+def test_run_checks_kwargs_before_running(full_output: bool) -> None:
+    calls = []
+
+    @pipefunc(output_name="y")
+    def f(x):
+        calls.append("f")
+        return x + 1
+
+    @pipefunc(output_name="z")
+    def g(y, b):
+        return y + b
+
+    pipeline = Pipeline([f, g])
+    with pytest.raises(
+        ValueError,
+        match=re.escape("Missing value for argument `b` in `g(...) → z`."),
+    ):
+        pipeline.run("z", kwargs={"x": 1}, full_output=full_output)
+    with pytest.raises(UnusedParametersError, match="Unused keyword arguments: `c`."):
+        pipeline.run("z", kwargs={"x": 1, "b": 2, "c": 3}, full_output=full_output)
+    assert calls == []  # neither mistake let `f` run first
+
+    # A given intermediate output stands in for the inputs it is made from
+    assert pipeline.run("z", kwargs={"y": 2, "b": 3}) == 5
+    with pytest.raises(UnusedParametersError, match="Unused keyword arguments: `x`."):
+        pipeline.run("z", kwargs={"x": 1, "y": 2, "b": 3})
+    assert calls == []
+
+
+@pytest.mark.parametrize("full_output", [False, True])
+def test_run_unused_kwargs_with_cached_result(full_output: bool) -> None:
+    @pipefunc(output_name="y", cache=True)
+    def f(x):
+        return x + 1
+
+    pipeline = Pipeline([f], cache_type="simple")
+    result = pipeline.run("y", kwargs={"x": 1}, full_output=full_output)
+    assert result == ({"x": 1, "y": 2} if full_output else 2)
+    # The result now comes from the cache, which must not hide the extra argument
+    with pytest.raises(UnusedParametersError, match="Unused keyword arguments: `c`."):
+        pipeline.run("y", kwargs={"x": 1, "c": 3}, full_output=full_output)
+
+
+def test_run_does_not_retain_kwargs() -> None:
+    class Input:
+        pass
+
+    @pipefunc(output_name="out")
+    def f(x):
+        return 1
+
+    pipeline = Pipeline([f])
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        obj = Input()
+        ref = weakref.ref(obj)
+        assert pipeline.run("out", kwargs={"x": obj}) == 1
+        del obj
+        assert ref() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def test_run_checks_kwargs_for_partially_overridden_tuple_output() -> None:
+    calls = []
+
+    @pipefunc(output_name=("a", "b"))
+    def f(x):
+        calls.append(x)
+        return x, 2 * x
+
+    @pipefunc(output_name="out")
+    def g(a, b):
+        return a + b
+
+    pipeline = Pipeline([f, g])
+    for output_name in (("a", "b"), "out"):
+        with pytest.raises(ValueError, match="Missing value for argument `x`"):
+            pipeline.run(output_name, kwargs={"a": 7})
+    assert not calls
+    assert pipeline.run("out", kwargs={"a": 7, "x": 2}) == 11
+
+
+def test_run_checks_kwargs_for_all_requested_outputs() -> None:
+    @pipefunc(output_name="out1")
+    def f(x):
+        pytest.fail("out1 should not run")
+
+    @pipefunc(output_name="out2")
+    def g(y):
+        return y
+
+    pipeline = Pipeline([f, g])
+    with pytest.raises(ValueError, match="Missing value for argument `y`"):
+        pipeline.run(["out1", "out2"], kwargs={"x": 1})
 
 
 def test_join_pipelines() -> None:
