@@ -591,7 +591,6 @@ class Pipeline:
         flat_scope_kwargs: dict[str, Any],
         all_results: dict[OUTPUT_TYPE, Any],
         full_output: bool,
-        used_parameters: set[str | None],
     ) -> dict[str, Any]:
         # Used in _run
         func_args = {}
@@ -606,15 +605,13 @@ class Pipeline:
                     flat_scope_kwargs=flat_scope_kwargs,
                     all_results=all_results,
                     full_output=full_output,
-                    used_parameters=used_parameters,
                 )
             elif arg in self.defaults:
                 value = self.defaults[arg]
-            else:
+            else:  # pragma: no cover
                 msg = f"Missing value for argument `{arg}` in `{func}`."
                 raise ValueError(msg)
             func_args[arg] = value
-            used_parameters.add(arg)
         func._convert_lazyframe_kwargs(func_args)
         return func_args
 
@@ -631,7 +628,6 @@ class Pipeline:
         flat_scope_kwargs: dict[str, Any],
         all_results: dict[OUTPUT_TYPE, Any],
         full_output: bool,
-        used_parameters: set[str | None],
     ) -> Any:
         if output_name in all_results:
             return all_results[output_name]
@@ -656,7 +652,6 @@ class Pipeline:
                 output_name,
                 all_results,
                 full_output,
-                used_parameters,
                 self.lazy,
             )
             if return_now:
@@ -667,7 +662,6 @@ class Pipeline:
             flat_scope_kwargs,
             all_results,
             full_output,
-            used_parameters,
         )
 
         if result_from_cache:
@@ -714,6 +708,66 @@ class Pipeline:
             )
             raise RuntimeError(msg)
 
+    def _check_run_kwargs(
+        self,
+        output_name: OUTPUT_TYPE | list[OUTPUT_TYPE],
+        flat_scope_kwargs: dict[str, Any],
+        kwargs: dict[str, Any],
+        *,
+        allow_unused: bool,
+    ) -> None:
+        """Raise if ``run`` would miss an argument or leave one unused.
+
+        Resolves the arguments of every function ``run`` would call the way
+        ``_get_func_args`` does, without calling any, so a mistake in
+        ``kwargs`` is reported before the functions that come before it run.
+        """
+        if not isinstance(output_name, list):
+            # Fast path for the common case where only root inputs are supplied.
+            root_args = set(self.root_args(output_name))
+            kw_keys = flat_scope_kwargs.keys()
+            if kw_keys <= root_args <= kw_keys | self.defaults.keys():
+                return
+
+        output_names = output_name if isinstance(output_name, list) else (output_name,)
+        # Also reject requested outputs supplied in nested scopes.
+        for name in output_names:
+            if name in flat_scope_kwargs:
+                msg = (
+                    f"The `output_name='{name}'` argument cannot be provided in `kwargs={kwargs}`."
+                )
+                raise ValueError(msg)
+
+        used: set[str] = set()
+        visited: set[OUTPUT_TYPE] = set()
+        for name in output_names:
+            self._visit_run_kwargs(name, flat_scope_kwargs, used, visited)
+        if not allow_unused and (unused := flat_scope_kwargs.keys() - used):
+            unused_str = ", ".join(sorted(unused))
+            msg = f"Unused keyword arguments: `{unused_str}`. {kwargs=}, used_parameters={used}"
+            raise UnusedParametersError(msg)
+
+    def _visit_run_kwargs(
+        self,
+        output_name: OUTPUT_TYPE,
+        flat_scope_kwargs: dict[str, Any],
+        used: set[str],
+        visited: set[OUTPUT_TYPE],
+    ) -> None:
+        func = self.output_to_func[output_name]
+        if func.output_name in visited:
+            return
+        visited.add(func.output_name)
+        for arg in func.parameters:
+            used.add(arg)
+            if arg in func._bound or arg in flat_scope_kwargs:
+                continue
+            if arg in self.output_to_func:
+                self._visit_run_kwargs(arg, flat_scope_kwargs, used, visited)
+            elif arg not in self.defaults:
+                msg = f"Missing value for argument `{arg}` in `{func}`."
+                raise ValueError(msg)
+
     def run(
         self,
         output_name: OUTPUT_TYPE | list[OUTPUT_TYPE] | None = None,
@@ -755,28 +809,17 @@ class Pipeline:
         self._validate_run_output_name(kwargs, output_name)
         self._validate_scoped_parameters(kwargs)
         flat_scope_kwargs = self._flatten_scopes(kwargs)
+        self._check_run_kwargs(output_name, flat_scope_kwargs, kwargs, allow_unused=allow_unused)
 
         all_results: dict[OUTPUT_TYPE, Any] = flat_scope_kwargs.copy()  # type: ignore[assignment]
-        used_parameters: set[str | None] = set()
-        output_names = [output_name] if not isinstance(output_name, list) else output_name
-        for _output_name in output_names:
+        output_names = output_name if isinstance(output_name, list) else (output_name,)
+        for name in output_names:
             self._run(
-                output_name=_output_name,
+                output_name=name,
                 flat_scope_kwargs=flat_scope_kwargs,
                 all_results=all_results,
                 full_output=full_output,
-                used_parameters=used_parameters,
             )
-
-        # if has None, result was from cache, so we don't know which parameters were used
-        if (
-            not allow_unused
-            and None not in used_parameters
-            and (unused := flat_scope_kwargs.keys() - set(used_parameters))
-        ):
-            unused_str = ", ".join(sorted(unused))
-            msg = f"Unused keyword arguments: `{unused_str}`. {kwargs=}, {used_parameters=}"
-            raise UnusedParametersError(msg)
 
         if full_output:
             return all_results

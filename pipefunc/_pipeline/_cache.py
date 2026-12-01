@@ -115,7 +115,6 @@ def get_result_from_cache(
     output_name: OUTPUT_TYPE,
     all_results: dict[OUTPUT_TYPE, Any],
     full_output: bool,
-    used_parameters: set[str | None],
     lazy: bool = False,  # noqa: FBT002
 ) -> tuple[bool, bool]:
     from ._base import _update_all_results
@@ -127,6 +126,5 @@ def get_result_from_cache(
         _update_all_results(func, r, output_name, all_results, lazy)
         result_from_cache = True
         if not full_output:
-            used_parameters.add(None)  # indicate that the result was from cache
             return True, result_from_cache
     return False, result_from_cache

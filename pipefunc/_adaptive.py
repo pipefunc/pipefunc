@@ -100,7 +100,7 @@ def to_adaptive_learner(
     n = len(adaptive_dimensions)
     if n == 1:
         learner = Learner1D(function, bounds[0], loss_per_interval=loss_function)
-    if n == 2:  # noqa: PLR2004
+    elif n == 2:  # noqa: PLR2004
         learner = Learner2D(function, bounds, loss_per_triangle=loss_function)
     else:
         learner = LearnerND(function, bounds, loss_per_simplex=loss_function)
