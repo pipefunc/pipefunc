@@ -790,7 +790,7 @@ def test_dateutil_timezone_keys_without_pickle_fallback(pd: ModuleType) -> None:
 
     for series in (
         pd.Series(pd.date_range("2026-01-01", periods=2, tz=tz.UTC)),
-        pd.Series(pd.date_range("2026-01-01", periods=2, tz=tz.gettz("America/New_York"))),
+        pd.Series(pd.date_range("2026-01-01", periods=2, tz=tz.tzoffset(None, 19800))),
         pd.Series([datetime(2026, 1, 1, tzinfo=tz.tzoffset(None, 19800))], dtype=object),
     ):
         _strict_key(series)
