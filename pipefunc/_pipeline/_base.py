@@ -17,6 +17,7 @@ import inspect
 import os
 import time
 import warnings
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -550,17 +551,25 @@ class Pipeline:
         return _PipelineInternalCache()
 
     def _clear_internal_cache(self) -> None:
-        clear_cached_properties(self)
+        clear_cached_properties(self, Pipeline)
         for f in self.functions:
             # `clear_pipelines=False` to avoid infinite recursion
             f._clear_internal_cache(clear_pipelines=False)
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
+    def __setstate__(
+        self,
+        state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any]],
+    ) -> None:
         """Restore the pipeline and reconnect cache invalidation after unpickling."""
-        self.__dict__.update(state)
+        dict_state, slot_state = state if isinstance(state, tuple) else (state, {})
+        if dict_state is not None:
+            self.__dict__.update(dict_state)
+        for name, value in slot_state.items():
+            setattr(self, name, value)
         self.__dict__.pop("_internal_cache", None)
-        for f in self.functions:
-            f._pipelines.add(self)
+        for f in getattr(self, "functions", ()):
+            # A cyclic reference can restore the pipeline before its functions.
+            f.__dict__.setdefault("_pipelines", weakref.WeakSet()).add(self)
 
     def __call__(
         self,
@@ -729,12 +738,13 @@ class Pipeline:
         ``_get_func_args`` does, without calling any, so a mistake in
         ``kwargs`` is reported before the functions that come before it run.
         """
-        output_key: OUTPUT_TYPE | frozenset[OUTPUT_TYPE] = (
-            frozenset(output_name) if isinstance(output_name, list) else output_name
-        )
-        cache_key = (output_key, frozenset(flat_scope_kwargs))
-        validated = self._internal_cache.validated_run_kwargs
-        if cache_key in validated:
+        cache = self._internal_cache
+        cached = cache.last_validated_run_kwargs
+        if (
+            cached is not None
+            and cached[0] == output_name
+            and flat_scope_kwargs.keys() == cached[1]
+        ):
             return
 
         output_names = output_name if isinstance(output_name, list) else (output_name,)
@@ -753,7 +763,8 @@ class Pipeline:
         unused = flat_scope_kwargs.keys() - used
         if not unused:
             # Cache only signatures valid regardless of `allow_unused`.
-            validated.add(cache_key)
+            cached_output = output_name.copy() if isinstance(output_name, list) else output_name
+            cache.last_validated_run_kwargs = (cached_output, frozenset(flat_scope_kwargs))
         elif not allow_unused:
             unused_str = ", ".join(sorted(unused))
             msg = f"Unused keyword arguments: `{unused_str}`. {kwargs=}, used_parameters={used}"
@@ -2863,15 +2874,13 @@ def _find_nodes_between(
     return reachable_from_inputs & reachable_to_outputs
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _PipelineInternalCache:
     arg_combinations: dict[OUTPUT_TYPE, set[tuple[str, ...]]] = field(default_factory=dict)
     root_args: dict[OUTPUT_TYPE | None, tuple[str, ...]] = field(default_factory=dict)
     func: dict[OUTPUT_TYPE | tuple[OUTPUT_TYPE, ...], _PipelineAsFunc] = field(default_factory=dict)
     func_defaults: dict[OUTPUT_TYPE, dict[str, Any]] = field(default_factory=dict)
-    validated_run_kwargs: set[tuple[OUTPUT_TYPE | frozenset[OUTPUT_TYPE], frozenset[str]]] = field(
-        default_factory=set,
-    )
+    last_validated_run_kwargs: tuple[OUTPUT_TYPE | list[OUTPUT_TYPE], frozenset[str]] | None = None
 
 
 def _rich_info_table(info: dict[str, tuple[str, ...]], *, prints: bool = False) -> Table:

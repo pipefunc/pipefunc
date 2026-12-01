@@ -24,6 +24,8 @@ from pipefunc.typing import Array  # noqa: TC001
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pipefunc._pipeline._types import OUTPUT_TYPE
+
 has_psutil = importlib.util.find_spec("psutil") is not None
 has_rich = importlib.util.find_spec("rich") is not None
 has_xarray = importlib.util.find_spec("xarray") is not None
@@ -711,7 +713,7 @@ def test_run_invalidates_kwargs_validation_cache(mutation: str) -> None:
     pipeline = Pipeline([f, PipeFunc(g, output_name="z", defaults=defaults, bound=bound)])
     kwargs = {"x": 1}
     assert pipeline.run("z", kwargs=kwargs) == 4
-    assert pipeline._internal_cache.validated_run_kwargs == {("z", frozenset(kwargs))}
+    assert pipeline._internal_cache.last_validated_run_kwargs == ("z", frozenset(kwargs))
 
     error: type[Exception] = ValueError
     match = "Missing value for argument `b`"
@@ -738,7 +740,36 @@ def test_run_does_not_cache_unused_kwargs() -> None:
         assert pipeline.run("y", kwargs=kwargs, allow_unused=True) == 2
         with pytest.raises(UnusedParametersError, match=f"Unused keyword arguments: `{extra}`"):
             pipeline.run("y", kwargs=kwargs, allow_unused=False)
-    assert pipeline._internal_cache.validated_run_kwargs == {("y", frozenset({"x"}))}
+    assert pipeline._internal_cache.last_validated_run_kwargs == ("y", frozenset({"x"}))
+
+
+def test_run_caches_only_the_last_validated_signature() -> None:
+    pipeline = Pipeline(
+        [PipeFunc(lambda x: x + 1, "y"), PipeFunc(lambda x, bias=0: x + bias, "z")],
+    )
+    outputs: list[OUTPUT_TYPE] = ["y", "z"]
+    assert pipeline.run(outputs, kwargs={"x": 1}) == (2, 1)
+    cache = pipeline._internal_cache
+    outputs.reverse()
+    assert cache.last_validated_run_kwargs == (["y", "z"], frozenset({"x"}))
+    assert pipeline.run(outputs, kwargs={"x": 1, "bias": 3}) == (4, 2)
+    assert cache.last_validated_run_kwargs == (["z", "y"], frozenset({"x", "bias"}))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_caller_bound_dict_mutation_does_not_affect_pipeline(nested: bool) -> None:
+    bindings = {"bias": 0}
+    if nested:
+        f = PipeFunc(lambda x: x, "intermediate")
+        g = PipeFunc(lambda intermediate, bias: intermediate + bias, "y")
+        func: PipeFunc = NestedPipeFunc([f, g], output_name="y", bound=bindings)
+    else:
+        func = PipeFunc(lambda x, bias: x + bias, "y", bound=bindings)
+    pipeline = Pipeline([func])
+    assert pipeline.run("y", kwargs={"x": 2}) == 2
+    bindings.clear()
+    assert pipeline.run("y", kwargs={"x": 2}) == 2
+    assert func.bound == {"bias": 0}
 
 
 def test_pickle_pipeline_after_run() -> None:
@@ -752,6 +783,60 @@ def test_pickle_pipeline_after_run() -> None:
     restored["y"].update_renames({"x": "other"})
     with pytest.raises(UnusedParametersError, match=r"Unused keyword arguments: `x`\."):
         restored.run("y", kwargs=kwargs)
+
+
+@dataclass
+class _PipelineHook:
+    pipeline: Pipeline
+
+    def __call__(self, func: PipeFunc, _result, _kwargs) -> None:
+        assert self.pipeline["y"] is func
+
+
+def test_pickle_pipefunc_with_hook_referencing_its_pipeline() -> None:
+    pipeline = Pipeline([PipeFunc(lambda x: x + 1, "y", defaults={"x": 1})])
+    pipeline["y"].post_execution_hook = _PipelineHook(pipeline)
+
+    func = pickle.loads(pickle.dumps(pipeline["y"]))  # noqa: S301
+    restored = func.post_execution_hook.pipeline
+    assert restored["y"] is func
+    assert restored.run("y", kwargs={}) == 2
+    func.update_defaults({}, overwrite=True)
+    with pytest.raises(ValueError, match="Missing value for argument `x`"):
+        restored.run("y", kwargs={})
+
+
+class _SlottedPipeline(Pipeline):
+    __slots__ = ("tag",)
+
+    tag: str
+
+
+@pytest.mark.parametrize("method", ["pickle", "deepcopy"])
+def test_copy_slotted_pipeline(method: str) -> None:
+    pipeline = _SlottedPipeline([PipeFunc(lambda x: x + 1, "y", defaults={"x": 1})])
+    pipeline.tag = "example"
+    assert pipeline.run("y", kwargs={}) == 2
+
+    if method == "pickle":
+        restored = pickle.loads(pickle.dumps(pipeline))  # noqa: S301
+    else:
+        restored = copy.deepcopy(pipeline)
+    assert restored.tag == "example"
+    assert restored._internal_cache.last_validated_run_kwargs is None
+    assert restored.run("y", kwargs={}) == 2
+    restored["y"].update_defaults({}, overwrite=True)
+    with pytest.raises(ValueError, match="Missing value for argument `x`"):
+        restored.run("y", kwargs={})
+
+
+def test_pickle_pipeline_with_only_slot_state() -> None:
+    pipeline = _SlottedPipeline.__new__(_SlottedPipeline)
+    pipeline.tag = "example"
+
+    restored = pickle.loads(pickle.dumps(pipeline))  # noqa: S301
+    assert restored.tag == "example"
+    assert restored.__dict__ == {}
 
 
 @pytest.mark.parametrize("full_output", [False, True])
