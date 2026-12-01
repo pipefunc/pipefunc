@@ -14,6 +14,7 @@ import pytest
 from pipefunc.cache import (
     _HASH_MARKER,
     LRUCache,
+    SimpleCache,
     UnhashableError,
     _cloudpickle_key,
     _pickle_key,
@@ -30,6 +31,10 @@ M = _HASH_MARKER
 class _Pair(NamedTuple):
     first: Any
     second: Any
+
+
+class _Node:
+    peers: frozenset["_Node"]
 
 
 def _dtype_key(dtype: Any) -> tuple[str, str]:
@@ -236,6 +241,62 @@ def test_to_hashable_pandas_index_frequency() -> None:
     )
 
 
+@pytest.mark.parametrize("calendar_type", ["holidays", "weekmask"])
+def test_to_hashable_pandas_business_day_calendars(calendar_type: str) -> None:
+    pd = pytest.importorskip("pandas")
+    if calendar_type == "holidays":
+        offsets = [
+            pd.offsets.CustomBusinessDay(holidays=[day]) for day in ("2025-01-06", "2025-01-07")
+        ]
+    else:
+        offsets = [
+            pd.offsets.CustomBusinessDay(calendar=np.busdaycalendar(weekmask=week))
+            for week in ("Tue Thu Fri", "Mon Wed Fri")
+        ]
+    first, second = [pd.date_range("2025-01-03", periods=1, freq=freq) for freq in offsets]
+    assert first.to_list() == second.to_list()
+    assert first.freqstr == second.freqstr == "C"
+    first_key, second_key = _strict_key(first), _strict_key(second)
+    assert first_key != second_key
+    assert _pickle_key(first_key) != _pickle_key(second_key)
+
+    @memoize(cache=SimpleCache())
+    def shift(index):
+        return index.shift(1)[0]
+
+    assert shift(first) == pd.Timestamp("2025-01-07")
+    assert shift(second) == pd.Timestamp("2025-01-06")
+
+
+@pytest.mark.parametrize("scalar", [complex, np.complex64])
+def test_complex_missing_values_hit_cache_and_keep_finite_parts(scalar: type) -> None:
+    pd = pytest.importorskip("pandas")
+    # Pandas 3.1's dtype inference can replace both components with NaN.
+    dtype = object if scalar is np.complex64 else "complex128"
+
+    def make(real: float) -> Any:
+        return pd.Index([scalar(complex(real, float("nan")))], dtype=dtype)
+
+    calls = 0
+
+    @memoize(cache=SimpleCache())
+    def lookup(value: Any) -> int:
+        nonlocal calls
+        calls += 1
+        return calls
+
+    assert (
+        lookup(pd.Index([1 + 2j, complex("nan")]))
+        == lookup(pd.Index([1 + 2j, complex("nan")]))
+        == 1
+    )
+    assert lookup(make(1.0)) == lookup(make(1.0)) == 2
+    assert lookup(make(2.0)) == lookup(make(2.0)) == 3
+    assert _strict_key(make(1.0)) != _strict_key(make(2.0))
+    missing = [complex(1.0, float("nan"))]
+    assert lookup(pd.Index(missing)) == lookup(pd.Index(missing))
+
+
 @pytest.mark.skipif(not has_pandas, reason="pandas not installed")
 def test_to_hashable_pandas_na_in_hashable_tuples() -> None:
     import pandas as pd
@@ -280,8 +341,17 @@ def test_missing_tabular_values_hit_cache_on_repeat(kind: str) -> None:
             return pd.Series([1.0, np.nan])
         if kind == "dates":
             return pd.Series([pd.Timestamp("2025-01-01"), pd.NaT])
+
+        class FloatSubclass(float):
+            pass
+
         return pd.Series(
-            [np.float64("nan"), np.datetime64("NaT", "D"), np.timedelta64("NaT", "s")],
+            [
+                FloatSubclass("nan"),
+                np.float64("nan"),
+                np.datetime64("NaT", "D"),
+                np.timedelta64("NaT", "s"),
+            ],
             dtype=object,
         )
 
@@ -444,6 +514,7 @@ def test_to_hashable_opaque_keys() -> None:
 
 def test_to_hashable_stable_across_hash_seeds() -> None:
     script = """
+from dataclasses import dataclass
 from decimal import Decimal
 from pipefunc.cache import _pickle_key, to_hashable
 frozen = frozenset({'a', 'b', 'c'})
@@ -451,6 +522,14 @@ keys = {'xy', 'ab', b'z', (0, 'c'), ('d', 0), None, 1j, frozen, Decimal('NaN')}
 for obj in (frozen, {frozen: 0, 1: 1}, ({key: 0 for key in keys}, keys), [{1: frozenset({frozen, 'tag'})}]):
     print(_pickle_key(to_hashable(obj)))
 print(_pickle_key({0: [frozen, {"nested": frozenset({frozen, 'tag'})}]}))
+
+@dataclass(frozen=True)
+class Key:
+    tags: frozenset[str]
+
+objects = {Key(frozenset(chars)) for chars in ('ab', 'ac', 'bc', 'az', 'by')}
+print(_pickle_key(to_hashable(objects)))
+print(_pickle_key(to_hashable({obj: 0 for obj in objects})))
 """
     results = [
         subprocess.check_output(
@@ -458,9 +537,23 @@ print(_pickle_key({0: [frozen, {"nested": frozenset({frozen, 'tag'})}]}))
             env={**os.environ, "PYTHONHASHSEED": seed},
             timeout=15,
         )
-        for seed in ("1", "2")
+        for seed in ("1", "2", "4")
     ]
-    assert results[0] == results[1]
+    assert len(set(results)) == 1
+
+
+def test_pickle_key_memoizes_repeated_frozensets() -> None:
+    from pipefunc.cache import _pickle_key_bytes
+
+    shared = frozenset(range(300))
+    assert len(_pickle_key_bytes([shared] * 300)) < 10_000
+
+
+@pytest.mark.timeout(10)
+def test_pickle_key_handles_frozenset_cycles_in_opaque_sort_keys() -> None:
+    left, right = _Node(), _Node()
+    left.peers = right.peers = frozenset({left, right})
+    assert _pickle_key(left.peers)
 
 
 def test_pickle_key_without_frozenset_is_byte_compatible() -> None:
@@ -543,6 +636,48 @@ def test_to_hashable_numpy_masked_array(dtype: Any) -> None:
     assert _strict_key(array) != _strict_key(data)
     explicit.fill_value = 2
     assert _strict_key(array) != _strict_key(explicit)
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "lru"])
+@pytest.mark.parametrize("kind", ["masked", "structured", "structured-list", "structured-subarray"])
+def test_missing_numpy_data_hits_cache_on_repeat(cache_type: str, kind: str) -> None:
+    def make() -> Any:
+        if kind == "masked":
+            return np.ma.masked_invalid([1.0, float("nan")])
+        if kind == "structured-list":
+            return np.array([([float("nan"), (np.datetime64("NaT", "D"),)],)], dtype=[("x", "O")])
+        if kind == "structured-subarray":
+            return np.array([([1.0, float("nan")],)], dtype=[("x", "f8", (2,))])
+        return np.array(
+            [(float("nan"), (np.datetime64("NaT", "D"),))],
+            dtype=[("x", "f8"), ("nested", [("date", "M8[D]")])],
+        )
+
+    calls = 0
+    cache = SimpleCache() if cache_type == "simple" else LRUCache(shared=False)
+
+    @memoize(cache=cache)
+    def lookup(value: Any) -> int:
+        nonlocal calls
+        calls += 1
+        return calls
+
+    obj = make()
+    assert lookup(obj) == lookup(obj) == lookup(make()) == 1
+
+
+def test_memoize_distinguishes_readonly_numpy_void_dtypes() -> None:
+    @memoize(cache=SimpleCache())
+    def name(value: np.void) -> str:
+        assert value.dtype.names is not None
+        return value.dtype.names[0]
+
+    first = np.zeros(1, dtype=[("x", "i4")])
+    second = np.zeros(1, dtype=[("y", "i4")])
+    for arr in (first, second):
+        arr.setflags(write=False)
+    assert name(first[0]) == "x"
+    assert name(second[0]) == "y"
 
 
 def test_to_hashable_numpy_masked_constant() -> None:

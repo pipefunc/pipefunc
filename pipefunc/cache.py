@@ -15,6 +15,7 @@ import time
 import types
 import warnings
 from contextlib import nullcontext, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from io import BytesIO
 from itertools import pairwise, repeat
@@ -687,19 +688,47 @@ class DiskCache(_CacheBase):
         return self.lru_cache.shared if self.with_lru_cache else True
 
 
+_SORTING_FROZENSET_IDS: ContextVar[tuple[int, ...]] = ContextVar(
+    "_SORTING_FROZENSET_IDS",
+    default=(),
+)
+
+
 class _CacheKeyPickler(pickle.Pickler):
+    def __init__(self, buffer: BytesIO) -> None:
+        super().__init__(buffer, protocol=pickle.HIGHEST_PROTOCOL)
+        self._frozenset_cache: dict[int, tuple[frozenset[Any], tuple[Any, ...]]] = {}
+
     def persistent_id(self, obj: Any) -> tuple | None:
         """Sort frozensets without altering the pickle stream for other objects."""
         if type(obj) is frozenset:
-            # Persistent IDs are tagged in the stream, so this cannot collide with a tuple key.
-            return tuple(_canonical_sort(obj))
+            obj_id = id(obj)
+            cached = self._frozenset_cache.get(obj_id)
+            if cached is None:
+                sorting = _SORTING_FROZENSET_IDS.get()
+                if obj_id in sorting:
+                    # An opaque sort key points back to this frozenset. Let pickle handle the cycle.
+                    return None
+                token = _SORTING_FROZENSET_IDS.set((*sorting, obj_id))
+                try:
+                    canonical = tuple(_canonical_sort(obj))
+                finally:
+                    _SORTING_FROZENSET_IDS.reset(token)
+                # Keep the original alive and let pickle memoize the canonical tuple.
+                self._frozenset_cache[obj_id] = (obj, canonical)
+                return canonical
+            return cached[1]
         return None
 
 
-def _pickle_key(obj: Any) -> str:
+def _pickle_key_bytes(obj: Any) -> bytes:
     buffer = BytesIO()
-    _CacheKeyPickler(buffer, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
-    return hashlib.md5(buffer.getbuffer()).hexdigest()  # noqa: S324
+    _CacheKeyPickler(buffer).dump(obj)
+    return buffer.getvalue()
+
+
+def _pickle_key(obj: Any) -> str:
+    return hashlib.md5(_pickle_key_bytes(obj)).hexdigest()  # noqa: S324
 
 
 def _cloudpickle_key(obj: Any) -> str:
@@ -854,7 +883,7 @@ def _opaque_sort_key(obj: Any) -> tuple[str, int, bytes | str]:
     cls = type(obj)
     type_tag = f"{cls.__module__}.{cls.__qualname__}"
     with suppress(Exception):
-        return type_tag, 0, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        return type_tag, 0, _pickle_key_bytes(obj)
     with suppress(Exception):
         return type_tag, 1, cloudpickle.dumps(obj)
     with suppress(Exception):
@@ -936,14 +965,21 @@ _HASH_MARKER = "__CONVERTED__"
 _PANDAS_NA = (_HASH_MARKER, "pandas.NA")
 
 
-def _normalize_tuple_na(obj: tuple, pandas: ModuleType) -> tuple:
-    # Allocate a replacement only once an actual NA is found.
+def _normalize_hashable_tuple(
+    obj: tuple,
+    fallback_to_pickle: bool,
+    numpy: ModuleType | None,
+    pandas: ModuleType | None,
+) -> tuple:
+    # Allocate a replacement only once a member needs normalization.
     parts = None
     for i, item in enumerate(obj):
-        if item is pandas.NA:
+        if pandas is not None and item is pandas.NA:
             value = _PANDAS_NA
         elif isinstance(item, tuple):
-            value = _normalize_tuple_na(item, pandas)
+            value = _normalize_hashable_tuple(item, fallback_to_pickle, numpy, pandas)
+        elif numpy is not None and isinstance(item, numpy.void):
+            value = to_hashable(item, fallback_to_pickle)
         else:
             value = item
         if parts is None and value is not item:
@@ -955,19 +991,36 @@ def _normalize_tuple_na(obj: tuple, pandas: ModuleType) -> tuple:
     return obj._make(parts) if hasattr(obj, "_make") else tuple(parts)
 
 
-def _hashable_missing_value(
+def _hashable_missing_value(  # noqa: PLR0911
     item: Any,
     fallback_to_pickle: bool,
     numpy: ModuleType | None,
     pandas: ModuleType | None,
 ) -> Any:
+    tp = type(item)
+    if tp is float:
+        return item if item == item else (_HASH_MARKER, "float.nan")  # noqa: PLR0124
+    if tp is complex:
+        if math.isnan(item.real) or math.isnan(item.imag):
+            return (_HASH_MARKER, "complex.nan", _nan_sort_key(item.real), _nan_sort_key(item.imag))
+        return item
+    if type(tp) is type and tp in _ATOMIC_TYPES:
+        return item
     if pandas is not None and item is pandas.NaT:
         return (_HASH_MARKER, "pandas.NaT")
     if numpy is not None:
         if isinstance(item, numpy.floating) and numpy.isnan(item):
-            return (_HASH_MARKER, type(item), item.dtype.str, "nan")
+            return (_HASH_MARKER, tp, item.dtype.str, "nan")
+        if isinstance(item, numpy.complexfloating) and numpy.isnan(item):
+            return (
+                _HASH_MARKER,
+                tp,
+                item.dtype.str,
+                _nan_sort_key(item.real),
+                _nan_sort_key(item.imag),
+            )
         if isinstance(item, numpy.datetime64 | numpy.timedelta64) and numpy.isnat(item):
-            return (_HASH_MARKER, type(item), item.dtype.str, "NaT")
+            return (_HASH_MARKER, tp, item.dtype.str, "NaT")
     if isinstance(item, float) and math.isnan(item):
         return (_HASH_MARKER, "float.nan")
     return to_hashable(item, fallback_to_pickle)
@@ -1012,11 +1065,17 @@ def _hashable_pandas_index(index: Any, fallback_to_pickle: bool, pandas: ModuleT
             ),
             tuple(tuple(code.tolist()) for code in index.codes),
         )
+    freq = getattr(index, "freq", None)
+    freq_key = to_hashable(freq, fallback_to_pickle)
+    calendar = getattr(freq, "calendar", None)
+    if calendar is not None:
+        # Pandas offsets can omit an explicitly supplied calendar from equality and pickling.
+        freq_key = (freq_key, tuple(calendar.weekmask.tolist()), tuple(calendar.holidays.tolist()))
     return (
         type(index).__qualname__,
         to_hashable(index.name, fallback_to_pickle),
         _hashable_pandas_dtype(index.dtype, fallback_to_pickle, pandas),
-        getattr(index, "freqstr", None),
+        freq_key,
         _hashable_pandas_values(index.to_list(), fallback_to_pickle, pandas),
     )
 
@@ -1047,9 +1106,41 @@ def _hashable_numpy_dtype(dtype: np.dtype[Any], fallback_to_pickle: bool) -> str
     return str(dtype) if metadata is None else (str(dtype), metadata)
 
 
-def _hashable_ndarray_parts(obj: np.ndarray, fallback_to_pickle: bool) -> tuple:
-    if obj.dtype.names is not None or obj.dtype.kind == "V":
-        items = tuple(to_hashable(item.item(), fallback_to_pickle) for item in obj.flat)
+def _hashable_array_value(
+    item: Any,
+    fallback_to_pickle: bool,
+    numpy: ModuleType,
+    pandas: ModuleType | None,
+) -> Any:
+    tp = type(item)
+    if tp is tuple or tp is list:
+        values = tuple(
+            _hashable_array_value(value, fallback_to_pickle, numpy, pandas) for value in item
+        )
+        return values if tp is tuple else (_HASH_MARKER, list, values)
+    if tp is numpy.ndarray:  # Structured subarray fields yield ndarrays from item().
+        return (
+            _HASH_MARKER,
+            tp,
+            _hashable_ndarray_parts(item, fallback_to_pickle, normalize_missing=True),
+        )
+    return _hashable_missing_value(item, fallback_to_pickle, numpy, pandas)
+
+
+def _hashable_ndarray_parts(
+    obj: np.ndarray,
+    fallback_to_pickle: bool,
+    *,
+    normalize_missing: bool = False,
+) -> tuple:
+    unpack = obj.dtype.names is not None or obj.dtype.kind == "V"
+    if unpack or (normalize_missing and obj.dtype.kind in "fcmMO"):
+        numpy = sys.modules["numpy"]
+        pandas = sys.modules.get("pandas")
+        values = (item.item() for item in obj.flat) if unpack else obj.flat
+        items = tuple(
+            _hashable_array_value(item, fallback_to_pickle, numpy, pandas) for item in values
+        )
     elif obj.dtype.hasobject:
         items = _hashable_iterable(obj.flat, fallback_to_pickle)
     else:
@@ -1104,7 +1195,7 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
             tp,
             (
                 _hashable_numpy_dtype(obj.dtype, fallback_to_pickle),
-                to_hashable(obj.item(), fallback_to_pickle),
+                _hashable_array_value(obj.item(), fallback_to_pickle, numpy, pandas),
             ),
         )
 
@@ -1113,8 +1204,8 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     except Exception:  # noqa: BLE001, S110
         pass
     else:
-        if pandas is not None and isinstance(obj, tuple):
-            return _normalize_tuple_na(obj, pandas)
+        if isinstance(obj, tuple) and (numpy is not None or pandas is not None):
+            return _normalize_hashable_tuple(obj, fallback_to_pickle, numpy, pandas)
         return obj
 
     try:
@@ -1153,7 +1244,7 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
             # The MaskedConstant singleton does not allow the fill_value property to initialize.
             fill = numpy.ma.default_fill_value(obj) if obj is numpy.ma.masked else obj.fill_value
             masked_parts = (
-                _hashable_ndarray_parts(obj.data, fallback_to_pickle),
+                _hashable_ndarray_parts(obj.data, fallback_to_pickle, normalize_missing=True),
                 _hashable_ndarray_parts(numpy.ma.getmaskarray(obj), fallback_to_pickle),
                 _hashable_missing_value(fill, fallback_to_pickle, numpy, pandas),
             )
