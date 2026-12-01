@@ -7,7 +7,8 @@ import subprocess
 import sys
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone, tzinfo
 from itertools import count
 from types import ModuleType
 from typing import Any, NamedTuple
@@ -759,6 +760,29 @@ def test_memoize_distinguishes_readonly_numpy_void_dtypes() -> None:
 
 def test_to_hashable_numpy_masked_constant() -> None:
     assert _strict_key(np.ma.masked) == _strict_key(np.ma.masked)
+
+
+@dataclass(frozen=True)
+class _CentralTime(tzinfo):
+    region: str
+
+    def utcoffset(self, _dt: datetime | None, /) -> timedelta:
+        return timedelta(hours=-6)
+
+    def tzname(self, _dt: datetime | None, /) -> str:
+        return "CST"
+
+    def dst(self, _dt: datetime | None, /) -> timedelta:
+        return timedelta(0)
+
+
+def test_numpy_aware_datetime_keys_distinguish_zones_with_same_abbreviation() -> None:
+    first, second = (
+        _strict_key(np.ma.array([datetime(2025, 1, 1, tzinfo=_CentralTime(region))], dtype=object))
+        for region in ("America/Chicago", "America/Mexico_City")
+    )
+    assert first != second
+    assert _pickle_key(first) != _pickle_key(second)
 
 
 def test_numpy_aware_datetime_keys_independent_of_pandas(
