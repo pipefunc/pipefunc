@@ -8,6 +8,7 @@ import collections
 import functools
 import hashlib
 import inspect
+import math
 import pickle
 import sys
 import time
@@ -15,15 +16,19 @@ import types
 import warnings
 from contextlib import nullcontext, suppress
 from copy import deepcopy
+from itertools import pairwise
 from multiprocessing import Manager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import cloudpickle
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable
     from multiprocessing.managers import DictProxy, ListProxy, SyncManager
+    from types import ModuleType
+
+    import numpy as np
 
 
 def compute_function_hash(func: Callable[..., Any]) -> str | None:
@@ -830,13 +835,69 @@ def try_to_hashable(
         return UnhashableError
 
 
+_T = TypeVar("_T")
+
+
+def _first(item: tuple[Any, Any]) -> Any:
+    return item[0]
+
+
+def _opaque_sort_key(obj: Any) -> tuple[str, int, bytes | str]:
+    cls = type(obj)
+    type_tag = f"{cls.__module__}.{cls.__qualname__}"
+    with suppress(Exception):
+        return type_tag, 0, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    with suppress(Exception):
+        return type_tag, 1, cloudpickle.dumps(obj)
+    with suppress(Exception):
+        return type_tag, 2, repr(obj)
+    return type_tag, 3, ""
+
+
+def _nan_sort_key(value: float) -> tuple[bool, float]:
+    return (True, 0) if math.isnan(value) else (False, value)
+
+
+def _canonical_sort_key(obj: Any) -> tuple:  # noqa: PLR0911
+    if obj is None:
+        return (0,)
+    if isinstance(obj, int):
+        return (1, False, int(obj))
+    if isinstance(obj, float):
+        return (1, *_nan_sort_key(float(obj)))
+    if isinstance(obj, complex):
+        return (2, _nan_sort_key(obj.real), _nan_sort_key(obj.imag))
+    if isinstance(obj, str):
+        return (3, obj)
+    if isinstance(obj, bytes):
+        return (4, obj)
+    if isinstance(obj, tuple):
+        return (5, tuple(map(_canonical_sort_key, obj)))
+    if isinstance(obj, frozenset):
+        return (6, tuple(sorted(map(_canonical_sort_key, obj))))
+    return (7, _opaque_sort_key(obj))
+
+
+def _canonical_sort(items: Iterable[_T], key: Callable[[_T], Any] | None = None) -> list[_T]:
+    items = list(items)
+    with suppress(Exception):
+        ordered = sorted(items, key=key)  # type: ignore[type-var, arg-type]
+        keys = ordered if key is None else map(key, ordered)
+        # sorted() can succeed for a partial order without actually canonicalizing it.
+        if all(a < b or a == b for a, b in pairwise(keys)):
+            return ordered
+    if key is None:
+        return sorted(items, key=_canonical_sort_key)
+    return sorted(items, key=lambda item: _canonical_sort_key(key(item)))
+
+
 def _hashable_iterable(
     iterable: Iterable,
     fallback_to_pickle: bool,
     *,
     sort: bool = False,
 ) -> tuple:
-    items = sorted(iterable) if sort else iterable
+    items = _canonical_sort(iterable) if sort else iterable
     return tuple(to_hashable(item, fallback_to_pickle) for item in items)
 
 
@@ -846,19 +907,103 @@ def _hashable_mapping(
     *,
     sort: bool = False,
 ) -> tuple:
-    items = sorted(mapping.items()) if sort else mapping.items()
-    return tuple((k, to_hashable(v, fallback_to_pickle)) for k, v in items)
+    items = _canonical_sort(mapping.items(), key=_first) if sort else mapping.items()
+    return tuple(
+        (to_hashable(k, fallback_to_pickle), to_hashable(v, fallback_to_pickle)) for k, v in items
+    )
 
 
 # Unique string added to hashable representations to avoid hash collisions
 _HASH_MARKER = "__CONVERTED__"
 
 
+def _hashable_pandas_values(
+    values: Iterable,
+    fallback_to_pickle: bool,
+    pandas_na: Any,
+) -> tuple:
+    return tuple(
+        (_HASH_MARKER, "pandas.NA") if item is pandas_na else to_hashable(item, fallback_to_pickle)
+        for item in values
+    )
+
+
+def _hashable_pandas_dtype(dtype: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
+    if isinstance(dtype, pandas.CategoricalDtype):
+        categories = dtype.categories
+        return (
+            "CategoricalDtype",
+            None
+            if categories is None
+            else _hashable_pandas_index(categories, fallback_to_pickle, pandas),
+            dtype.ordered,
+        )
+    return type(dtype).__qualname__, repr(dtype)
+
+
+def _hashable_pandas_index(index: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
+    if isinstance(index, pandas.MultiIndex):
+        return (
+            "MultiIndex",
+            _hashable_pandas_values(index.names, fallback_to_pickle, pandas.NA),
+            tuple(
+                _hashable_pandas_dtype(level.dtype, fallback_to_pickle, pandas)
+                for level in index.levels
+            ),
+            tuple(
+                _hashable_pandas_values(row, fallback_to_pickle, pandas.NA)
+                for row in index.to_list()
+            ),
+        )
+    return (
+        "Index",
+        _hashable_pandas_values((index.name,), fallback_to_pickle, pandas.NA)[0],
+        _hashable_pandas_dtype(index.dtype, fallback_to_pickle, pandas),
+        _hashable_pandas_values(index.to_list(), fallback_to_pickle, pandas.NA),
+    )
+
+
+def _hashable_polars_series(series: Any, fallback_to_pickle: bool) -> tuple[str, str, Any]:
+    return series.name, repr(series.dtype), to_hashable(series.to_list(), fallback_to_pickle)
+
+
+def _tuple_descr(obj: Any) -> Any:
+    return tuple(map(_tuple_descr, obj)) if isinstance(obj, list | tuple) else obj
+
+
+def _hashable_numpy_dtype(dtype: np.dtype[Any]) -> str | tuple:
+    if dtype.subdtype is not None:
+        base, shape = dtype.subdtype
+        return _hashable_numpy_dtype(base), shape
+    if dtype.fields is None or dtype.names is None:
+        return dtype.str
+    with suppress(ValueError):  # dtype.descr can fail for overlapping or out-of-order fields.
+        descr = _tuple_descr(dtype.descr)
+        if dtype.kind == "V" and descr != (("", dtype.str),):
+            return descr
+    fields = tuple(
+        (name, _hashable_numpy_dtype(field), *offset_title)
+        for name in dtype.names
+        for field, *offset_title in (dtype.fields[name],)
+    )
+    return dtype.str, fields
+
+
+def _hashable_ndarray_parts(obj: np.ndarray, fallback_to_pickle: bool) -> tuple:
+    if obj.dtype.names is not None or obj.dtype.kind == "V":
+        items = tuple(to_hashable(item.item(), fallback_to_pickle) for item in obj.flat)
+    elif obj.dtype.hasobject:
+        items = _hashable_iterable(obj.flat, fallback_to_pickle)
+    else:
+        items = tuple(obj.flat)
+    return obj.shape, _hashable_numpy_dtype(obj.dtype), items
+
+
 def to_hashable(  # noqa: C901, PLR0911, PLR0912
     obj: Any,
     fallback_to_pickle: bool = True,  # noqa: FBT002
 ) -> Any:
-    """Convert any object to a hashable representation if not hashable yet.
+    """Convert an object to a hashable representation for use as a cache key.
 
     Parameters
     ----------
@@ -884,6 +1029,19 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     numpy arrays and pandas Series/DataFrames.
 
     """
+    m = _HASH_MARKER
+    if "pandas" in sys.modules and obj is sys.modules["pandas"].NA:
+        return (m, "pandas.NA")
+
+    numpy = sys.modules.get("numpy")
+    # A read-only structured scalar may pass hash() without encoding its dtype.
+    if numpy is not None and isinstance(obj, numpy.void):
+        return (
+            m,
+            type(obj),
+            (_hashable_numpy_dtype(obj.dtype), to_hashable(obj.item(), fallback_to_pickle)),
+        )
+
     try:
         hash(obj)
     except Exception:  # noqa: BLE001, S110
@@ -897,17 +1055,17 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     except Exception:  # noqa: BLE001
         tp = tp.__name__  # type: ignore[union-attr]
 
-    m = _HASH_MARKER
     if isinstance(obj, collections.OrderedDict):
         return (m, tp, _hashable_mapping(obj, fallback_to_pickle))
     if isinstance(obj, collections.defaultdict):
-        data = (
-            to_hashable(obj.default_factory, fallback_to_pickle),
-            _hashable_mapping(obj, fallback_to_pickle, sort=True),
+        return (
+            m,
+            tp,
+            (
+                to_hashable(obj.default_factory, fallback_to_pickle),
+                _hashable_mapping(obj, fallback_to_pickle, sort=True),
+            ),
         )
-        return (m, tp, data)
-    if isinstance(obj, collections.Counter):
-        return (m, tp, tuple(sorted(obj.items())))
     if isinstance(obj, dict):
         return (m, tp, _hashable_mapping(obj, fallback_to_pickle, sort=True))
     if isinstance(obj, set | frozenset):
@@ -921,31 +1079,52 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     if isinstance(obj, array.array):
         return (m, tp, (obj.typecode, tuple(obj)))
 
-    # Handle numpy arrays
-    if "numpy" in sys.modules and isinstance(obj, sys.modules["numpy"].ndarray):
-        return (m, tp, (obj.shape, obj.dtype.str, tuple(obj.flatten())))
+    if numpy is not None:
+        if isinstance(obj, numpy.ma.MaskedArray):
+            # The MaskedConstant singleton does not allow the fill_value property to initialize.
+            fill = numpy.ma.default_fill_value(obj) if obj is numpy.ma.masked else obj.fill_value
+            masked_parts = (
+                _hashable_ndarray_parts(obj.data, fallback_to_pickle),
+                _hashable_ndarray_parts(numpy.ma.getmaskarray(obj), fallback_to_pickle),
+                to_hashable(fill, fallback_to_pickle),
+            )
+            return (m, tp, masked_parts)
+        if isinstance(obj, numpy.ndarray):
+            return (m, tp, _hashable_ndarray_parts(obj, fallback_to_pickle))
 
-    # Handle pandas Series and DataFrames
     if "pandas" in sys.modules:
-        if isinstance(obj, sys.modules["pandas"].Series):
-            return (m, tp, (obj.name, to_hashable(obj.to_dict(), fallback_to_pickle)))
-        if isinstance(obj, sys.modules["pandas"].DataFrame):
-            return (m, tp, to_hashable(obj.to_dict("list"), fallback_to_pickle))
+        pandas = sys.modules["pandas"]
+        if isinstance(obj, pandas.Series):
+            series_parts = (
+                _hashable_pandas_values((obj.name,), fallback_to_pickle, pandas.NA)[0],
+                _hashable_pandas_dtype(obj.dtype, fallback_to_pickle, pandas),
+                _hashable_pandas_index(obj.index, fallback_to_pickle, pandas),
+                _hashable_pandas_values(obj.to_list(), fallback_to_pickle, pandas.NA),
+            )
+            return (m, tp, series_parts)
+        if isinstance(obj, pandas.DataFrame):
+            columns = (obj.iloc[:, i] for i in range(len(obj.columns)))
+            frame_parts = (
+                _hashable_pandas_index(obj.index, fallback_to_pickle, pandas),
+                _hashable_pandas_index(obj.columns, fallback_to_pickle, pandas),
+                tuple(
+                    (
+                        _hashable_pandas_dtype(col.dtype, fallback_to_pickle, pandas),
+                        _hashable_pandas_values(col.to_list(), fallback_to_pickle, pandas.NA),
+                    )
+                    for col in columns
+                ),
+            )
+            return (m, tp, frame_parts)
+        if isinstance(obj, pandas.Index):
+            return (m, tp, _hashable_pandas_index(obj, fallback_to_pickle, pandas))
 
-    # Handle polars Series and DataFrames
     if "polars" in sys.modules:
         polars = sys.modules["polars"]
         if isinstance(obj, polars.Series):
-            # Include dtype to distinguish Series with different dtypes but same values
-            hsh = (
-                obj.name,
-                str(obj.dtype),
-                to_hashable(obj.to_list(), fallback_to_pickle),
-            )
-            return (m, tp, hsh)
+            return (m, tp, _hashable_polars_series(obj, fallback_to_pickle))
         if isinstance(obj, polars.DataFrame):
-            hsh = to_hashable(obj.to_dict(as_series=False), fallback_to_pickle)
-            return (m, tp, hsh)
+            return (m, tp, tuple(_hashable_polars_series(col, fallback_to_pickle) for col in obj))
         if isinstance(obj, polars.LazyFrame):
             # Hash the serialized query plan; collecting the data here would
             # defeat the purpose of using a LazyFrame.
