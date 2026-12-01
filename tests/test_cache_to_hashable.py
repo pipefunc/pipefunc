@@ -7,9 +7,11 @@ import subprocess
 import sys
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable
+from datetime import datetime, timezone
 from itertools import count
 from types import ModuleType
 from typing import Any, NamedTuple
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -80,6 +82,10 @@ def _dtype_key(dtype: Any) -> tuple[str, str]:
     if isinstance(dtype, np.dtype):
         return "np.dtype", dtype.str
     return type(dtype).__qualname__, repr(dtype)
+
+
+def _indexed_series(pd: ModuleType, index: Any) -> Any:
+    return pd.Series(range(len(index)), index=index)
 
 
 def _strict_key(obj: Any) -> Any:
@@ -158,14 +164,12 @@ def test_to_hashable_polars_series(pl: ModuleType, dtype: str, values: tuple) ->
     assert to_hashable(series) == (M, pl.Series, ("test", dtype, (M, list, values)))
 
 
-@pytest.mark.parametrize("kind", ["index", "series", "dataframe"])
+@pytest.mark.parametrize("kind", ["series", "dataframe"])
 def test_to_hashable_pandas_index_labels(pd: ModuleType, kind: str) -> None:
     def make(index: Any) -> Any:
         if kind == "series":
-            return pd.Series([1, 2], index=index)
-        if kind == "dataframe":
-            return pd.DataFrame({"x": [1, 2]}, index=index)
-        return index
+            return _indexed_series(pd, index)
+        return pd.DataFrame({"x": [1, 2]}, index=index)
 
     obj = make(pd.Index([1, 1], name="a"))
     key = _strict_key(obj)
@@ -174,22 +178,47 @@ def test_to_hashable_pandas_index_labels(pd: ModuleType, kind: str) -> None:
     assert key != _strict_key(make(pd.Index([1, 1], name="b")))
 
 
+def test_standalone_pandas_indexes_use_pickle_fallback(pd: ModuleType) -> None:
+    multiindex = pd.MultiIndex.from_tuples([("x", None)])
+    for index in (
+        pd.Index([1, 2]),
+        pd.RangeIndex(2),
+        pd.date_range("2025-01-01", periods=2, tz="UTC"),
+        multiindex,
+        multiindex.to_flat_index(),
+        pd.Index(
+            [
+                np.float64(1),
+                pd.Timestamp("2025-01-01", tz="America/New_York"),
+                pd.Timestamp("2025-01-01", tz="UTC"),
+            ],
+            dtype=object,
+        ),
+    ):
+        assert to_hashable(index) == (M, type(index), _cloudpickle_key(index))
+        with pytest.raises(UnhashableError):
+            to_hashable(index, fallback_to_pickle=False)
+
+
 def test_to_hashable_pandas_multiindex(pd: ModuleType) -> None:
+    def key_for(index: Any) -> Any:
+        return _strict_key(_indexed_series(pd, index))
+
     idx = pd.MultiIndex.from_tuples([("x", 1), ("y", 2)], names=[1, 0])
-    key = _strict_key(idx)
-    assert key == _strict_key(idx.copy())
-    assert key != _strict_key(idx.set_names([0, 1]))
-    assert key != _strict_key(idx[::-1])
+    key = key_for(idx)
+    assert key == key_for(idx.copy())
+    assert key != key_for(idx.set_names([0, 1]))
+    assert key != key_for(idx[::-1])
     sorted_idx = pd.MultiIndex.from_tuples(idx.to_list(), names=idx.names, sortorder=0)
-    assert key != _strict_key(sorted_idx)
-    sortorder = memoize(cache=SimpleCache())(lambda index: index.sortorder)
-    assert sortorder(idx) is None
-    assert sortorder(sorted_idx) == 0
+    assert key != key_for(sorted_idx)
+    sortorder = memoize(cache=SimpleCache())(lambda series: series.index.sortorder)
+    assert sortorder(_indexed_series(pd, idx)) is None
+    assert sortorder(_indexed_series(pd, sorted_idx)) == 0
     subset = idx[:1]
-    assert _strict_key(subset) != _strict_key(subset.remove_unused_levels())
+    assert key_for(subset) != key_for(subset.remove_unused_levels())
     empty_int = pd.MultiIndex.from_arrays([np.array([], dtype="int64"), []], names=[1, 0])
     empty_float = pd.MultiIndex.from_arrays([np.array([], dtype="float64"), []], names=[1, 0])
-    assert _strict_key(empty_int) != _strict_key(empty_float)
+    assert key_for(empty_int) != key_for(empty_float)
 
 
 def test_to_hashable_with_pandas_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,14 +233,15 @@ def test_to_hashable_pandas_range_index(pd: ModuleType, monkeypatch: pytest.Monk
 
     monkeypatch.setattr(pd.RangeIndex, "to_list", fail)
     index = pd.RangeIndex(2, 10**9, 3, name="row")
-    assert _strict_key(index) == (M, pd.RangeIndex, ("RangeIndex", "row", 2, 10**9, 3))
-    assert _strict_key(pd.RangeIndex(3)) != _strict_key(pd.Index([0, 1, 2]))
+    assert _strict_key(pd.DataFrame(index=index))[2][0] == ("RangeIndex", "row", 2, 10**9, 3)
+    assert _strict_key(_indexed_series(pd, pd.RangeIndex(3))) != _strict_key(
+        _indexed_series(pd, pd.Index([0, 1, 2])),
+    )
 
 
 def test_to_hashable_pandas_index_frequency(pd: ModuleType) -> None:
     index = pd.date_range("2025-01-01", periods=3, freq="D")
     no_freq = pd.DatetimeIndex(index.to_numpy())
-    assert _strict_key(index) != _strict_key(no_freq)
     assert _strict_key(pd.Series([1, 2, 3], index=index)) != _strict_key(
         pd.Series([1, 2, 3], index=no_freq),
     )
@@ -231,13 +261,14 @@ def test_to_hashable_pandas_business_day_calendars(pd: ModuleType, calendar_type
     first, second = [pd.date_range("2025-01-03", periods=1, freq=freq) for freq in offsets]
     assert first.to_list() == second.to_list()
     assert first.freqstr == second.freqstr == "C"
-    first_key, second_key = _strict_key(first), _strict_key(second)
+    first_series, second_series = _indexed_series(pd, first), _indexed_series(pd, second)
+    first_key, second_key = _strict_key(first_series), _strict_key(second_series)
     assert first_key != second_key
     assert _pickle_key(first_key) != _pickle_key(second_key)
 
-    shift = memoize(cache=SimpleCache())(lambda index: index.shift(1)[0])
-    assert shift(first) == pd.Timestamp("2025-01-07")
-    assert shift(second) == pd.Timestamp("2025-01-06")
+    shift = memoize(cache=SimpleCache())(lambda series: series.index.shift(1)[0])
+    assert shift(first_series) == pd.Timestamp("2025-01-07")
+    assert shift(second_series) == pd.Timestamp("2025-01-06")
 
 
 @pytest.mark.parametrize("scalar", [complex, np.complex64, _ComplexSubclass])
@@ -249,19 +280,22 @@ def test_complex_missing_values_hit_cache_and_keep_finite_parts(
     dtype = "complex128" if scalar is complex else object
 
     def make(real: float) -> Any:
-        return pd.Index([scalar(complex(real, float("nan")))], dtype=dtype)
+        return _indexed_series(pd, pd.Index([scalar(complex(real, float("nan")))], dtype=dtype))
 
     lookup = _counted_lookup(SimpleCache())
+    mixed = [1 + 2j, complex("nan")]
     assert (
-        lookup(pd.Index([1 + 2j, complex("nan")]))
-        == lookup(pd.Index([1 + 2j, complex("nan")]))
+        lookup(_indexed_series(pd, pd.Index(mixed)))
+        == lookup(_indexed_series(pd, pd.Index(mixed)))
         == 1
     )
     assert lookup(make(1.0)) == lookup(make(1.0)) == 2
     assert lookup(make(2.0)) == lookup(make(2.0)) == 3
     assert _strict_key(make(1.0)) != _strict_key(make(2.0))
     missing = [complex(1.0, float("nan"))]
-    assert lookup(pd.Index(missing)) == lookup(pd.Index(missing))
+    assert lookup(_indexed_series(pd, pd.Index(missing))) == lookup(
+        _indexed_series(pd, pd.Index(missing)),
+    )
 
 
 def test_to_hashable_pandas_na_in_hashable_tuples(pd: ModuleType) -> None:
@@ -279,8 +313,8 @@ def test_to_hashable_pandas_na_in_hashable_tuples(pd: ModuleType) -> None:
             return 42
 
     tag = to_hashable(Tag((pd.NA, [1])))
-    assert type(tag) is Tag
-    assert tag == (to_hashable(pd.NA), (M, list, (1,)))
+    assert tag == (M, Tag, (to_hashable(pd.NA), (M, list, (1,))))
+    assert tag != to_hashable((pd.NA, [1]))
     assert _strict_key(pd.Series([(pd.NA,)], dtype=object)) != _strict_key(
         pd.Series([(1,)], dtype=object),
     )
@@ -303,7 +337,9 @@ def test_to_hashable_pandas_nullable_values(pd: ModuleType) -> None:
     assert _strict_key(series) == _strict_key(series.copy())
     assert _strict_key(series) != _strict_key(series.fillna(2))
     missing_index = pd.Index([pd.NA], dtype="Int64")
-    assert _strict_key(missing_index) != _strict_key(pd.Index([2], dtype="Int64"))
+    assert _strict_key(_indexed_series(pd, missing_index)) != _strict_key(
+        _indexed_series(pd, pd.Index([2], dtype="Int64")),
+    )
     mapping = {1: "one", pd.NA: "missing"}
     assert _strict_key(mapping) == _strict_key(dict(reversed(list(mapping.items()))))
     assert _strict_key(mapping) != _strict_key({1: "one", "missing": "missing"})
@@ -321,12 +357,15 @@ def test_to_hashable_pandas_categorical_dtype(pd: ModuleType) -> None:
 
 
 def test_pandas_index_preserves_numpy_dtype_metadata(pd: ModuleType) -> None:
-    indices = [pd.Index([12.0], dtype=np.dtype("f8", metadata={"unit": u})) for u in ("m", "s")]
-    first, second = map(_strict_key, indices)
+    variants = [
+        _indexed_series(pd, pd.Index([12.0], dtype=np.dtype("f8", metadata={"unit": u})))
+        for u in ("m", "s")
+    ]
+    first, second = map(_strict_key, variants)
     assert first != second
     assert _pickle_key(first) != _pickle_key(second)
-    unit = memoize(cache=SimpleCache())(lambda idx: idx.dtype.metadata["unit"])
-    assert [unit(idx) for idx in indices] == ["m", "s"]
+    unit = memoize(cache=SimpleCache())(lambda series: series.index.dtype.metadata["unit"])
+    assert [unit(series) for series in variants] == ["m", "s"]
 
 
 @pytest.mark.parametrize("cache_type", ["simple", "lru"])
@@ -337,17 +376,63 @@ def test_mixed_timezone_index_cache_keys(
     as_datetime: bool,
 ) -> None:
     cache = SimpleCache() if cache_type == "simple" else LRUCache(shared=False)
-    hour = memoize(cache=cache)(lambda idx: pd.Timestamp(idx[0]).hour)
+    hour = memoize(cache=cache)(lambda series: pd.Timestamp(series.index[0]).hour)
     utc = pd.Timestamp("2025-01-01 09:00", tz="UTC")
     new_york = utc.tz_convert("America/New_York")
     berlin = utc.tz_convert("Europe/Berlin")
     if as_datetime:
         utc, new_york, berlin = [value.to_pydatetime() for value in (utc, new_york, berlin)]
-    first, second = [pd.Index([value, berlin], dtype=object) for value in (utc, new_york)]
+
+    def make(value: Any) -> Any:
+        return _indexed_series(pd, pd.Index([value, berlin], dtype=object))
+
+    first, second = make(utc), make(new_york)
     if cache_type == "lru":
-        assert hour(pd.Index([np.datetime64("2025-01-01"), berlin], dtype=object)) == 0
+        assert hour(make(np.datetime64("2025-01-01"))) == 0
     assert hour(first) == 9
     assert hour(second) == hour(second) == 4
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_mixed_timezone_values_preserve_dst_fold(pd: ModuleType, as_frame: bool) -> None:
+    ny = ZoneInfo("America/New_York")
+    utc = datetime(2025, 11, 2, tzinfo=timezone.utc)
+
+    def make(fold: int) -> Any:
+        local = datetime(2025, 11, 2, 1, 30, tzinfo=ny, fold=fold)
+        values = pd.Series([local, utc], dtype=object)
+        return values.to_frame("x") if as_frame else values
+
+    timestamp = memoize(cache=SimpleCache())(
+        lambda values: (values.iloc[0, 0] if as_frame else values.iloc[0]).timestamp(),
+    )
+    assert timestamp(make(0)) == 1762061400
+    assert timestamp(make(1)) == timestamp(make(1)) == 1762065000
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_lru_handles_mixed_numpy_scalars_and_sequences(pd: ModuleType, as_frame: bool) -> None:
+    if as_frame:
+        first = pd.DataFrame({"x": [np.float64(1.0), "a"]})
+        second = pd.DataFrame({"x": [(1.0, 2.0), "a"]})
+    else:
+        first = pd.Series([np.int64(1), "a"])
+        second = pd.Series([[1], "a"])
+    lookup = _counted_lookup(LRUCache(shared=False))
+    assert lookup(first) == 1
+    assert lookup(second) == lookup(second.copy()) == 2
+
+
+def test_shared_lru_evicts_flat_index_with_missing_tuple_label(pd: ModuleType) -> None:
+    index = pd.MultiIndex.from_tuples([("x", None)]).to_flat_index()
+    first = pd.DataFrame({"v": [1]}, index=index)
+    second = first.assign(v=[2])
+    cache = LRUCache(shared=True, max_size=1)
+    lookup = _counted_lookup(cache)
+    assert lookup(first) == lookup(first.copy()) == 1
+    assert lookup(second) == lookup(second.copy()) == 2
+    assert len(cache) == 1
+    assert lookup(first) == 3
 
 
 def test_to_hashable_pandas_column_metadata(pd: ModuleType) -> None:
@@ -615,7 +700,7 @@ def test_missing_values_hit_cache_on_repeat(
         if kind.startswith("pandas-"):
             pd = request.getfixturevalue("pd")
             return {
-                "pandas-index": lambda: pd.Index([1.0, nan]),
+                "pandas-index": lambda: _indexed_series(pd, pd.Index([1.0, nan])),
                 "pandas-series": lambda: pd.Series([1.0, nan]),
                 "pandas-dates": lambda: pd.Series([pd.Timestamp("2025-01-01"), pd.NaT]),
                 "pandas-object": lambda: pd.Series(
@@ -674,6 +759,22 @@ def test_memoize_distinguishes_readonly_numpy_void_dtypes() -> None:
 
 def test_to_hashable_numpy_masked_constant() -> None:
     assert _strict_key(np.ma.masked) == _strict_key(np.ma.masked)
+
+
+def test_numpy_aware_datetime_keys_independent_of_pandas(
+    pd: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instant = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    arrays: tuple[np.ndarray, np.ndarray] = (
+        np.ma.array([instant], dtype=object),
+        np.array([(instant,)], dtype=[("x", object)]),
+    )
+    keys = tuple(map(_strict_key, arrays))
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    other = tuple(map(_strict_key, arrays))
+    assert keys == other
+    assert _pickle_key(keys) == _pickle_key(other)
 
 
 def test_to_hashable_numpy_masked_pandas_nat_fill(pd: ModuleType) -> None:

@@ -985,10 +985,7 @@ def _normalize_hashable_tuple(obj: tuple, fallback_to_pickle: bool) -> tuple:
         return obj._make(parts)
     if type(obj) is tuple:
         return parts
-    try:
-        return type(obj)(parts)
-    except TypeError:
-        return (_HASH_MARKER, type(obj), parts)
+    return (_HASH_MARKER, type(obj), parts)
 
 
 def _hashable_missing_value(  # noqa: PLR0911
@@ -1012,11 +1009,12 @@ def _hashable_missing_value(  # noqa: PLR0911
         return _FLOAT_NAN_KEY
     if isinstance(item, np.datetime64 | np.timedelta64) and np.isnat(item):
         return _TaggedKey("numpy.NaT", (tp, item.dtype.str))
-    if pandas is not None:
-        if item is pandas.NaT:
-            return _PANDAS_NAT_KEY
-        if isinstance(item, datetime) and item.tzinfo is not None:
-            return _TaggedKey("tz_datetime", (tp, item, repr(item.tzinfo)))
+    if pandas is not None and item is pandas.NaT:
+        return _PANDAS_NAT_KEY
+    if isinstance(item, datetime) and item.tzinfo is not None:
+        tz = item.tzinfo
+        tz_id = getattr(tz, "key", None) or tz.tzname(item) or repr(tz)
+        return _TaggedKey("tz_datetime", (tp, item.isoformat(), item.fold, tz_id, item.utcoffset()))
     return to_hashable(item, fallback_to_pickle)
 
 
@@ -1025,8 +1023,13 @@ def _hashable_pandas_array(
     fallback_to_pickle: bool,
     pandas: ModuleType,
 ) -> tuple[tuple, tuple]:
-    values = (_hashable_missing_value(item, fallback_to_pickle, pandas) for item in owner.to_list())
-    return _hashable_pandas_dtype(owner.dtype, fallback_to_pickle, pandas), tuple(values)
+    dtype = owner.dtype
+    convert = _hashable_missing_value
+    if isinstance(dtype, np.dtype) and dtype.kind == "O":
+        # Object cells can retain NumPy scalars, whose equality broadcasts against sequences.
+        convert = functools.partial(_hashable_array_value, tag_scalars=True)
+    values = tuple(convert(item, fallback_to_pickle, pandas) for item in owner.to_list())
+    return _hashable_pandas_dtype(dtype, fallback_to_pickle, pandas), values
 
 
 def _hashable_pandas_dtype(dtype: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
@@ -1103,15 +1106,27 @@ def _hashable_numpy_dtype(dtype: np.dtype[Any], fallback_to_pickle: bool) -> str
     return str(dtype) if metadata is None else (str(dtype), metadata)
 
 
-def _hashable_array_value(item: Any, fallback_to_pickle: bool, pandas: ModuleType | None) -> Any:
+def _hashable_array_value(
+    item: Any,
+    fallback_to_pickle: bool,
+    pandas: ModuleType | None,
+    *,
+    tag_scalars: bool = False,
+) -> Any:
     tp = type(item)
     if tp is tuple or tp is list:
-        values = tuple(_hashable_array_value(value, fallback_to_pickle, pandas) for value in item)
+        values = tuple(
+            _hashable_array_value(value, fallback_to_pickle, pandas, tag_scalars=tag_scalars)
+            for value in item
+        )
         return values if tp is tuple else (_HASH_MARKER, list, values)
     if tp is np.ndarray:  # Structured subarray fields yield ndarrays from item().
         parts = _hashable_ndarray_parts(item, fallback_to_pickle, normalize_missing=True)
         return (_HASH_MARKER, tp, parts)
-    return _hashable_missing_value(item, fallback_to_pickle, pandas)
+    value = _hashable_missing_value(item, fallback_to_pickle, pandas)
+    if tag_scalars and isinstance(value, np.generic):
+        return _TaggedKey("numpy.scalar", (type(value), value))
+    return value
 
 
 def _hashable_ndarray_parts(
@@ -1251,8 +1266,6 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
                 tuple(_hashable_pandas_array(col, fallback_to_pickle, pandas) for col in columns),
             )
             return (m, tp, frame_parts)
-        if isinstance(obj, pandas.Index):
-            return (m, tp, _hashable_pandas_index(obj, fallback_to_pickle, pandas))
 
     polars = sys.modules.get("polars")
     if polars is not None:
