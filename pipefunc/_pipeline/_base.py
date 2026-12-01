@@ -725,27 +725,33 @@ class Pipeline:
         used: set[str] = set()
         visited: set[OUTPUT_TYPE] = set()
 
-        def visit(output_name: OUTPUT_TYPE) -> None:
-            func = self.output_to_func[output_name]
-            if func.output_name in visited:
-                return
-            visited.add(func.output_name)
-            for arg in func.parameters:
-                used.add(arg)
-                if arg in func._bound or arg in flat_scope_kwargs:
-                    continue
-                if arg in self.output_to_func:
-                    visit(arg)
-                elif arg not in self.defaults:
-                    msg = f"Missing value for argument `{arg}` in `{func}`."
-                    raise ValueError(msg)
-
         for output_name in output_names:
-            visit(output_name)
+            self._visit_run_kwargs(output_name, flat_scope_kwargs, used, visited)
         if not allow_unused and (unused := flat_scope_kwargs.keys() - used):
             unused_str = ", ".join(sorted(unused))
             msg = f"Unused keyword arguments: `{unused_str}`. {kwargs=}, used_parameters={used}"
             raise UnusedParametersError(msg)
+
+    def _visit_run_kwargs(
+        self,
+        output_name: OUTPUT_TYPE,
+        flat_scope_kwargs: dict[str, Any],
+        used: set[str],
+        visited: set[OUTPUT_TYPE],
+    ) -> None:
+        func = self.output_to_func[output_name]
+        if func.output_name in visited:
+            return
+        visited.add(func.output_name)
+        for arg in func.parameters:
+            used.add(arg)
+            if arg in func._bound or arg in flat_scope_kwargs:
+                continue
+            if arg in self.output_to_func:
+                self._visit_run_kwargs(arg, flat_scope_kwargs, used, visited)
+            elif arg not in self.defaults:
+                msg = f"Missing value for argument `{arg}` in `{func}`."
+                raise ValueError(msg)
 
     def run(
         self,
@@ -789,6 +795,13 @@ class Pipeline:
         self._validate_scoped_parameters(kwargs)
         flat_scope_kwargs = self._flatten_scopes(kwargs)
         output_names = [output_name] if not isinstance(output_name, list) else output_name
+        # Also reject requested outputs supplied in nested scopes.
+        for name in output_names:
+            if name in flat_scope_kwargs:
+                msg = (
+                    f"The `output_name='{name}'` argument cannot be provided in `kwargs={kwargs}`."
+                )
+                raise ValueError(msg)
         self._check_run_kwargs(output_names, flat_scope_kwargs, kwargs, allow_unused=allow_unused)
 
         all_results: dict[OUTPUT_TYPE, Any] = flat_scope_kwargs.copy()  # type: ignore[assignment]
