@@ -1007,14 +1007,17 @@ def _hashable_pandas_array(
     pandas: ModuleType,
 ) -> tuple[tuple, tuple | bytes]:
     dtype = owner.dtype
+    dtype_key = _hashable_pandas_dtype(dtype, fallback_to_pickle, pandas)
     if isinstance(dtype, pandas.DatetimeTZDtype):
-        return _hashable_pandas_dtype(dtype, fallback_to_pickle, pandas), owner.array.asi8.tobytes()
+        return dtype_key, owner.array.asi8.tobytes()
+    if isinstance(dtype, pandas.CategoricalDtype):
+        return dtype_key, owner.array.codes.tobytes()
     convert = _hashable_missing_value
     if isinstance(dtype, np.dtype) and dtype.kind == "O":
         # Object cells can retain NumPy scalars, whose equality broadcasts against sequences.
         convert = functools.partial(_hashable_array_value, tag_scalars=True)
     values = tuple(convert(item, fallback_to_pickle, pandas) for item in owner.to_list())
-    return _hashable_pandas_dtype(dtype, fallback_to_pickle, pandas), values
+    return dtype_key, values
 
 
 def _hashable_pandas_dtype(dtype: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
@@ -1035,7 +1038,7 @@ def _hashable_pandas_index(index: Any, fallback_to_pickle: bool, pandas: ModuleT
     if isinstance(index, pandas.RangeIndex):
         return (
             "RangeIndex",
-            to_hashable(index.name, fallback_to_pickle),
+            _hashable_array_value(index.name, fallback_to_pickle, pandas, tag_scalars=True),
             index.start,
             index.stop,
             index.step,
@@ -1043,7 +1046,10 @@ def _hashable_pandas_index(index: Any, fallback_to_pickle: bool, pandas: ModuleT
     if isinstance(index, pandas.MultiIndex):
         return (
             "MultiIndex",
-            _hashable_iterable(index.names, fallback_to_pickle),
+            tuple(
+                _hashable_array_value(name, fallback_to_pickle, pandas, tag_scalars=True)
+                for name in index.names
+            ),
             tuple(
                 _hashable_pandas_index(level, fallback_to_pickle, pandas) for level in index.levels
             ),
@@ -1059,7 +1065,7 @@ def _hashable_pandas_index(index: Any, fallback_to_pickle: bool, pandas: ModuleT
     dtype, values = _hashable_pandas_array(index, fallback_to_pickle, pandas)
     return (
         type(index).__qualname__,
-        to_hashable(index.name, fallback_to_pickle),
+        _hashable_array_value(index.name, fallback_to_pickle, pandas, tag_scalars=True),
         dtype,
         freq_key,
         values,
@@ -1240,7 +1246,7 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
         if isinstance(obj, pandas.Series):
             dtype, values = _hashable_pandas_array(obj, fallback_to_pickle, pandas)
             series_parts = (
-                to_hashable(obj.name, fallback_to_pickle),
+                _hashable_array_value(obj.name, fallback_to_pickle, pandas, tag_scalars=True),
                 dtype,
                 _hashable_pandas_index(obj.index, fallback_to_pickle, pandas),
                 values,

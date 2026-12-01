@@ -353,6 +353,34 @@ def test_to_hashable_pandas_categorical_dtype(pd: ModuleType) -> None:
         assert _strict_key(series) != _strict_key(other)
 
 
+@pytest.mark.parametrize("selection", ["missing", "strided", "empty"])
+def test_pandas_categorical_arrays_use_codes(pd: ModuleType, selection: str) -> None:
+    categories = pd.Index([np.float64(1), (0, 2)], dtype=object)
+    series = pd.Series(pd.Categorical.from_codes([0, -1, 1, 0], categories=categories))
+    if selection == "strided":
+        series = series.iloc[::2]
+    elif selection == "empty":
+        series = series.iloc[:0]
+
+    codes = series.array.codes.tobytes()
+    key = _strict_key(series)
+    assert key[2][-1] == codes
+    assert _strict_key(series.to_frame("v"))[2][2] == ((key[2][1], codes),)
+    index_key = _strict_key(_indexed_series(pd, pd.CategoricalIndex(series.array)))[2][2]
+    assert index_key[-1] == codes
+    assert index_key[2][1][-1][0] == _TaggedKey("numpy.scalar", (np.float64, np.float64(1)))
+
+
+def test_lru_handles_categorical_numpy_scalar_and_tuple(pd: ModuleType) -> None:
+    categories = pd.Index([np.float64(1), (0, 2)], dtype=object)
+    first, second = (
+        pd.Series(pd.Categorical.from_codes([i], categories=categories)) for i in (0, 1)
+    )
+    lookup = _counted_lookup(LRUCache(shared=False))
+    assert lookup(first) == 1
+    assert lookup(second) == lookup(second) == 2
+
+
 def test_pandas_index_preserves_numpy_dtype_metadata(pd: ModuleType) -> None:
     variants = [
         _indexed_series(pd, pd.Index([12.0], dtype=np.dtype("f8", metadata={"unit": u})))
@@ -420,9 +448,13 @@ def test_lru_handles_mixed_numpy_scalars_and_sequences(pd: ModuleType, as_frame:
     assert lookup(second) == lookup(second.copy()) == 2
 
 
-def test_shared_lru_evicts_flat_index_with_missing_tuple_label(pd: ModuleType) -> None:
-    index = pd.MultiIndex.from_tuples([("x", None)]).to_flat_index()
-    first = pd.DataFrame({"v": [1]}, index=index)
+@pytest.mark.parametrize("missing", ["flat-index-label", "axis-name"])
+def test_shared_lru_evicts_missing_index_metadata(pd: ModuleType, missing: str) -> None:
+    if missing == "flat-index-label":
+        index = pd.MultiIndex.from_tuples([("x", None)]).to_flat_index()
+        first = pd.DataFrame({"v": [1]}, index=index)
+    else:
+        first = pd.DataFrame({"v": [1]}).rename_axis(float("nan"))
     second = first.assign(v=[2])
     cache = LRUCache(shared=True, max_size=1)
     lookup = _counted_lookup(cache)
