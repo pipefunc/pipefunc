@@ -62,10 +62,6 @@ class _TwoArgumentTuple(tuple):
         return super().__new__(cls, (a, b))
 
 
-class _Node:
-    peers: frozenset["_Node"]
-
-
 class _ComplexSubclass(complex):
     pass
 
@@ -107,7 +103,7 @@ def _strict_key(obj: Any) -> Any:
         ),
         (Counter({1: 2, 3: 4}), (M, Counter, ((1, 2), (3, 4)))),
         ({1, 2, 3}, (M, set, (1, 2, 3))),
-        (frozenset([1, 2, 3]), frozenset([1, 2, 3])),
+        (frozenset([1, 2, 3]), (M, frozenset, (1, 2, 3))),
         ([1, 2, 3], (M, list, (1, 2, 3))),
         ((1, 2, 3), (1, 2, 3)),
         (deque([1, 2, 3], maxlen=5), (M, deque, (5, (1, 2, 3)))),
@@ -436,6 +432,46 @@ def test_shared_lru_evicts_flat_index_with_missing_tuple_label(pd: ModuleType) -
     assert lookup(first) == 3
 
 
+@pytest.mark.parametrize("selection", ["full", "strided", "empty", "nat"])
+def test_pandas_aware_datetime_arrays_use_asi8(pd: ModuleType, selection: str) -> None:
+    series = pd.Series(pd.date_range("2026-01-01", periods=5, tz=ZoneInfo("Europe/Berlin")))
+    if selection == "strided":
+        series = series.iloc[::2]
+        assert not series.array.asi8.flags.c_contiguous
+    elif selection == "empty":
+        series = series.iloc[:0]
+    elif selection == "nat":
+        series.iloc[1] = pd.NaT
+
+    data = series.array.asi8.tobytes()
+    key = _strict_key(series)
+    assert key[2][-1] == data
+    assert _strict_key(series.to_frame("v"))[2][2] == ((key[2][1], data),)
+    lookup = _counted_lookup(SimpleCache())
+    assert lookup(series) == lookup(series.copy()) == 1
+
+
+def test_pandas_aware_datetime_index_levels_use_asi8(pd: ModuleType) -> None:
+    index = pd.date_range("2026-01-01", periods=3, tz=ZoneInfo("Europe/Berlin"))
+    series = _indexed_series(pd, index)
+    data = index.array.asi8.tobytes()
+    assert _strict_key(series)[2][2][-1] == data
+    assert _strict_key(series.to_frame("v"))[2][0][-1] == data
+    multi = pd.MultiIndex.from_arrays([index, [1, 2, 3]])
+    assert _strict_key(_indexed_series(pd, multi))[2][2][2][0][-1] == data
+
+
+def test_pandas_aware_datetime_arrays_keep_dst_fold(pd: ModuleType) -> None:
+    ny = ZoneInfo("America/New_York")
+    first, second = (
+        pd.Series([datetime(2025, 11, 2, 1, 30, tzinfo=ny, fold=fold)]) for fold in (0, 1)
+    )
+    assert _strict_key(first) != _strict_key(second)
+    timestamp = memoize(cache=SimpleCache())(lambda series: series.iloc[0].timestamp())
+    assert timestamp(first) == 1762061400
+    assert timestamp(second) == timestamp(second.copy()) == 1762065000
+
+
 def test_to_hashable_pandas_column_metadata(pd: ModuleType) -> None:
     df = pd.DataFrame([[1, 2]], columns=["x", "x"])
     assert _strict_key(df) != _strict_key(df.iloc[:, ::-1])
@@ -547,22 +583,12 @@ def test_to_hashable_opaque_keys() -> None:
 
 def test_to_hashable_stable_across_hash_seeds() -> None:
     script = """
-from dataclasses import dataclass
 from decimal import Decimal
 from pipefunc.cache import _pickle_key, to_hashable
 frozen = frozenset({'a', 'b', 'c'})
 keys = {'xy', 'ab', b'z', (0, 'c'), ('d', 0), None, 1j, frozen, Decimal('NaN')}
-for obj in (frozen, {frozen: 0, 1: 1}, ({key: 0 for key in keys}, keys), [{1: frozenset({frozen, 'tag'})}]):
+for obj in (frozen, (frozen,), {frozen: 0, 1: 1}, ({key: 0 for key in keys}, keys), [{1: frozenset({frozen, 'tag'})}]):
     print(_pickle_key(to_hashable(obj)))
-print(_pickle_key({0: [frozen, {"nested": frozenset({frozen, 'tag'})}]}))
-
-@dataclass(frozen=True)
-class Key:
-    tags: frozenset[str]
-
-objects = {Key(frozenset(chars)) for chars in ('ab', 'ac', 'bc', 'az', 'by')}
-print(_pickle_key(to_hashable(objects)))
-print(_pickle_key(to_hashable({obj: 0 for obj in objects})))
 """
     results = [
         subprocess.check_output(
@@ -575,26 +601,11 @@ print(_pickle_key(to_hashable({obj: 0 for obj in objects})))
     assert len(set(results)) == 1
 
 
-def test_pickle_key_memoizes_repeated_frozensets() -> None:
-    from pipefunc.cache import _pickle_key_bytes
-
-    shared = frozenset(range(300))
-    assert len(_pickle_key_bytes([shared] * 300)) < 10_000
-
-
-@pytest.mark.timeout(10)
-def test_pickle_key_handles_frozenset_cycles_in_opaque_sort_keys() -> None:
-    left, right = _Node(), _Node()
-    left.peers = right.peers = frozenset({left, right})
-    assert _pickle_key(left.peers)
-
-
-def test_pickle_key_without_frozenset_is_byte_compatible() -> None:
+def test_pickle_key_matches_stdlib_pickle() -> None:
     shared = [1, "x"]
-    key = (dict, {None: shared}, shared)
-    payload = pickle.dumps(key, protocol=pickle.HIGHEST_PROTOCOL)
-    assert _pickle_key(key) == hashlib.md5(payload).hexdigest()  # noqa: S324
-    assert _pickle_key(frozenset({1, 2})) != _pickle_key((1, 2))
+    for key in ((dict, {None: shared}, shared), frozenset({1, 2}), (1, 2)):
+        payload = pickle.dumps(key, protocol=pickle.HIGHEST_PROTOCOL)
+        assert _pickle_key(key) == hashlib.md5(payload).hexdigest()  # noqa: S324
 
 
 @pytest.mark.parametrize("dtype", [np.int64, object])

@@ -15,11 +15,9 @@ import time
 import types
 import warnings
 from contextlib import nullcontext, suppress
-from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from io import BytesIO
 from itertools import pairwise, repeat
 from multiprocessing import Manager
 from operator import is_, itemgetter
@@ -689,46 +687,11 @@ class DiskCache(_CacheBase):
         return self.lru_cache.shared if self.with_lru_cache else True
 
 
-_SORTING_FROZENSET_IDS: ContextVar[tuple[int, ...]] = ContextVar(
-    "_SORTING_FROZENSET_IDS",
-    default=(),
-)
-
-
-class _CacheKeyPickler(pickle.Pickler):
-    def __init__(self, buffer: BytesIO) -> None:
-        super().__init__(buffer, protocol=pickle.HIGHEST_PROTOCOL)
-        self._frozenset_cache: dict[int, tuple[frozenset[Any], tuple[Any, ...]]] = {}
-
-    def persistent_id(self, obj: Any) -> tuple | None:
-        """Sort frozensets without altering the pickle stream for other objects."""
-        if type(obj) is not frozenset:
-            return None
-        obj_id = id(obj)
-        if (cached := self._frozenset_cache.get(obj_id)) is not None:
-            return cached[1]
-        sorting = _SORTING_FROZENSET_IDS.get()
-        if obj_id in sorting:
-            # An opaque sort key points back to this frozenset. Let pickle handle the cycle.
-            return None
-        token = _SORTING_FROZENSET_IDS.set((*sorting, obj_id))
-        try:
-            canonical = tuple(_canonical_sort(obj))
-        finally:
-            _SORTING_FROZENSET_IDS.reset(token)
-        # Keep the original alive and let pickle memoize the canonical tuple.
-        self._frozenset_cache[obj_id] = (obj, canonical)
-        return canonical
-
-
-def _pickle_key_bytes(obj: Any) -> bytes:
-    buffer = BytesIO()
-    _CacheKeyPickler(buffer).dump(obj)
-    return buffer.getvalue()
-
-
 def _pickle_key(obj: Any) -> str:
-    return hashlib.md5(_pickle_key_bytes(obj)).hexdigest()  # noqa: S324
+    # Based on the implementation of `diskcache` although that also
+    # does pickle_tools.optimize which we don't need here
+    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    return hashlib.md5(data).hexdigest()  # noqa: S324
 
 
 def _cloudpickle_key(obj: Any) -> str:
@@ -882,7 +845,7 @@ def _opaque_sort_key(obj: Any) -> tuple[str, int, bytes | str]:
     cls = type(obj)
     type_tag = f"{cls.__module__}.{cls.__qualname__}"
     with suppress(Exception):
-        return type_tag, 0, _pickle_key_bytes(obj)
+        return type_tag, 0, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
     with suppress(Exception):
         return type_tag, 1, cloudpickle.dumps(obj)
     with suppress(Exception):
@@ -943,6 +906,12 @@ def _hashable_iterable(iterable: Iterable, fallback_to_pickle: bool) -> tuple:
     return tuple(to_hashable(item, fallback_to_pickle) for item in iterable)
 
 
+def _hashable_set(obj: set | frozenset, fallback_to_pickle: bool) -> tuple:
+    if _has_native_order(obj):
+        return tuple(sorted(obj))
+    return _hashable_iterable(_canonical_sort(obj), fallback_to_pickle)
+
+
 def _hashable_mapping(
     mapping: dict,
     fallback_to_pickle: bool,
@@ -988,6 +957,19 @@ def _normalize_hashable_tuple(obj: tuple, fallback_to_pickle: bool) -> tuple:
     return (_HASH_MARKER, type(obj), parts)
 
 
+def _hashable_tzinfo(tz: Any) -> tuple[str, str, Any]:
+    tz_cls = type(tz)
+    tz_id: Any = getattr(tz, "key", None) or getattr(tz, "zone", None)
+    if tz_id is None:
+        try:
+            hash(tz)
+        except TypeError:
+            tz_id = repr(tz)
+        else:
+            tz_id = tz
+    return tz_cls.__module__, tz_cls.__qualname__, tz_id
+
+
 def _hashable_missing_value(  # noqa: PLR0911
     item: Any,
     fallback_to_pickle: bool,
@@ -1012,27 +994,9 @@ def _hashable_missing_value(  # noqa: PLR0911
     if pandas is not None and item is pandas.NaT:
         return _PANDAS_NAT_KEY
     if isinstance(item, datetime) and item.tzinfo is not None:
-        tz = item.tzinfo
-        tz_cls = type(tz)
-        tz_id: Any = getattr(tz, "key", None) or getattr(tz, "zone", None)
-        if tz_id is None:
-            try:
-                hash(tz)
-            except TypeError:
-                tz_id = repr(tz)
-            else:
-                tz_id = tz
         return _TaggedKey(
             "tz_datetime",
-            (
-                tp,
-                item.isoformat(),
-                item.fold,
-                tz_cls.__module__,
-                tz_cls.__qualname__,
-                tz_id,
-                item.utcoffset(),
-            ),
+            (tp, item.isoformat(), item.fold, *_hashable_tzinfo(item.tzinfo), item.utcoffset()),
         )
     return to_hashable(item, fallback_to_pickle)
 
@@ -1041,8 +1005,10 @@ def _hashable_pandas_array(
     owner: Any,
     fallback_to_pickle: bool,
     pandas: ModuleType,
-) -> tuple[tuple, tuple]:
+) -> tuple[tuple, tuple | bytes]:
     dtype = owner.dtype
+    if isinstance(dtype, pandas.DatetimeTZDtype):
+        return _hashable_pandas_dtype(dtype, fallback_to_pickle, pandas), owner.array.asi8.tobytes()
     convert = _hashable_missing_value
     if isinstance(dtype, np.dtype) and dtype.kind == "O":
         # Object cells can retain NumPy scalars, whose equality broadcasts against sequences.
@@ -1054,6 +1020,8 @@ def _hashable_pandas_array(
 def _hashable_pandas_dtype(dtype: Any, fallback_to_pickle: bool, pandas: ModuleType) -> tuple:
     if isinstance(dtype, np.dtype):
         return ("np.dtype", _hashable_numpy_dtype(dtype, fallback_to_pickle))
+    if isinstance(dtype, pandas.DatetimeTZDtype):
+        return ("DatetimeTZDtype", dtype.unit, _hashable_tzinfo(dtype.tz))
     if isinstance(dtype, pandas.CategoricalDtype):
         return (
             "CategoricalDtype",
@@ -1201,6 +1169,9 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
         return obj
 
     m = _HASH_MARKER
+    if tp is frozenset:
+        return (m, tp, _hashable_set(obj, fallback_to_pickle))
+
     pandas = sys.modules.get("pandas")
     if pandas is not None and obj is pandas.NA:
         return _PANDAS_NA_KEY
@@ -1242,9 +1213,7 @@ def to_hashable(  # noqa: C901, PLR0911, PLR0912
     if isinstance(obj, dict):
         return (m, tp, _hashable_mapping(obj, fallback_to_pickle, sort=True))
     if isinstance(obj, set | frozenset):
-        if _has_native_order(obj):
-            return (m, tp, tuple(sorted(obj)))
-        return (m, tp, _hashable_iterable(_canonical_sort(obj), fallback_to_pickle))
+        return (m, tp, _hashable_set(obj, fallback_to_pickle))
     if isinstance(obj, list | tuple):
         return (m, tp, _hashable_iterable(obj, fallback_to_pickle))
     if isinstance(obj, collections.deque):
