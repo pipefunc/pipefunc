@@ -39,6 +39,7 @@ from pipefunc.exceptions import ErrorSnapshot, UnusedParametersError
 from pipefunc.lazy import _LazyFunction, task_graph
 from pipefunc.map._mapspec import (
     MapSpec,
+    RaggedArrayMeta,
     analyze_ragged_mapspecs,
     mapspec_axes,
     mapspec_dimensions,
@@ -1649,11 +1650,11 @@ class Pipeline:
         """
         validate_scopes(self.functions)
         validate_consistent_defaults(self.functions, output_to_func=self.output_to_func)
-        self._validate_mapspec()
+        ragged_meta = self._validate_mapspec()
         if self.validate_type_annotations:
-            validate_consistent_type_annotations(self.graph)
+            validate_consistent_type_annotations(self.graph, ragged_meta=ragged_meta)
 
-    def _validate_mapspec(self) -> None:
+    def _validate_mapspec(self) -> dict[str, RaggedArrayMeta] | None:
         """Validate the MapSpecs for all functions in the pipeline."""
         for f in self.functions:
             if f.mapspec and at_least_tuple(f.output_name) != f.mapspec.output_names:
@@ -1673,11 +1674,12 @@ class Pipeline:
                 if f.internal_shape is not None
                 for name in at_least_tuple(f.output_name)
             }
-            analyze_ragged_mapspecs(
+            return analyze_ragged_mapspecs(
                 mapspecs,
                 internal_shapes,
                 produced_names=self.all_output_names,
             )
+        return None
 
     @functools.cached_property
     def unique_leaf_node(self) -> PipeFunc:

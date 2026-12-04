@@ -730,11 +730,13 @@ def _func_kwargs(func: PipeFunc, run_info: RunInfo, store: dict[str, StoreType])
                     and (func.mapspec is None or p not in func.mapspec.input_names)
                 ):
                     meta = run_info.ragged_meta[p]
+                    pending = run_info.pending_ragged_errors.get(p)
                     val = _RaggedStoredArray(
                         storage=val,
                         layout=run_info.ragged_layouts[p],
                         logical_axes=meta.logical_axes,
                         extra_axes=meta.extra_axes,
+                        pending_errors=dict(pending) if pending else None,
                     )
                 kwargs[p] = val
         elif p in run_info.defaults and p not in run_info.all_output_names:

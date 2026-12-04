@@ -13,6 +13,7 @@ from pipefunc._utils import (
 from pipefunc.helpers import FileValue
 
 from ._ragged import RaggedArray, _RaggedStoredArray
+from ._ragged_io import read_ragged_storage_array
 from ._result import DirectValue
 from ._run_info import RunInfo
 from ._storage_array._base import StorageBase
@@ -56,7 +57,18 @@ def _load_output_from_store(
     run_info: RunInfo,
     store: dict[str, StoreType],
 ) -> Any:
-    val = maybe_load_data(_load_from_store(output_name, store).value)
+    raw = _load_from_store(output_name, store).value
+    if output_name in run_info.ragged_layouts and isinstance(raw, StorageBase):
+        meta = run_info.ragged_meta.get(output_name)
+        return read_ragged_storage_array(
+            raw,
+            run_info.ragged_layouts[output_name],
+            logical_axes=meta.logical_axes if meta is not None else None,
+            extra_axes=meta.extra_axes if meta is not None else None,
+            pending_errors=run_info.pending_ragged_errors.get(output_name),
+            masked=True,
+        )
+    val = maybe_load_data(raw)
     if output_name in run_info.ragged_layouts and isinstance(val, np.ndarray):
         layout = run_info.ragged_layouts[output_name]
         meta = run_info.ragged_meta.get(output_name)
@@ -167,11 +179,13 @@ def load_dataframe(
 def maybe_load_data(x: Any) -> Any:
     """Load data if it is a `FileValue`, `StorageBase`, or `_RaggedStoredArray`."""
     if isinstance(x, _RaggedStoredArray):
-        return RaggedArray.from_storage(
+        return read_ragged_storage_array(
             x.storage,
             x.layout,
             logical_axes=x.logical_axes,
             extra_axes=x.extra_axes,
+            pending_errors=x.pending_errors,
+            masked=True,
         )
     if isinstance(x, StorageBase):
         return x.to_array()

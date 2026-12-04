@@ -8,11 +8,11 @@ from pipefunc._pipeline._pydantic import maybe_pydantic_model_to_dict
 from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_in_ipynb
 
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
-from ._mapspec import analyze_ragged_mapspecs, validate_consistent_axes
+from ._mapspec import validate_consistent_axes
 from ._progress import init_tracker
 from ._result import ResultDict
-from ._run_info import RunInfo
-from ._shapes import extract_root_ragged_inputs, has_ragged_activity, normalize_ragged_inputs
+from ._run_info import RunInfo, _construct_internal_shapes
+from ._shapes import analyze_pipeline_ragged_meta, normalize_ragged_inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from pipefunc._widgets.progress_rich import RichProgressTracker
     from pipefunc.map._types import UserShapeDict
 
+    from ._mapspec import RaggedArrayMeta
     from ._result import StoreType
 
 
@@ -76,9 +77,17 @@ def prepare_run(
     executor = _expand_output_name_in_executor(pipeline, executor)
     validate_slurm_executor(executor, in_async)
     _validate_complete_inputs(pipeline, inputs)
-    validate_consistent_axes(pipeline.mapspecs(ordered=False))
-    inputs, _ = normalize_ragged_inputs(pipeline, inputs)
-    _validate_fixed_indices(fixed_indices, inputs, pipeline)
+    mapspecs = pipeline.mapspecs(ordered=False)
+    validate_consistent_axes(mapspecs)
+    resolved_internal_shapes = _construct_internal_shapes(internal_shapes, pipeline)
+    ragged_meta = analyze_pipeline_ragged_meta(
+        pipeline,
+        inputs,
+        resolved_internal_shapes,
+        mapspecs=mapspecs,
+    )
+    inputs, root_layouts = normalize_ragged_inputs(pipeline, inputs, ragged_meta=ragged_meta)
+    _validate_fixed_indices(fixed_indices, inputs, pipeline, ragged_meta=ragged_meta)
     chunksizes = _expand_output_name_in_chunksizes(pipeline, chunksizes)
     run_info = RunInfo.create(
         run_folder,
@@ -91,6 +100,8 @@ def prepare_run(
         cleanup=cleanup,
         resume=resume,
         resume_validation=resume_validation,
+        _ragged_meta=ragged_meta,
+        _root_layouts=root_layouts,
     )
     outputs = ResultDict(_inputs_=run_info.inputs, _pipeline_=pipeline)
     store = run_info.init_store()
@@ -228,17 +239,12 @@ def _validate_fixed_ragged_axes(
     fixed_indices: dict[str, int | slice],
     inputs: dict[str, Any],
     pipeline: Pipeline,
-) -> dict[str, Any]:
-    mapspecs = pipeline.mapspecs(ordered=False)
-    if not has_ragged_activity(mapspecs, inputs, pipeline.defaults):
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> dict[str, RaggedArrayMeta]:
+    if ragged_meta is None:
+        ragged_meta = analyze_pipeline_ragged_meta(pipeline, inputs)
+    if not ragged_meta:
         return {}
-    root_args = set(pipeline.topological_generations.root_args)
-    root_ragged = extract_root_ragged_inputs(root_args, inputs, pipeline.defaults)
-    ragged_meta = analyze_ragged_mapspecs(
-        mapspecs,
-        produced_names=pipeline.all_output_names,
-        root_ragged_inputs=root_ragged,
-    )
     ragged_axes = {m.ragged_axis for m in ragged_meta.values()}
     if fixed_ragged := ragged_axes & set(fixed_indices):
         fixed_str = ", ".join(sorted(fixed_ragged))
@@ -251,10 +257,12 @@ def _validate_fixed_indices(
     fixed_indices: dict[str, int | slice] | None,
     inputs: dict[str, Any],
     pipeline: Pipeline,
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
 ) -> None:
     if fixed_indices is None:
         return
-    ragged_meta = _validate_fixed_ragged_axes(fixed_indices, inputs, pipeline)
+    ragged_meta = _validate_fixed_ragged_axes(fixed_indices, inputs, pipeline, ragged_meta)
     extra = set(fixed_indices)
     axes = pipeline.mapspec_axes
     for parameter, axes_ in axes.items():

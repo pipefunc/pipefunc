@@ -26,7 +26,8 @@ from ._run_info import RunInfo
 from ._shapes import _coerce_root_ragged_input, extract_root_ragged_inputs, has_ragged_activity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
+    from collections.abc import Set as AbstractSet
     from pathlib import Path
     from typing import Any, Literal
 
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
 _RAGGED_DOMAINS_ATTR = "_pipefunc_ragged_domains"
 _MISSING = object()
+_AxisKey = tuple[str, int]
 
 
 @dataclass
@@ -50,13 +52,11 @@ class _RaggedDomain:
     """Positional domain descriptor for one distinct ragged CSR layout."""
 
     dim_name: str
-    coord_name: str
     parent_axes: tuple[str, ...]
     ragged_axis: str
     parent_shape: tuple[int, ...]
     parent_positions: tuple[np.ndarray, ...]
     ragged_positions: np.ndarray
-    layout_key: tuple[Any, ...]
     ragged_level: str = ""
     coord_names: set[str] = field(default_factory=set)
     parent_coords: dict[str, tuple[tuple[str, ...], np.ndarray, bool]] = field(default_factory=dict)
@@ -114,7 +114,7 @@ class _RaggedDomainRegistry:
             r_pos = np.arange(layout.total, dtype=np.int64) - layout.offsets[pf]
         p_axes, r_ax, p_shape = layout.parent_axes, layout.ragged_axis, layout.parent_shape
         r_lvl = f"{r_ax}{suffix}"
-        domain = _RaggedDomain(dim_name, "", p_axes, r_ax, p_shape, p_pos, r_pos, key, r_lvl)
+        domain = _RaggedDomain(dim_name, p_axes, r_ax, p_shape, p_pos, r_pos, r_lvl)
         self._by_key[key] = domain
         return domain
 
@@ -128,9 +128,9 @@ class _RaggedDomainRegistry:
                 n += 1
                 coord_name = f"{base_name}#{n}"
         self._used_coords.add(coord_name)
+        if not domain.coord_names:
+            domain.ragged_level = ragged_level
         domain.coord_names.add(coord_name)
-        if not domain.coord_name:
-            domain.coord_name, domain.ragged_level = coord_name, ragged_level
         return coord_name
 
 
@@ -151,15 +151,40 @@ def _build_context(
     data_loader: Callable[[str], Any],
     *,
     load_intermediate: bool,
+    defaults: Mapping[str, Any] | None = None,
+    produced_names: AbstractSet[str] | None = None,
 ) -> _XarrayContext:
     ragged_meta: dict[str, RaggedArrayMeta] = {}
-    if has_ragged_activity(mapspecs, inputs):
-        root_ragged = extract_root_ragged_inputs(inputs, inputs)
-        ragged_meta = analyze_ragged_mapspecs(mapspecs, root_ragged_inputs=root_ragged)
+    effective_inputs = inputs
+    if has_ragged_activity(mapspecs, inputs, defaults):
+        produced = set(produced_names or ()) | {o.name for ms in mapspecs for o in ms.outputs}
+        root_names = (set(inputs) | (set(defaults) if defaults else set())) - produced
+        root_ragged = extract_root_ragged_inputs(root_names, inputs, defaults)
+        ragged_meta = analyze_ragged_mapspecs(
+            mapspecs,
+            produced_names=produced,
+            root_ragged_inputs=root_ragged,
+        )
+        if defaults:
+            missing_ragged_defaults = {
+                name: defaults[name]
+                for name in ragged_meta
+                if name not in inputs and name in defaults and name not in produced
+            }
+            if missing_ragged_defaults:
+                effective_inputs = {**inputs, **missing_ragged_defaults}
     axes_map = mapspec_axes(mapspecs)
     reg = _RaggedDomainRegistry({ax for axes in axes_map.values() for ax in axes})
     deps = trace_dependencies(mapspecs)
-    return _XarrayContext(inputs, data_loader, load_intermediate, ragged_meta, deps, axes_map, reg)
+    return _XarrayContext(
+        effective_inputs,
+        data_loader,
+        load_intermediate,
+        ragged_meta,
+        deps,
+        axes_map,
+        reg,
+    )
 
 
 def _make_run_folder_loader(run_info: RunInfo) -> Callable[[str], Any]:
@@ -182,8 +207,16 @@ def load_xarray(
     load_intermediate: bool = True,
 ) -> xr.DataArray:
     """Load and represent the data as an `xarray.DataArray`."""
-    loader = _make_run_folder_loader(RunInfo.load(run_folder))
-    ctx = _build_context(mapspecs, inputs, loader, load_intermediate=load_intermediate)
+    run_info = RunInfo.load(run_folder)
+    loader = _make_run_folder_loader(run_info)
+    ctx = _build_context(
+        mapspecs,
+        inputs,
+        loader,
+        load_intermediate=load_intermediate,
+        defaults=run_info.defaults,
+        produced_names=run_info.all_output_names,
+    )
     return _xarray(output_name, ctx)
 
 
@@ -204,6 +237,8 @@ def load_xarray_dataset(
         data_loader=_make_run_folder_loader(run_info),
         output_names=output_names or sorted(run_info.all_output_names),
         load_intermediate=load_intermediate,
+        defaults=run_info.defaults,
+        produced_names=run_info.all_output_names,
     )
 
 
@@ -221,6 +256,8 @@ def xarray_dataset_from_results(
         data_loader=lambda name: results[name].output,
         output_names=sorted(results.keys()),
         load_intermediate=load_intermediate,
+        defaults=pipeline.defaults,
+        produced_names=pipeline.all_output_names,
     )
 
 
@@ -392,8 +429,17 @@ def _xarray_dataset(
     data_loader: Callable[[str], Any],
     output_names: list[str],
     load_intermediate: bool = True,
+    defaults: Mapping[str, Any] | None = None,
+    produced_names: AbstractSet[str] | None = None,
 ) -> xr.Dataset:
-    ctx = _build_context(mapspecs, inputs, data_loader, load_intermediate=load_intermediate)
+    ctx = _build_context(
+        mapspecs,
+        inputs,
+        data_loader,
+        load_intermediate=load_intermediate,
+        defaults=defaults,
+        produced_names=produced_names,
+    )
     mapspec_outputs = [n for ms in mapspecs for n in ms.output_names if n in output_names]
     single_outputs = [n for n in output_names if n not in mapspec_outputs]
     data_arrays = {name: _xarray(name, ctx) for name in mapspec_outputs}
@@ -462,29 +508,34 @@ class _DfExportState:
     all_data_vars: set[str]
     used_names: set[str]
     ragged_cols: dict[str, str]
-    parent_lookup: dict[str, tuple[tuple[str, ...], np.ndarray]]
-    dim_to_pos_col: dict[str, str] = field(default_factory=dict)
+    parent_lookup: dict[str, tuple[tuple[_AxisKey, ...], np.ndarray]]
+    dim_to_pos_col: dict[_AxisKey, str] = field(default_factory=dict)
     internal_cols: set[str] = field(default_factory=set)
 
-    def alloc_pos_col(self, dim: str) -> str:
-        if dim not in self.dim_to_pos_col:
-            col = _unique_name(f"__pf_pos_{dim}__", self.used_names)
-            self.dim_to_pos_col[dim] = col
+    def alloc_pos_col(self, axis_key: _AxisKey) -> str:
+        if axis_key not in self.dim_to_pos_col:
+            dim, size = axis_key
+            col = _unique_name(f"__pf_pos_{dim}_{size}__", self.used_names)
+            self.dim_to_pos_col[axis_key] = col
             self.internal_cols.add(col)
-        return self.dim_to_pos_col[dim]
+        return self.dim_to_pos_col[axis_key]
 
 
 def _resolve_domain_columns(
     ds: xr.Dataset,
     domains: dict[str, _RaggedDomain],
     all_data_vars: set[str],
-) -> tuple[dict[str, str], dict[str, tuple[tuple[str, ...], np.ndarray]]]:
+) -> tuple[dict[str, str], dict[str, tuple[tuple[_AxisKey, ...], np.ndarray]]]:
     reserved = set(all_data_vars)
     for dom in domains.values():
         reserved.update(k for k, (_, _, is_synth) in dom.parent_coords.items() if not is_synth)
+    for c_name, coord_var in ds.coords.items():
+        c_str = str(c_name)
+        if ":" not in c_str and not any(str(d) in domains for d in coord_var.dims):
+            reserved.add(c_str)
     ragged_cols: dict[str, str] = {}
-    parent_lookup: dict[str, tuple[tuple[str, ...], np.ndarray]] = {}
-    fallback_cols: dict[str, str] = {}
+    parent_lookup: dict[str, tuple[tuple[_AxisKey, ...], np.ndarray]] = {}
+    fallback_cols: dict[_AxisKey, str] = {}
 
     for dim in ds.dims:
         dom_opt = domains.get(str(dim))
@@ -492,29 +543,38 @@ def _resolve_domain_columns(
             continue
         r_lvl = dom_opt.ragged_level
         ragged_cols[dom_opt.dim_name] = _unique_name(r_lvl, reserved, "_idx", prefer_base=True)
+        size_by_axis = dict(zip(dom_opt.parent_axes, dom_opt.parent_shape))
         for name, (axes, arr, is_synth) in dom_opt.parent_coords.items():
+            axis_keys = tuple((ax, size_by_axis[ax]) for ax in axes)
             if is_synth:
-                if name not in fallback_cols:
-                    fallback_cols[name] = _unique_name(name, reserved, "_idx", prefer_base=True)
-                col = fallback_cols[name]
+                assert len(axis_keys) == 1
+                synth_key = axis_keys[0]
+                if synth_key not in fallback_cols:
+                    fallback_cols[synth_key] = _unique_name(
+                        name,
+                        reserved,
+                        "_idx",
+                        prefer_base=True,
+                    )
+                col = fallback_cols[synth_key]
             elif name in all_data_vars and tuple(str(d) for d in ds[name].dims) != axes:
                 col = _unique_name(name, reserved, "_coord")
             else:
                 col = name
-            parent_lookup.setdefault(col, (axes, arr))
+            parent_lookup.setdefault(col, (axis_keys, arr))
 
     for c_name, coord_var in ds.coords.items():
         c_str = str(c_name)
         if ":" not in c_str and not any(str(d) in domains for d in coord_var.dims):
-            axes = tuple(str(d) for d in coord_var.dims)
-            parent_lookup.setdefault(c_str, (axes, np.asarray(coord_var.data)))
+            axis_keys = tuple((str(d), int(ds.sizes[str(d)])) for d in coord_var.dims)
+            parent_lookup.setdefault(c_str, (axis_keys, np.asarray(coord_var.data)))
     return ragged_cols, parent_lookup
 
 
 def _sub_dataset_to_frame(
     sub_ds: xr.Dataset,
     state: _DfExportState,
-) -> tuple[pd.DataFrame, dict[str, str]]:
+) -> tuple[pd.DataFrame, dict[_AxisKey, str]]:
     drop = [c for c in sub_ds.coords if not (set(sub_ds.coords[c].dims) <= set(sub_ds.dims))]
     for d in sub_ds.dims:
         dom_opt = state.domains.get(str(d))
@@ -524,7 +584,7 @@ def _sub_dataset_to_frame(
         sub_ds = sub_ds.drop_vars(list(dict.fromkeys(drop)))
 
     pos_coords: dict[str, tuple[tuple[str, ...], np.ndarray]] = {}
-    frame_pos: dict[str, str] = {}
+    frame_pos: dict[_AxisKey, str] = {}
     ragged_pos_cols: dict[str, str] = {}
     for idx, dim in enumerate(sub_ds.dims):
         dim_str = str(dim)
@@ -532,8 +592,9 @@ def _sub_dataset_to_frame(
             col = _unique_name(f"__pf_rpos_{idx}__", state.used_names)
             ragged_pos_cols[dim_str] = col
         else:
-            col = state.alloc_pos_col(dim_str)
-            frame_pos[dim_str] = col
+            axis_key = (dim_str, int(sub_ds.sizes[dim_str]))
+            col = state.alloc_pos_col(axis_key)
+            frame_pos[axis_key] = col
         pos_coords[col] = ((dim_str,), np.arange(sub_ds.sizes[dim_str], dtype=np.int64))
 
     df = sub_ds.assign_coords(pos_coords).to_dataframe()
@@ -549,18 +610,19 @@ def _sub_dataset_to_frame(
         if len(dom.ragged_positions) == sub_ds.sizes[ragged_dim]:
             empty = np.empty(0, dtype=np.int64)
             df[state.ragged_cols[ragged_dim]] = dom.ragged_positions[r_pos] if len(r_pos) else empty
-            for p_ax, p_idx in zip(dom.parent_axes, dom.parent_positions):
-                p_col = state.alloc_pos_col(p_ax)
+            for p_ax, p_size, p_idx in zip(dom.parent_axes, dom.parent_shape, dom.parent_positions):
+                axis_key = (p_ax, p_size)
+                p_col = state.alloc_pos_col(axis_key)
                 df[p_col] = p_idx[r_pos] if len(r_pos) else empty
-                frame_pos[p_ax] = p_col
+                frame_pos[axis_key] = p_col
         df = df.drop(columns=[r_pos_col])
     return df, frame_pos
 
 
 def _merge_normalized_frames(
-    frames: list[tuple[pd.DataFrame, dict[str, str]]],
+    frames: list[tuple[pd.DataFrame, dict[_AxisKey, str]]],
     state: _DfExportState,
-) -> tuple[pd.DataFrame, dict[str, str]]:
+) -> tuple[pd.DataFrame, dict[_AxisKey, str]]:
     merged_df, merged_pos = frames[0]
     for next_df, next_pos in frames[1:]:
         shared = sorted(set(merged_pos) & set(next_pos))
@@ -581,19 +643,19 @@ def _merge_normalized_frames(
 
 def _apply_parent_coords(
     df: pd.DataFrame,
-    dim_pos_map: dict[str, str],
+    dim_pos_map: dict[_AxisKey, str],
     state: _DfExportState,
 ) -> pd.DataFrame:
-    for col, (axes, arr) in state.parent_lookup.items():
+    for col, (axis_keys, arr) in state.parent_lookup.items():
         if col in state.all_data_vars and col in df.columns:
             continue
         if len(df) == 0:
             if col not in df.columns:
                 df[col] = pd.Series(dtype=arr.dtype)
             continue
-        if not axes or not all(ax in dim_pos_map for ax in axes):
+        if not axis_keys or not all(ak in dim_pos_map for ak in axis_keys):
             continue
-        pos_s = [df[dim_pos_map[ax]] for ax in axes]
+        pos_s = [df[dim_pos_map[ak]] for ak in axis_keys]
         valid = np.all([s.notna().to_numpy() for s in pos_s], axis=0)
         if valid.all():
             out = arr[tuple(s.to_numpy(dtype=np.int64) for s in pos_s)]
@@ -667,12 +729,13 @@ def xarray_dataset_to_dataframe(ds: xr.Dataset) -> pd.DataFrame:
     """
     if domains := _get_ragged_domains(ds):
         return _ragged_dataset_to_dataframe(ds, domains)
-    if not ds.coords:
+    if not ds.coords and not ds.dims:
         return pd.DataFrame({k: [_unwrap_scalar_value(v.data)] for k, v in ds.data_vars.items()})
     df = ds.to_dataframe().reset_index(drop=True)
-    for col in df.columns:
-        if isinstance(df[col].iloc[0], DimensionlessArray):
-            df[col] = df[col].apply(lambda x: x.arr)
+    if len(df) > 0:
+        for col in df.columns:
+            if isinstance(df[col].iloc[0], DimensionlessArray):
+                df[col] = df[col].apply(lambda x: x.arr)
     return _split_tuple_columns(df)
 
 
@@ -703,7 +766,14 @@ def _ragged_pandas_to_polars(df: pd.DataFrame) -> Any:
                 except TypeError:
                     cols.append(pl.Series(col, cleaned.tolist(), dtype=pl.Object))
             else:
-                cols.append(pl.Series(col, s.to_numpy()))
+                arr = s.to_numpy()
+                cols.append(
+                    pl.Series(
+                        col,
+                        arr,
+                        nan_to_null=bool(np.issubdtype(arr.dtype, np.floating)),
+                    ),
+                )
         return pl.DataFrame(cols)
 
 

@@ -16,6 +16,8 @@ from pipefunc.typing import (
 )
 
 if TYPE_CHECKING:
+    from pipefunc.map._mapspec import RaggedArrayMeta
+
     from ._types import OUTPUT_TYPE
 
 
@@ -55,8 +57,33 @@ def validate_consistent_defaults(
                 raise ValueError(msg)
 
 
-def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
+def _infer_ragged_meta_from_graph(graph: nx.DiGraph) -> dict[str, RaggedArrayMeta] | None:
+    mapspecs = [
+        node.mapspec
+        for node in graph.nodes
+        if isinstance(node, PipeFunc) and node.mapspec is not None
+    ]
+    if not any(ms.has_ragged for ms in mapspecs):
+        return None
+    from pipefunc.map._mapspec import analyze_ragged_mapspecs
+
+    produced = {
+        name
+        for node in graph.nodes
+        if isinstance(node, PipeFunc)
+        for name in at_least_tuple(node.output_name)
+    }
+    return analyze_ragged_mapspecs(mapspecs, produced_names=produced)
+
+
+def validate_consistent_type_annotations(
+    graph: nx.DiGraph,
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> None:
     """Check that the type annotations for shared arguments are consistent."""
+    if ragged_meta is None:
+        ragged_meta = _infer_ragged_meta_from_graph(graph)
     for node in graph.nodes:
         if not isinstance(node, PipeFunc):
             continue
@@ -70,7 +97,7 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                 if _mapspec_is_generated(node, dep):
                     # NOTE: We cannot check the type-hints for auto-generated MapSpecs
                     continue
-                if _is_whole_ragged_consumption(node, dep, parameter_name):
+                if _is_whole_ragged_consumption(node, dep, parameter_name, ragged_meta):
                     from pipefunc.map._ragged import RaggedArray
 
                     output_type: object = RaggedArray
@@ -156,7 +183,12 @@ def validate_unique_output_names(
                 raise ValueError(msg)
 
 
-def _is_whole_ragged_consumption(f_out: PipeFunc, f_in: PipeFunc, parameter_name: str) -> bool:
+def _is_whole_ragged_consumption(
+    f_out: PipeFunc,
+    f_in: PipeFunc,
+    parameter_name: str,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> bool:
     if f_out.mapspec is None:
         return False
     is_ragged_output = any(s.name == parameter_name and s.has_ragged for s in f_out.mapspec.outputs)
@@ -168,7 +200,17 @@ def _is_whole_ragged_consumption(f_out: PipeFunc, f_in: PipeFunc, parameter_name
     out_spec = next(s for s in f_out.mapspec.outputs if s.name == parameter_name)
     r_ax = out_spec.ragged_axis
     assert r_ax is not None
+    r_pos = out_spec.axes.index(r_ax)
+    if in_spec.axes[r_pos] is not None:
+        return False
+    meta = ragged_meta.get(parameter_name) if ragged_meta else None
+    parent_axes = (
+        meta.parent_axes
+        if meta is not None
+        else tuple(ax for ax in out_spec.axes[:r_pos] if ax is not None)
+    )
     # Slicing both the ragged axis and at least one parent axis yields a RaggedArray
     return any(
-        spec_ax is None and out_ax != r_ax for spec_ax, out_ax in zip(in_spec.axes, out_spec.axes)
+        spec_ax is None and out_ax in parent_axes
+        for spec_ax, out_ax in zip(in_spec.axes, out_spec.axes)
     )

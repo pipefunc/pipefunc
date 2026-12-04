@@ -53,25 +53,40 @@ def extract_root_ragged_inputs(
     return result
 
 
-def normalize_ragged_inputs(
+def analyze_pipeline_ragged_meta(
     pipeline: Pipeline,
-    inputs: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, RaggedLayout]]:
-    """Normalize root ragged inputs into ``RaggedArray`` instances and return their layouts."""
-    mapspecs = pipeline.mapspecs(ordered=False)
-    if not has_ragged_activity(mapspecs, inputs, pipeline.defaults):
-        return inputs, {}
-
+    inputs: Mapping[str, Any],
+    internal_shapes: Mapping[str, Any] | None = None,
+    *,
+    mapspecs: Sequence[MapSpec] | None = None,
+) -> dict[str, RaggedArrayMeta]:
+    """Analyze pipeline MapSpecs and root ragged inputs once."""
+    ms = pipeline.mapspecs(ordered=False) if mapspecs is None else mapspecs
+    if not has_ragged_activity(ms, inputs, pipeline.defaults):
+        return {}
     root_args = set(pipeline.topological_generations.root_args)
     root_ragged = extract_root_ragged_inputs(root_args, inputs, pipeline.defaults)
-    ragged_meta = analyze_ragged_mapspecs(
-        mapspecs,
+    return analyze_ragged_mapspecs(
+        ms,
+        internal_shapes,
         produced_names=pipeline.all_output_names,
         root_ragged_inputs=root_ragged,
     )
+
+
+def normalize_ragged_inputs(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> tuple[dict[str, Any], dict[str, RaggedLayout]]:
+    """Normalize root ragged inputs into ``RaggedArray`` instances and return their layouts."""
+    if ragged_meta is None:
+        ragged_meta = analyze_pipeline_ragged_meta(pipeline, inputs)
     if not ragged_meta:
         return inputs, {}
 
+    root_args = set(pipeline.topological_generations.root_args)
     normalized = dict(inputs)
     root_layouts: dict[str, RaggedLayout] = {}
     for p in root_args:
@@ -409,6 +424,8 @@ def map_shapes_with_logical(
     pipeline: Pipeline,
     inputs: dict[str, Any],
     internal_shapes: UserShapeDict | None = None,
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
 ) -> tuple[Shapes, dict[str, ShapeTuple]]:
     """Compute storage shapes/masks and MapSpec-scoped logical shapes."""
     if internal_shapes is None:
@@ -417,7 +434,10 @@ def map_shapes_with_logical(
     mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
     mapspecs = [f.mapspec for f in mapspec_funcs if f.mapspec is not None]
 
-    if not has_ragged_activity(mapspecs, inputs, pipeline.defaults):
+    if ragged_meta is None:
+        ragged_meta = analyze_pipeline_ragged_meta(pipeline, inputs, internal, mapspecs=mapspecs)
+
+    if not ragged_meta:
         shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
         masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
         input_shapes, input_masks = _input_shapes_and_masks(pipeline, inputs)
@@ -440,13 +460,6 @@ def map_shapes_with_logical(
 
     root_args = set(pipeline.topological_generations.root_args)
     inputs_with_defaults = pipeline.defaults | inputs
-    root_ragged = extract_root_ragged_inputs(root_args, inputs, pipeline.defaults)
-    ragged_meta = analyze_ragged_mapspecs(
-        mapspecs,
-        internal,
-        produced_names=pipeline.all_output_names,
-        root_ragged_inputs=root_ragged,
-    )
 
     root_storage_shapes: dict[str, ShapeTuple] = {}
     root_logical_shapes: dict[str, ShapeTuple] = {}

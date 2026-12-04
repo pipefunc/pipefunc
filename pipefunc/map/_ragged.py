@@ -1,29 +1,23 @@
-"""Core CSR ragged array representation, layout metadata, and staging helpers."""
+"""Core CSR ragged array representation and layout metadata."""
 
 from __future__ import annotations
 
-import contextlib
 import functools
-import hashlib
 import importlib
-import os
-import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
 
-from pipefunc._utils import dump, load, prod, requires
+from pipefunc._utils import prod, requires
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 
 if TYPE_CHECKING:
     from ._storage_array._base import StorageBase
 
 _DISALLOWED_ROW_TYPES = (str, bytes, bytearray, memoryview, Mapping)
-_OFFSET_ARCHIVE_PREFIX = "ragged__"
 
 
 def validate_ragged_row(
@@ -412,27 +406,6 @@ def join_ragged_layouts(
         error_parents=out_errors,
         computed_parents=computed,
     )
-
-
-def save_ragged_offsets(layouts: dict[str, RaggedLayout], path: Path) -> None:
-    """Persist all ``RaggedLayout.offsets`` arrays into a single ``.npz`` file."""
-    arrays: dict[str, Any] = {
-        f"{_OFFSET_ARCHIVE_PREFIX}{name}": layout.offsets for name, layout in layouts.items()
-    }
-    np.savez(path, **arrays)
-
-
-def load_ragged_offsets(path: Path) -> dict[str, npt.NDArray[np.int64]]:
-    """Load ``RaggedLayout.offsets`` arrays from a ``.npz`` file."""
-    with np.load(path) as data:
-        return {
-            (
-                key.removeprefix(_OFFSET_ARCHIVE_PREFIX)
-                if key.startswith(_OFFSET_ARCHIVE_PREFIX)
-                else key
-            ): np.asarray(data[key], dtype=np.int64)
-            for key in data.files
-        }
 
 
 class _SplitRaggedKey(NamedTuple):
@@ -904,48 +877,4 @@ class _RaggedStoredArray:
     layout: RaggedLayout
     logical_axes: tuple[str, ...]
     extra_axes: tuple[str, ...]
-
-
-def ragged_staging_dir(run_folder: Path, output_names: Sequence[str]) -> Path:
-    """Return a dedicated staging directory under ``run_folder`` outside ``outputs/``."""
-    key = "\0".join(output_names)
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    return run_folder / "_ragged_staging" / f"{output_names[0]}_{digest}"
-
-
-def _staging_file(staging_dir: Path, output_name: str, parent_idx: int) -> Path:
-    return staging_dir / output_name / f"{parent_idx}.cloudpickle"
-
-
-def stage_ragged_row(
-    staging_dir: Path,
-    output_name: str,
-    parent_idx: int,
-    items: list[Any],
-) -> None:
-    """Atomically write a producer parent's ragged row to disk staging."""
-    final_path = _staging_file(staging_dir, output_name, parent_idx)
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=final_path.parent,
-        prefix=f".{parent_idx}.",
-        suffix=".tmp",
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        dump(items, tmp_path)
-        tmp_path.replace(final_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
-
-
-def load_staged_ragged_row(
-    staging_dir: Path,
-    output_name: str,
-    parent_idx: int,
-) -> list[Any]:
-    """Load a producer parent's ragged row from disk staging."""
-    return load(_staging_file(staging_dir, output_name, parent_idx))
+    pending_errors: dict[int, Any] | None = None

@@ -60,6 +60,18 @@ def _sum_emb(emb: np.ndarray) -> int:
     return int(np.sum(emb))
 
 
+@pipefunc(
+    output_name="out",
+    mapspec="chunks[i, j*], k[k] -> out[i, j*, k, p]",
+    internal_shape="?",
+)
+def _r2_fail_at_k0_dynamic(chunks: int, k: int) -> np.ndarray:
+    if k == 0:
+        msg = f"fail at k=0 for {chunks}"
+        raise ValueError(msg)
+    return np.array([chunks, chunks + 1])
+
+
 def _make_basic_pipeline() -> Pipeline:
     return Pipeline([_split_doc, _embed_chunk, _sum_emb])
 
@@ -2300,3 +2312,900 @@ def test_arch4_load_xarray_dataset_loads_run_info_and_store_once(
     assert set(ds.data_vars) == {"chunks", "emb", "summary"}
     assert load_calls == 1
     assert store_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 Round 2 review regressions & targeted simplification tests
+# ---------------------------------------------------------------------------
+
+
+def test_r2_finding1_resume_disk_producer_narrowed_fixed_indices_reuses_layout(
+    tmp_path: Path,
+) -> None:
+    """Positive 1: disk-backed producer + downstream file_array with narrowed fixed_indices."""
+    chunk_calls = 0
+    double_calls = 0
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return [x] * x
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        nonlocal double_calls
+        double_calls += 1
+        return 2 * chunks
+
+    pipeline = Pipeline([make_chunks, double])
+    res1 = pipeline.map(
+        {"x": [1, 2]},
+        run_folder=tmp_path,
+        storage="file_array",
+        parallel=False,
+    )
+    assert res1["doubled"].output.to_list() == [[2], [4, 4]]
+    assert chunk_calls == 2
+    assert double_calls == 3
+
+    # Narrowed resume on disk-backed producer: already_complete=True, reuses [0, 1, 3]
+    res2 = pipeline.map(
+        {"x": [1, 2]},
+        run_folder=tmp_path,
+        storage="file_array",
+        resume=True,
+        fixed_indices={"i": 1},
+        parallel=False,
+    )
+    assert chunk_calls == 2  # Not recomputed
+    assert double_calls == 3  # Reused from disk
+    assert res2["chunks"].output.layout.offsets.tolist() == [0, 1, 3]
+    assert res2["doubled"].output.layout.offsets.tolist() == [0, 1, 3]
+    assert res2["doubled"].output[1].tolist() == [4, 4]
+    assert load_outputs("doubled", run_folder=tmp_path).to_list() == [[2], [4, 4]]
+
+
+def test_r2_finding1_resume_in_memory_producer_full_deterministic_reuses_downstream(
+    tmp_path: Path,
+) -> None:
+    """Positive 2: in-memory producer (persist_memory=False) + file_array full resume."""
+    chunk_calls = 0
+    double_calls = 0
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return [x] * x
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        nonlocal double_calls
+        double_calls += 1
+        return 2 * chunks
+
+    pipeline = Pipeline([make_chunks, double])
+    storage = {"chunks": "dict", "doubled": "file_array"}
+    res1 = pipeline.map(
+        {"x": [1, 2]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=False,
+        parallel=False,
+    )
+    assert res1["doubled"].output.to_list() == [[2], [4, 4]]
+    assert double_calls == 3
+
+    res2 = pipeline.map(
+        {"x": [1, 2]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=False,
+        resume=True,
+        parallel=False,
+    )
+    assert chunk_calls == 4  # In-memory producer recomputed deterministically
+    assert double_calls == 3  # Persisted downstream file_array cleanly reused!
+    assert res2["doubled"].output.to_list() == [[2], [4, 4]]
+
+
+def test_r2_finding1_resume_in_memory_producer_narrowed_fixed_indices_fails_without_corruption(
+    tmp_path: Path,
+) -> None:
+    """Negative 1: unpersisted dict producer + persisted file_array + narrowed fixed_indices."""
+    chunk_calls = 0
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return [x] * x
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return 2 * chunks
+
+    pipeline = Pipeline([make_chunks, double])
+    storage = {"chunks": "dict", "doubled": "file_array"}
+    res1 = pipeline.map(
+        {"x": [1, 2]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=False,
+        parallel=False,
+    )
+    assert res1["doubled"].output.to_list() == [[2], [4, 4]]
+    assert chunk_calls == 2
+
+    with pytest.raises(ValueError, match="CSR offsets"):
+        pipeline.map(
+            {"x": [1, 2]},
+            run_folder=tmp_path,
+            storage=storage,
+            persist_memory=False,
+            resume=True,
+            fixed_indices={"i": 1},
+            parallel=False,
+        )
+
+    # Failed fast BEFORE executing the producer!
+    assert chunk_calls == 2
+    # Persisted run_info and doubled file_array remain completely uncorrupted!
+    assert RunInfo.load(tmp_path).ragged_layouts["chunks"].offsets.tolist() == [0, 1, 3]
+    assert load_outputs("doubled", run_folder=tmp_path).to_list() == [[2], [4, 4]]
+
+
+def test_r2_finding1_resume_in_memory_producer_zero_length_omitted_parent_allowed(
+    tmp_path: Path,
+) -> None:
+    """Omitting a 0-length parent during in-memory producer resume does not shift offsets."""
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return 2 * chunks
+
+    pipeline = Pipeline([make_chunks, double])
+    storage = {"chunks": "dict", "doubled": "file_array"}
+    res1 = pipeline.map(
+        {"x": [0, 2]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=False,
+        parallel=False,
+    )
+    assert res1["doubled"].output.to_list() == [[], [4, 4]]
+
+    res2 = pipeline.map(
+        {"x": [0, 2]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=False,
+        resume=True,
+        fixed_indices={"i": 1},
+        parallel=False,
+    )
+    assert res2["doubled"].output.layout.offsets.tolist() == [0, 0, 2]
+    assert res2["doubled"].output[1].tolist() == [4, 4]
+    assert load_outputs("doubled", run_folder=tmp_path).to_list() == [[], [4, 4]]
+
+
+def test_r2_finding1_resume_nondeterministic_producer_fails_without_corruption(
+    tmp_path: Path,
+) -> None:
+    """Negative 2: non-deterministic in-memory producer changing row lengths on resume."""
+    mode = {"run": 1}
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        n = x if mode["run"] == 1 else (3 - x)
+        return [x] * n
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return 2 * chunks
+
+    pipeline = Pipeline([make_chunks, double])
+    storage = {"chunks": "dict", "doubled": "file_array"}
+    res1 = pipeline.map(
+        {"x": [1, 2]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=False,
+        parallel=False,
+    )
+    assert res1["doubled"].output.to_list() == [[2], [4, 4]]
+
+    mode["run"] = 2
+    with pytest.raises(ValueError, match="does not match persisted layout"):
+        pipeline.map(
+            {"x": [1, 2]},
+            run_folder=tmp_path,
+            storage=storage,
+            persist_memory=False,
+            resume=True,
+            parallel=False,
+        )
+
+    # Persisted run_info and doubled remain completely intact!
+    assert RunInfo.load(tmp_path).ragged_layouts["chunks"].offsets.tolist() == [0, 1, 3]
+    assert load_outputs("doubled", run_folder=tmp_path).to_list() == [[2], [4, 4]]
+
+
+@pytest.mark.parametrize("storage", ["file_array", "dict", "zarr_file_array"])
+def test_r2_finding2_unresolved_dynamic_internal_shape_empty_broadcast_and_reducer(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    """Empty broadcast dim + internal_shape='?': map(), load_outputs(), load_all_outputs(), reducer."""
+    if storage == "zarr_file_array" and not has_zarr:
+        pytest.skip("zarr not installed")
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], v[k] -> out[k, i, j*, p]",
+        internal_shape="?",
+    )
+    def expand(chunks: int, v: int) -> np.ndarray:
+        return np.array([chunks + v, chunks - v])
+
+    @pipefunc(output_name="summary", mapspec="out[:, i, :, :] -> summary[i]")
+    def summarize(out: np.ndarray) -> tuple[int, ...]:
+        return out.shape
+
+    pipeline = Pipeline([make_chunks, expand, summarize])
+    res = pipeline.map(
+        {"x": [1, 2], "v": []},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        parallel=False,
+    )
+    assert res["out"].output.shape == (0, 2, None, 0)
+    assert res["summary"].output.tolist() == [(0, 1, 0), (0, 2, 0)]
+    assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 0, "?")
+
+    loaded_out = load_outputs("out", run_folder=tmp_path)
+    assert isinstance(loaded_out, RaggedArray)
+    assert loaded_out.shape == (0, 2, None, 0)
+
+    loaded_all = load_all_outputs(tmp_path)
+    assert loaded_all["out"].shape == (0, 2, None, 0)
+    assert loaded_all["summary"].tolist() == [(0, 1, 0), (0, 2, 0)]
+
+
+@pytest.mark.parametrize("storage", ["file_array", "dict", "zarr_file_array"])
+def test_r2_finding2_unresolved_dynamic_internal_shape_empty_fixed_slice_then_resume(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    """Nonempty v + fixed_indices={'k': slice(0, 0)} + internal_shape='?', then resume real work."""
+    if storage == "zarr_file_array" and not has_zarr:
+        pytest.skip("zarr not installed")
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], v[k] -> out[k, i, j*, p]",
+        internal_shape="?",
+    )
+    def expand(chunks: int, v: int) -> np.ndarray:
+        return np.array([chunks + v, chunks - v])
+
+    pipeline = Pipeline([make_chunks, expand])
+    inputs = {"x": [1, 2], "v": [10, 20]}
+    res1 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        fixed_indices={"k": slice(0, 0)},
+        parallel=False,
+    )
+    assert res1["out"].output.shape == (2, 2, None, 0)
+    assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 2, "?")
+
+    loaded1 = load_outputs("out", run_folder=tmp_path)
+    assert loaded1.shape == (2, 2, None, 0)
+    assert load_all_outputs(tmp_path)["out"].shape == (2, 2, None, 0)
+
+    # Now resume with real work -> resolves width=2 cleanly!
+    res2 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        resume=True,
+        parallel=False,
+    )
+    assert res2["out"].output.shape == (2, 2, None, 2)
+    assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 2, 2)
+    loaded2 = load_outputs("out", run_folder=tmp_path)
+    assert loaded2.shape == (2, 2, None, 2)
+    assert loaded2[0, 0].tolist() == [[11, -9]]
+    assert loaded2[1, 1].tolist() == [[22, -18], [22, -18]]
+
+
+@pytest.mark.parametrize("storage", ["file_array", "dict", "zarr_file_array"])
+def test_r2_finding3_all_error_dynamic_internal_shape_defers_and_resolves_on_resume(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    """All-error Run 1 keeps internal_shape='?' unresolved; Run 2 resolves width=2 and flushes errors."""
+    if storage == "zarr_file_array" and not has_zarr:
+        pytest.skip("zarr not installed")
+
+    calls: list[tuple[int, int]] = []
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], k[k] -> out[i, j*, k, p]",
+        internal_shape="?",
+    )
+    def compute(chunks: int, k: int) -> np.ndarray:
+        calls.append((chunks, k))
+        if k == 0:
+            msg = f"fail at k=0 for {chunks}"
+            raise ValueError(msg)
+        return np.array([chunks, chunks + 1])
+
+    @pipefunc(output_name="summary", mapspec="out[i, :, k, :] -> summary[i, k]")
+    def summarize(out: np.ndarray) -> int:
+        return int(np.sum(out))
+
+    pipeline = Pipeline([compute, summarize])
+    inputs = {
+        "chunks": RaggedArray.from_lists([[1], [2, 3]]),
+        "k": [0, 1],
+    }
+
+    # Run 1: only k=0 (all errors!) -> must NOT guess internal_shape=(1,)
+    res1 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        error_handling="continue",
+        fixed_indices={"k": 0},
+        parallel=False,
+    )
+    assert res1["out"].output.contains_error
+    assert all(isinstance(res1["summary"].output[i, 0], PropagatedErrorSnapshot) for i in range(2))
+    ri1 = RunInfo.load(tmp_path)
+    assert ri1.resolved_shapes["out"] == (3, 2, "?")
+    assert set(ri1.pending_ragged_errors["out"]) == {0, 2, 4}
+
+    loaded1 = load_outputs("out", run_folder=tmp_path)
+    assert loaded1.shape == (2, None, 2, 1)
+    assert loaded1.contains_error
+    assert isinstance(loaded1[0, 0, 0, 0], ErrorSnapshot)
+    assert isinstance(loaded1[1, 1, 0, 0], ErrorSnapshot)
+    assert np.ma.is_masked(loaded1[0, 0, 1, 0])
+
+    # Re-running the same failing selection reuses pending errors without re-executing compute
+    calls_before_retry = len(calls)
+    res1_retry = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        error_handling="continue",
+        resume=True,
+        fixed_indices={"k": 0},
+        parallel=False,
+    )
+    assert len(calls) == calls_before_retry
+    assert res1_retry["out"].output.contains_error
+
+    # Run 2: resume with k=1 -> resolves width=2, flushes k=0 errors at width=2!
+    res2 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        error_handling="continue",
+        resume=True,
+        fixed_indices={"k": 1},
+        parallel=False,
+    )
+    assert res2["out"].output.shape == (2, None, 2, 2)
+    assert res2["out"].output[0, :, 1].tolist() == [[1, 2]]
+    assert res2["out"].output[1, :, 1].tolist() == [[2, 3], [3, 4]]
+    assert res2["summary"].output[:, 1].tolist() == [3, 12]
+
+    ri2 = RunInfo.load(tmp_path)
+    assert ri2.resolved_shapes["out"] == (3, 2, 2)
+    assert "out" not in ri2.pending_ragged_errors
+    assert not (tmp_path / "_ragged_pending_errors" / "out.cloudpickle").exists()
+
+    loaded2 = load_outputs("out", run_folder=tmp_path)
+    assert loaded2.shape == (2, None, 2, 2)
+    assert loaded2[0, :, 1].tolist() == [[1, 2]]
+    assert loaded2[1, :, 1].tolist() == [[2, 3], [3, 4]]
+    for parent_i, row_len in enumerate((1, 2)):
+        for j in range(row_len):
+            assert isinstance(loaded2[parent_i, j, 0, 0], ErrorSnapshot)
+            assert isinstance(loaded2[parent_i, j, 0, 1], ErrorSnapshot)
+
+
+@pytest.mark.parametrize("storage", ["file_array", "zarr_file_array"])
+def test_r2_finding3_repeated_all_error_merges_and_full_resume_flushes(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    """Multiple all-error resumes merge pending errors; subsequent full resume resolves width=3."""
+    if storage == "zarr_file_array" and not has_zarr:
+        pytest.skip("zarr not installed")
+
+    calls: list[int] = []
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], k[k] -> out[i, j*, k, p]",
+        internal_shape="?",
+    )
+    def compute(chunks: int, k: int) -> np.ndarray:
+        calls.append(k)
+        if k < 2:
+            msg = f"fail k={k}"
+            raise ValueError(msg)
+        return np.array([chunks, chunks + 1, chunks + 2])
+
+    pipeline = Pipeline([compute])
+    inputs = {"chunks": RaggedArray.from_lists([[1], [2, 3]]), "k": [0, 1, 2]}
+
+    # Run 1: k=0 fails
+    res1 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        error_handling="continue",
+        fixed_indices={"k": 0},
+        parallel=False,
+    )
+    assert res1["out"].output.contains_error
+    assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 3, "?")
+
+    # Run 2: k=1 also fails -> merges pending errors, still unresolved
+    pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        error_handling="continue",
+        resume=True,
+        fixed_indices={"k": 1},
+        parallel=False,
+    )
+    ri2 = RunInfo.load(tmp_path)
+    assert ri2.resolved_shapes["out"] == (3, 3, "?")
+    assert len(ri2.pending_ragged_errors["out"]) == 6
+
+    # Run 3: full resume (no fixed_indices) -> only k=2 executes; k=0 and k=1 flushed at width=3!
+    calls.clear()
+    res3 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        error_handling="continue",
+        resume=True,
+        parallel=False,
+    )
+    assert calls == [2, 2, 2]  # k=0 and k=1 were NOT re-executed
+    assert res3["out"].output.shape == (2, None, 3, 3)
+    assert res3["out"].output[0, :, 2].tolist() == [[1, 2, 3]]
+    assert res3["out"].output[1, :, 2].tolist() == [[2, 3, 4], [3, 4, 5]]
+    assert isinstance(res3["out"].output[0, 0, 0, 2], ErrorSnapshot)
+    assert isinstance(res3["out"].output[1, 1, 1, 2], ErrorSnapshot)
+
+    loaded = load_outputs("out", run_folder=tmp_path)
+    assert loaded.shape == (2, None, 3, 3)
+    assert loaded[1, :, 2].tolist() == [[2, 3, 4], [3, 4, 5]]
+    assert isinstance(loaded[0, 0, 0, 0], ErrorSnapshot)
+    assert isinstance(loaded[1, 0, 1, 2], ErrorSnapshot)
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
+def test_r2_finding4_cache_replayable_with_output_picker_draining_generator(
+    cache_type: str,
+) -> None:
+    """Cache stores picked+validated outputs so draining output_picker works on cache hits."""
+    calls = 0
+
+    @pipefunc(
+        output_name=("chunks", "count"),
+        mapspec="x[i] -> chunks[i, j*], count[i]",
+        cache=True,
+        output_picker=lambda result, name: list(result[name]) if name == "chunks" else result[name],
+    )
+    def make_gen(x: int) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"chunks": (n for n in range(x)), "count": x}
+
+    pipeline = Pipeline([make_gen], cache_type=cache_type)  # type: ignore[arg-type]
+    res = pipeline.map({"x": [2, 2]}, parallel=False, storage="dict")
+    assert calls == 1
+    assert res["chunks"].output.to_list() == [[0, 1], [0, 1]]
+    assert res["count"].output.tolist() == [2, 2]
+
+    # Second map call hits cache and must still return exact rows even if caller mutates lists
+    res2 = pipeline.map({"x": [2, 2]}, parallel=False, storage="dict")
+    assert calls == 1
+    assert res2["chunks"].output.to_list() == [[0, 1], [0, 1]]
+    assert res2["count"].output.tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
+def test_r2_finding4_invalid_ragged_row_does_not_pollute_cache(cache_type: str) -> None:
+    """Validation failure on ragged output must NOT populate the cache."""
+    attempt = {"n": 0}
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]", cache=True)
+    def flaky(x: int) -> Any:
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            return "not-a-list"  # Disallowed str row -> TypeError
+        return [x, x + 1]
+
+    pipeline = Pipeline([flaky], cache_type=cache_type)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must return a sequence"):
+        pipeline.map({"x": [1]}, parallel=False, storage="dict")
+
+    res = pipeline.map({"x": [1, 1]}, parallel=False, storage="dict")
+    assert attempt["n"] == 2  # Re-ran once, then second element hit cache
+    assert res["chunks"].output.to_list() == [[1, 2], [1, 2]]
+
+
+def test_r2_finding5_dataframe_independent_same_named_axis_different_extents_regular_and_ragged() -> (
+    None
+):
+    """Independent branches reusing axis 'i' with different extents cross-join without IndexError."""
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x * 10]
+
+    @pipefunc(output_name="regular", mapspec="v[i] -> regular[i]")
+    def make_regular(v: int) -> int:
+        return v * 2
+
+    p1 = Pipeline([make_chunks, make_regular])
+    res1 = p1.map({"x": [1], "v": [5, 6]}, parallel=False, storage="dict")
+    df1 = res1.to_dataframe(backend="pandas")
+    assert len(df1) == 2
+    assert df1["x"].tolist() == [1, 1]
+    assert df1["chunks"].tolist() == [10, 10]
+    assert df1["j"].tolist() == [0, 0]
+    assert sorted(zip(df1["v"].tolist(), df1["regular"].tolist())) == [(5, 10), (6, 12)]
+
+    if has_polars:
+        pl1 = res1.to_dataframe(backend="polars")
+        assert len(pl1) == 2
+        assert pl1["x"].to_list() == [1, 1]
+        assert sorted(zip(pl1["v"].to_list(), pl1["regular"].to_list())) == [(5, 10), (6, 12)]
+
+    # Second repro: BOTH branches are ragged with same axis label 'i' and different parent extents
+    @pipefunc(output_name="other", mapspec="v[i] -> other[i, j*]")
+    def make_other(v: int) -> list[int]:
+        return [v, v + 1]
+
+    p2 = Pipeline([make_chunks, make_other])
+    res2 = p2.map({"x": [1], "v": [5, 6]}, parallel=False, storage="dict")
+    df2 = res2.to_dataframe(backend="pandas")
+    assert len(df2) == 4  # 1 row in chunks x 4 rows in other
+    assert df2["x"].tolist() == [1, 1, 1, 1]
+    assert df2["chunks"].tolist() == [10, 10, 10, 10]
+    assert sorted(zip(df2["v"].tolist(), df2["other"].tolist())) == [
+        (5, 5),
+        (5, 6),
+        (6, 6),
+        (6, 7),
+    ]
+
+    if has_polars:
+        pl2 = res2.to_dataframe(backend="polars")
+        assert len(pl2) == 4
+        assert pl2["x"].to_list() == [1, 1, 1, 1]
+        assert sorted(zip(pl2["v"].to_list(), pl2["other"].to_list())) == [
+            (5, 5),
+            (5, 6),
+            (6, 6),
+            (6, 7),
+        ]
+
+
+def test_r2_finding5_dataframe_same_named_axis_same_extent_preserves_outer_join() -> None:
+    """Same axis label with SAME extent still outer-joins cleanly (preserving empty rows)."""
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x * 10] * x
+
+    @pipefunc(output_name="regular", mapspec="v[i] -> regular[i]")
+    def make_regular(v: int) -> int:
+        return v * 2
+
+    pipeline = Pipeline([make_chunks, make_regular])
+    res = pipeline.map({"x": [0, 2], "v": [5, 6]}, parallel=False, storage="dict")
+    df = res.to_dataframe(backend="pandas")
+    # i=0 has 0 chunks (1 outer-joined row with NaN) + i=1 has 2 chunks = 3 rows total!
+    assert len(df) == 3
+    row_i0 = df[df["v"] == 5]
+    assert len(row_i0) == 1
+    assert row_i0["x"].iloc[0] == 0
+    assert row_i0["regular"].iloc[0] == 10
+    assert pd.isna(row_i0["chunks"].iloc[0])
+
+    rows_i1 = df[df["v"] == 6]
+    assert len(rows_i1) == 2
+    assert rows_i1["x"].tolist() == [2, 2]
+    assert rows_i1["chunks"].tolist() == [20, 20]
+    assert rows_i1["regular"].tolist() == [12, 12]
+
+
+def test_r2_finding5_dataframe_fallback_synthetic_coords_colliding_labels_different_sizes() -> None:
+    """Two independent root RaggedArrays with colliding fallback label 'i' and different sizes."""
+
+    @pipefunc(output_name="a_out", mapspec="a[i, j*] -> a_out[i, j*]")
+    def double_a(a: int) -> int:
+        return a * 2
+
+    @pipefunc(output_name="b_out", mapspec="b[i, k*] -> b_out[i, k*]")
+    def double_b(b: int) -> int:
+        return b * 3
+
+    pipeline = Pipeline([double_a, double_b])
+    res = pipeline.map(
+        {
+            "a": RaggedArray.from_lists([[1]]),  # parent size 1 on 'i'
+            "b": RaggedArray.from_lists([[10], [20, 30]]),  # parent size 2 on 'i'
+        },
+        parallel=False,
+        storage="dict",
+    )
+    df = res.to_dataframe(backend="pandas")
+    assert len(df) == 3  # 1 row from a_out x 3 rows from b_out
+    assert "i" in df.columns
+    assert "i_idx" in df.columns
+    assert df["a_out"].tolist() == [2, 2, 2]
+    assert sorted(df["b_out"].tolist()) == [30, 60, 90]
+
+    if has_polars:
+        pl_df = res.to_dataframe(backend="polars")
+        assert len(pl_df) == 3
+        assert "i" in pl_df.columns
+        assert "i_idx" in pl_df.columns
+        assert sorted(pl_df["b_out"].to_list()) == [30, 60, 90]
+
+
+def test_r2_default_valued_root_ragged_array_xarray_and_dataframe_export(tmp_path: Path) -> None:
+    """Default-valued root RaggedArrays export cleanly via to_xarray/to_dataframe/load_*."""
+    default_chunks = RaggedArray.from_lists([[1, 2], [3]])
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return chunks * 2
+
+    p1 = Pipeline([double])
+    p1.update_defaults({"chunks": default_chunks})
+    res1 = p1.map({}, run_folder=tmp_path / "run1", parallel=False, storage="file_array")
+    ds1 = res1.to_xarray()
+    assert "chunks" in ds1.coords
+    assert "doubled" in ds1.data_vars
+    df1 = res1.to_dataframe(backend="pandas")
+    assert df1["chunks"].tolist() == [1, 2, 3]
+    assert df1["doubled"].tolist() == [2, 4, 6]
+
+    ds1_loaded = load_xarray_dataset(run_folder=tmp_path / "run1")
+    assert "chunks" in ds1_loaded.coords
+    df1_loaded = load_dataframe(run_folder=tmp_path / "run1", backend="pandas")
+    assert df1_loaded["chunks"].tolist() == [1, 2, 3]
+    assert df1_loaded["doubled"].tolist() == [2, 4, 6]
+
+    # Reducer-only subpipeline with default root RaggedArray (no '*' in mapspec!)
+    @pipefunc(output_name="sums", mapspec="chunks[i, :] -> sums[i]")
+    def row_sum(chunks: np.ndarray) -> int:
+        return int(sum(chunks))
+
+    p2 = Pipeline([row_sum])
+    p2.update_defaults({"chunks": default_chunks})
+    res2 = p2.map({}, run_folder=tmp_path / "run2", parallel=False, storage="file_array")
+    ds2 = res2.to_xarray()
+    assert ds2["sums"].to_numpy().tolist() == [3, 3]
+    df2 = res2.to_dataframe(backend="pandas")
+    assert df2["sums"].tolist() == [3, 3]
+    ds2_loaded = load_xarray_dataset(run_folder=tmp_path / "run2")
+    assert ds2_loaded["sums"].to_numpy().tolist() == [3, 3]
+
+
+@pytest.mark.parametrize("storage", ["file_array", "dict", "zarr_file_array"])
+def test_r2_finding3_all_error_downstream_full_reducer_and_non_mapspec(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    """Full all-error run with internal_shape='?' propagates errors to reducers & non-mapspec steps."""
+    if storage == "zarr_file_array" and not has_zarr:
+        pytest.skip("zarr not installed")
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], k[k] -> out[i, j*, k, p]",
+        internal_shape="?",
+    )
+    def always_fail(chunks: int, k: int) -> np.ndarray:
+        msg = f"fail {chunks}, {k}"
+        raise ValueError(msg)
+
+    @pipefunc(output_name="summary", mapspec="out[i, :, :, :] -> summary[i]")
+    def summarize(out: np.ndarray) -> int:
+        return int(np.sum(out))
+
+    @pipefunc(output_name="whole")
+    def non_mapspec_reader(out: RaggedArray) -> int:
+        return out.total
+
+    pipeline = Pipeline([always_fail, summarize, non_mapspec_reader])
+    res = pipeline.map(
+        {"chunks": RaggedArray.from_lists([[1], [2, 3]]), "k": [0]},
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        error_handling="continue",
+        parallel=False,
+    )
+    assert res["out"].output.contains_error
+    assert all(isinstance(v, PropagatedErrorSnapshot) for v in res["summary"].output)
+    assert isinstance(res["whole"].output, PropagatedErrorSnapshot)
+    assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 1, "?")
+
+    loaded = load_all_outputs(tmp_path)
+    assert loaded["out"].contains_error
+    assert all(isinstance(v, PropagatedErrorSnapshot) for v in loaded["summary"])
+    assert isinstance(loaded["whole"], PropagatedErrorSnapshot)
+
+
+@pytest.mark.parametrize("storage", ["file_array", "zarr_file_array"])
+@pytest.mark.parametrize("executor_cls", [ThreadPoolExecutor, ProcessPoolExecutor])
+def test_r2_finding3_parallel_return_results_false_all_error_then_resume(
+    tmp_path: Path,
+    storage: str,
+    executor_cls: type[ThreadPoolExecutor | ProcessPoolExecutor],
+) -> None:
+    """Parallel + return_results=False preserves unresolved errors in Run 1 and flushes in Run 2."""
+    if storage == "zarr_file_array" and not has_zarr:
+        pytest.skip("zarr not installed")
+
+    pipeline = Pipeline([_r2_fail_at_k0_dynamic])
+    inputs = {"chunks": RaggedArray.from_lists([[1], [2, 3]]), "k": [0, 1]}
+
+    with executor_cls(max_workers=2) as executor:
+        res1 = pipeline.map(
+            inputs,
+            run_folder=tmp_path,
+            storage=storage,
+            error_handling="continue",
+            fixed_indices={"k": 0},
+            parallel=True,
+            executor=executor,
+            return_results=False,
+        )
+        assert res1 == {}
+        ri1 = RunInfo.load(tmp_path)
+        assert ri1.resolved_shapes["out"] == (3, 2, "?")
+        assert set(ri1.pending_ragged_errors["out"]) == {0, 2, 4}
+
+        res2 = pipeline.map(
+            inputs,
+            run_folder=tmp_path,
+            storage=storage,
+            error_handling="continue",
+            resume=True,
+            fixed_indices={"k": 1},
+            parallel=True,
+            executor=executor,
+            return_results=False,
+        )
+        assert res2 == {}
+
+    ri2 = RunInfo.load(tmp_path)
+    assert ri2.resolved_shapes["out"] == (3, 2, 2)
+    assert "out" not in ri2.pending_ragged_errors
+
+    loaded = load_outputs("out", run_folder=tmp_path)
+    assert loaded.shape == (2, None, 2, 2)
+    assert loaded[0, :, 1].tolist() == [[1, 2]]
+    assert loaded[1, :, 1].tolist() == [[2, 3], [3, 4]]
+    assert isinstance(loaded[0, 0, 0, 0], ErrorSnapshot)
+    assert isinstance(loaded[1, 1, 0, 1], ErrorSnapshot)
+
+
+def test_r2_finding5_polars_fallback_without_pyarrow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Polars export falls back cleanly when pyarrow is unavailable (pl.from_pandas ImportError)."""
+    if not has_polars:
+        pytest.skip("polars not installed")
+    import polars as pl
+
+    def _raise_no_pyarrow(*args: Any, **kwargs: Any) -> Any:
+        msg = "pyarrow is required for from_pandas"
+        raise ImportError(msg)
+
+    monkeypatch.setattr(pl, "from_pandas", _raise_no_pyarrow)
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x * 10] * x
+
+    @pipefunc(output_name="regular", mapspec="v[i] -> regular[i]")
+    def make_regular(v: int) -> int:
+        return v * 2
+
+    pipeline = Pipeline([make_chunks, make_regular])
+    # Different extents -> cross join
+    res_diff = pipeline.map({"x": [1], "v": [5, 6]}, parallel=False, storage="dict")
+    pl_diff = res_diff.to_dataframe(backend="polars")
+    assert len(pl_diff) == 2
+    assert pl_diff["chunks"].to_list() == [10, 10]
+
+    # Same extent with an empty ragged row -> outer join with nulls
+    res_same = pipeline.map({"x": [0, 2], "v": [5, 6]}, parallel=False, storage="dict")
+    pl_same = res_same.to_dataframe(backend="polars")
+    assert len(pl_same) == 3
+    assert pl_same.filter(pl.col("v") == 5)["chunks"].to_list() == [None]
+    assert pl_same.filter(pl.col("v") == 6)["chunks"].to_list() == [20, 20]
+
+
+def test_r2_type_validation_ragged_reducer_with_extra_axes_vs_whole_ragged() -> None:
+    """Slicing only extra/internal+ragged axes yields ndarray; slicing parent+ragged yields RaggedArray."""
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], v[k] -> out[k, i, j*, p]",
+        internal_shape="?",
+    )
+    def expand(chunks: int, v: int) -> np.ndarray:
+        return np.array([chunks + v, chunks - v])
+
+    @pipefunc(output_name="per_parent", mapspec="out[:, i, :, :] -> per_parent[i]")
+    def reduce_per_parent(out: np.ndarray) -> tuple[int, ...]:
+        return out.shape
+
+    @pipefunc(output_name="whole_ok", mapspec="out[k, :, :, :] -> whole_ok[k]")
+    def reduce_whole_ok(out: RaggedArray) -> int:
+        return out.total
+
+    @pipefunc(output_name="whole_bad", mapspec="out[k, :, :, :] -> whole_bad[k]")
+    def reduce_whole_bad(out: np.ndarray) -> int:
+        return int(out.size)
+
+    @pipefunc(output_name="whole_none_ok")
+    def consume_whole_ok(out: RaggedArray) -> int:
+        return out.total
+
+    @pipefunc(output_name="whole_none_bad")
+    def consume_whole_bad(out: np.ndarray) -> int:
+        return int(out.size)
+
+    # Single-parent slice with sliced extra+internal axes -> ndarray (passes validation)
+    Pipeline([make_chunks, expand, reduce_per_parent])
+    # Multi-parent slice & non-mapspec -> RaggedArray (passes RaggedArray, rejects ndarray)
+    Pipeline([make_chunks, expand, reduce_whole_ok])
+    Pipeline([make_chunks, expand, consume_whole_ok])
+    with pytest.raises(TypeError, match="Inconsistent type annotations"):
+        Pipeline([make_chunks, expand, reduce_whole_bad])
+    with pytest.raises(TypeError, match="Inconsistent type annotations"):
+        Pipeline([make_chunks, expand, consume_whole_bad])

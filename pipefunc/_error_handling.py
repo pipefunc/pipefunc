@@ -47,23 +47,24 @@ class ErrorInfo:
 
 def _extract_object_array(value: Any) -> np.ndarray | np.ma.MaskedArray | None:
     from pipefunc.map._ragged import RaggedArray, _RaggedStoredArray
+    from pipefunc.map._ragged_io import read_ragged_storage_flat
     from pipefunc.map._storage_array._base import StorageBase
 
-    storage: StorageBase | None = None
-    if isinstance(value, StorageBase):
-        storage = value
-    elif isinstance(value, _RaggedStoredArray):
-        storage = value.storage
-    if storage is not None:
+    if isinstance(value, (_RaggedStoredArray, StorageBase)):
+        storage = value.storage if isinstance(value, _RaggedStoredArray) else value
         dtype = getattr(storage, "dtype", None)
         if dtype is not None and dtype is not object:
             return None  # Numeric/bytes storages cannot hold ErrorSnapshot objects
-        return storage.to_array()
+        if isinstance(value, _RaggedStoredArray):
+            return read_ragged_storage_flat(
+                storage,
+                pending_errors=value.pending_errors,
+                masked=True,
+            )
+        return storage.to_array() if storage.full_shape_is_resolved() else None
     if isinstance(value, RaggedArray):
         return value.flat_data if value.flat_data.dtype == object else None
-    if isinstance(value, np.ndarray) and value.dtype == object:
-        return value
-    return None
+    return value if isinstance(value, np.ndarray) and value.dtype == object else None
 
 
 def scan_inputs_for_errors(kwargs: dict[str, Any]) -> dict[str, ErrorInfo]:
