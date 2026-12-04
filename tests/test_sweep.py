@@ -182,6 +182,24 @@ def test_multi_sweep():
     assert len(double) == 16
 
 
+def test_multi_sweep_combine_does_not_mutate():
+    sweep1 = Sweep({"a": [1, 2]})
+    sweep2 = Sweep({"b": [3, 4]})
+    sweep3 = Sweep({"c": [5]})
+    multi_sweep = MultiSweep(sweep1, sweep2)
+
+    combined = multi_sweep + sweep3
+    assert combined is not multi_sweep
+    assert len(multi_sweep) == 4
+    assert len(combined) == 5
+
+    combined2 = multi_sweep.combine(MultiSweep(sweep3))
+    assert combined2 is not multi_sweep
+    assert len(multi_sweep) == 4
+    assert multi_sweep.sweeps == [sweep1, sweep2]
+    assert len(combined2) == 5
+
+
 def test_sweep_add():
     sweep1 = Sweep({"a": [1, 2], "b": [3, 4]})
     sweep2 = Sweep({"x": [5, 6], "y": [7, 8]})
