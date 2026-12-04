@@ -5,9 +5,11 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeGuard, TypeVar
 from pipefunc._utils import at_least_tuple
 
 from ._mapspec import MapSpec, RaggedArrayMeta, analyze_ragged_mapspecs, array_shape
-from ._ragged import RaggedArray, RaggedLayout
+from ._ragged import RaggedArray, RaggedLayout, join_ragged_layouts
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
     from pipefunc import Pipeline
     from pipefunc._pipeline._types import OUTPUT_TYPE
 
@@ -19,17 +21,57 @@ class Shapes(NamedTuple):
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]]
 
 
+def has_ragged_activity(
+    mapspecs: Sequence[MapSpec],
+    inputs: Mapping[str, Any] | None = None,
+    defaults: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return whether a pipeline run involves any ragged MapSpecs or root ``RaggedArray``s."""
+    if any(ms.has_ragged for ms in mapspecs):
+        return True
+    if inputs and any(isinstance(v, RaggedArray) for v in inputs.values()):
+        return True
+    return bool(defaults and any(isinstance(v, RaggedArray) for v in defaults.values()))
+
+
+def extract_root_ragged_inputs(
+    root_args: Iterable[str],
+    inputs: Mapping[str, Any],
+    defaults: Mapping[str, Any] | None = None,
+) -> dict[str, RaggedArray]:
+    """Collect root input values (from ``inputs`` or ``defaults``) that are ``RaggedArray``s."""
+    result: dict[str, RaggedArray] = {}
+    for p in root_args:
+        if p in inputs:
+            val = inputs[p]
+        elif defaults is not None and p in defaults:
+            val = defaults[p]
+        else:
+            continue
+        if isinstance(val, RaggedArray):
+            result[p] = val
+    return result
+
+
 def normalize_ragged_inputs(
     pipeline: Pipeline,
     inputs: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, RaggedLayout]]:
     """Normalize root ragged inputs into ``RaggedArray`` instances and return their layouts."""
-    mapspecs = [f.mapspec for f in pipeline.sorted_functions if f.mapspec]
-    ragged_meta = analyze_ragged_mapspecs(mapspecs)
-    if not ragged_meta:
+    mapspecs = pipeline.mapspecs(ordered=False)
+    if not has_ragged_activity(mapspecs, inputs, pipeline.defaults):
         return inputs, {}
 
     root_args = set(pipeline.topological_generations.root_args)
+    root_ragged = extract_root_ragged_inputs(root_args, inputs, pipeline.defaults)
+    ragged_meta = analyze_ragged_mapspecs(
+        mapspecs,
+        produced_names=pipeline.all_output_names,
+        root_ragged_inputs=root_ragged,
+    )
+    if not ragged_meta:
+        return inputs, {}
+
     normalized = dict(inputs)
     root_layouts: dict[str, RaggedLayout] = {}
     for p in root_args:
@@ -56,6 +98,13 @@ def _coerce_root_ragged_input(value: Any, meta: RaggedArrayMeta) -> RaggedArray:
             msg = (
                 f"Ragged input '{meta.name}' expected {len(meta.extra_axes)} extra dim(s)"
                 f" for axes {meta.extra_axes}, got {len(value.extra_axes)}."
+            )
+            raise ValueError(msg)
+        if value.logical_axes.index(value.ragged_axis) != meta.logical_axes.index(meta.ragged_axis):
+            msg = (
+                f"Ragged input '{meta.name}' has ragged axis at dimension"
+                f" {value.logical_axes.index(value.ragged_axis)}, expected dimension"
+                f" {meta.logical_axes.index(meta.ragged_axis)} for axes {meta.logical_axes}."
             )
             raise ValueError(msg)
         layout = value.layout.rebind_axes(meta.parent_axes, meta.ragged_axis)
@@ -111,54 +160,45 @@ def shape_and_mask_from_mapspec(
     return output_shape, mask
 
 
-def map_shapes(
-    pipeline: Pipeline,
-    inputs: dict[str, Any],
-    internal_shapes: UserShapeDict | None = None,
-) -> Shapes:
-    if internal_shapes is None:
-        internal_shapes = {}
-    internal = {k: at_least_tuple(v) for k, v in internal_shapes.items()}
-    mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
-    mapspecs = [f.mapspec for f in mapspec_funcs if f.mapspec is not None]
-    ragged_meta = analyze_ragged_mapspecs(mapspecs, internal)
-    if ragged_meta:
-        return _map_shapes_ragged(pipeline, inputs, internal, ragged_meta)
-
-    shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
-    masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
-    input_shapes, input_masks = _input_shapes_and_masks(pipeline, inputs)
-    shapes.update(input_shapes)
-    masks.update(input_masks)
-
-    for func in mapspec_funcs:
-        assert func.mapspec is not None  # mypy
-        output_shape, mask = shape_and_mask_from_mapspec(func.mapspec, shapes, internal)
-        shapes[func.output_name] = output_shape
-        masks[func.output_name] = mask
-        if isinstance(func.output_name, tuple):
-            for output_name in func.output_name:
-                shapes[output_name] = output_shape
-                masks[output_name] = mask
-
-    assert all(k in shapes for k in pipeline.mapspec_names if k not in internal)
-    return Shapes(shapes, masks)
+def logical_shape_for_ragged(
+    meta: RaggedArrayMeta,
+    parent_shape: ShapeTuple,
+    extra_dims: ShapeTuple,
+) -> ShapeTuple:
+    """Build logical shape tuple matching ``meta.logical_axes`` with ``'?'`` at ``ragged_axis``."""
+    dim_by_axis: dict[str, int | Literal["?"]] = {
+        **dict(zip(meta.parent_axes, parent_shape)),
+        meta.ragged_axis: "?",
+        **dict(zip(meta.extra_axes, extra_dims)),
+    }
+    return tuple(dim_by_axis[ax] for ax in meta.logical_axes)
 
 
-def _record_axis_size(
-    axis_sizes: dict[str, int | Literal["?"]],
+def resolve_axis_in_mapspec(
+    ms: MapSpec,
     axis: str,
-    dim: int | Literal["?"],
-    source: str,
-) -> None:
-    if dim == "?":
-        axis_sizes.setdefault(axis, "?")
-        return
-    existing = axis_sizes.get(axis)
-    if existing is not None and existing not in ("?", dim):
-        msg = f"Dimension mismatch for `{source}` along `{axis}` axis: {existing} vs {dim}."
+    logical_shapes: Mapping[str, ShapeTuple],
+) -> int | Literal["?"]:
+    """Resolve ``axis`` strictly across ``ms.inputs`` (MapSpec-scoped, matching ``main``)."""
+    relevant = [x for x in ms.inputs if axis in x.indices]
+    if not relevant:
+        return "?"
+    dims: list[int] = []
+    for spec in relevant:
+        sh = logical_shapes.get(spec.name)
+        if sh is None:
+            continue
+        dim = sh[spec.axes.index(axis)]
+        if isinstance(dim, int):
+            dims.append(dim)
+    if not dims:
+        return "?"
+    first, *rest = dims
+    if any(d != first for d in rest):
+        arrs = ", ".join(x.name for x in relevant)
+        msg = f"Dimension mismatch for arrays `{arrs}` along `{axis}` axis."
         raise ValueError(msg)
-    axis_sizes[axis] = dim
+    return first
 
 
 def _output_internal_dim(
@@ -179,191 +219,272 @@ def _output_internal_dim(
     return dim
 
 
-def _collect_root_shapes_ragged(
-    pipeline: Pipeline,
-    inputs: dict[str, Any],
-    ragged_meta: dict[str, RaggedArrayMeta],
-    *,
-    shapes: dict[OUTPUT_TYPE, ShapeTuple],
-    masks: dict[OUTPUT_TYPE, tuple[bool, ...]],
-    axis_sizes: dict[str, int | Literal["?"]],
-    ragged_totals: dict[str, int | Literal["?"]],
-) -> None:
-    input_parameters = set(pipeline.topological_generations.root_args)
-    inputs_with_defaults = pipeline.defaults | inputs
-    all_axes = pipeline.mapspec_axes
-
-    for p in input_parameters:
-        if p not in pipeline.mapspec_names:
-            continue
-        if p in ragged_meta:
-            m = ragged_meta[p]
-            ra = _coerce_root_ragged_input(inputs_with_defaults[p], m)
-            for ax, s in zip(m.parent_axes, ra.parent_shape):
-                _record_axis_size(axis_sizes, ax, s, p)
-            extra_dims = tuple(int(s) for s in ra.flat_data.shape[1:])
-            for ax, s in zip(m.extra_axes, extra_dims):
-                _record_axis_size(axis_sizes, ax, s, p)
-            ragged_totals[p] = ra.total
-            flat_shape: ShapeTuple = (ra.total, *extra_dims)
-            shapes[p] = flat_shape
-            masks[p] = (True,) * len(flat_shape)
-        else:
-            sh = array_shape(inputs_with_defaults[p], p)
-            expected_axes = all_axes[p]
-            if len(sh) != len(expected_axes):
-                msg = f"Expecting array of rank {len(expected_axes)}, but got shape {sh} for `{p}`."
-                raise ValueError(msg)
-            for ax, s in zip(expected_axes, sh):
-                _record_axis_size(axis_sizes, ax, s, p)
-            shapes[p] = sh
-            masks[p] = (True,) * len(sh)
-
-
-def _shapes_for_ragged_producer(
+def _validate_mapspec_input_ranks(
     ms: MapSpec,
-    output_name: OUTPUT_TYPE,
+    logical_shapes: Mapping[str, ShapeTuple],
+) -> None:
+    for spec in ms.inputs:
+        sh = logical_shapes.get(spec.name)
+        if sh is not None and len(sh) != len(spec.axes):
+            msg = f"Expecting array of rank {len(spec.axes)}, but got shape {sh} for `{spec.name}`."
+            raise ValueError(msg)
+
+
+def _resolve_producer_step_shapes(
+    ms: MapSpec,
+    output_key: OUTPUT_TYPE,
+    ragged_meta: Mapping[str, RaggedArrayMeta],
+    ragged_layouts: Mapping[str, RaggedLayout],
     *,
     shapes: dict[OUTPUT_TYPE, ShapeTuple],
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]],
-    axis_sizes: dict[str, int | Literal["?"]],
-    ragged_totals: dict[str, int | Literal["?"]],
+    logical_shapes: dict[str, ShapeTuple],
 ) -> None:
+    ax_dims = {ax: resolve_axis_in_mapspec(ms, ax, logical_shapes) for ax in ms.input_indices}
     for o in ms.outputs:
         if o.has_ragged:
-            ragged_totals[o.name] = "?"
-            shapes[o.name] = ("?",)
+            m = ragged_meta[o.name]
+            layout = ragged_layouts.get(o.name)
+            parent_shape: ShapeTuple = (
+                layout.parent_shape
+                if layout is not None
+                else tuple(ax_dims[ax] for ax in m.parent_axes)
+            )
+            total_dim: int | Literal["?"] = layout.total if layout is not None else "?"
+            shapes[o.name] = (total_dim,)
             masks[o.name] = (True,)
+            logical_shapes[o.name] = logical_shape_for_ragged(m, parent_shape, ())
         else:
-            reg_shape: ShapeTuple = tuple(axis_sizes.get(ax, "?") for ax in o.indices)
+            reg_shape: ShapeTuple = tuple(ax_dims[ax] for ax in o.indices)
             shapes[o.name] = reg_shape
             masks[o.name] = (True,) * len(reg_shape)
+            logical_shapes[o.name] = reg_shape
     primary = ms._primary_output.name
-    shapes[output_name] = shapes[primary]
-    masks[output_name] = masks[primary]
+    shapes[output_key] = shapes[primary]
+    masks[output_key] = masks[primary]
 
 
-def _shapes_for_ragged_consumer(
+def _resolve_consumer_step_shapes(
     ms: MapSpec,
-    output_name: OUTPUT_TYPE,
+    output_key: OUTPUT_TYPE,
     internal: ShapeDict,
-    ragged_meta: dict[str, RaggedArrayMeta],
+    ragged_meta: Mapping[str, RaggedArrayMeta],
+    ragged_layouts: Mapping[str, RaggedLayout],
     *,
     shapes: dict[OUTPUT_TYPE, ShapeTuple],
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]],
-    axis_sizes: dict[str, int | Literal["?"]],
-    ragged_totals: dict[str, int | Literal["?"]],
+    logical_shapes: dict[str, ShapeTuple],
 ) -> None:
-    ragged_ins = [s.name for s in ms.inputs if s.has_ragged]
-    known_totals = {ragged_totals[n] for n in ragged_ins if ragged_totals[n] != "?"}
-    if len(known_totals) > 1:
-        msg = f"Ragged inputs {ragged_ins} in `{ms}` have mismatched total lengths."
-        raise ValueError(msg)
-    total_dim: int | Literal["?"] = next(iter(known_totals)) if known_totals else "?"
+    r = ms.ragged_axis
+    assert r is not None
+    ax_dims = {
+        ax: resolve_axis_in_mapspec(ms, ax, logical_shapes) for ax in ms.input_indices if ax != r
+    }
+    ragged_ins = [s for s in ms.inputs if s.has_ragged]
+    primary_out = ms.outputs[0].name
+    primary_meta = ragged_meta[primary_out]
+    if primary_out in ragged_layouts:
+        total_dim: int | Literal["?"] = ragged_layouts[primary_out].total
+    elif all(s.name in ragged_layouts for s in ragged_ins):
+        joined = join_ragged_layouts(
+            [s.name for s in ragged_ins],
+            [ragged_layouts[s.name] for s in ragged_ins],
+            parent_axes=primary_meta.parent_axes,
+            ragged_axis=primary_meta.ragged_axis,
+            context=str(ms),
+        )
+        total_dim = joined.total
+    else:
+        total_dim = "?"
+
     for o in ms.outputs:
         m = ragged_meta[o.name]
-        ext_dims = tuple(axis_sizes.get(ax, "?") for ax in m.extra_external_axes)
-        int_dims = tuple(
+        parent_shape: ShapeTuple = tuple(ax_dims[ax] for ax in m.parent_axes)
+        ext_dims: ShapeTuple = tuple(ax_dims[ax] for ax in m.extra_external_axes)
+        int_dims: ShapeTuple = tuple(
             _output_internal_dim(o.name, internal, i) for i in range(len(m.internal_axes))
         )
-        for ax, dim in zip(m.internal_axes, int_dims):
-            _record_axis_size(axis_sizes, ax, dim, o.name)
         out_shape: ShapeTuple = (total_dim, *ext_dims, *int_dims)
         out_mask = (True,) * (1 + len(ext_dims)) + (False,) * len(int_dims)
-        ragged_totals[o.name] = total_dim
         shapes[o.name] = out_shape
         masks[o.name] = out_mask
-    primary = ms.outputs[0].name
-    shapes[output_name] = shapes[primary]
-    masks[output_name] = masks[primary]
+        logical_shapes[o.name] = logical_shape_for_ragged(m, parent_shape, (*ext_dims, *int_dims))
+    shapes[output_key] = shapes[primary_out]
+    masks[output_key] = masks[primary_out]
 
 
-def _shapes_for_regular_in_ragged(
+def _resolve_regular_step_shapes(
     ms: MapSpec,
-    output_name: OUTPUT_TYPE,
+    output_key: OUTPUT_TYPE,
     internal: ShapeDict,
     *,
     shapes: dict[OUTPUT_TYPE, ShapeTuple],
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]],
-    axis_sizes: dict[str, int | Literal["?"]],
+    logical_shapes: dict[str, ShapeTuple],
 ) -> None:
+    ax_dims = {ax: resolve_axis_in_mapspec(ms, ax, logical_shapes) for ax in ms.input_indices}
     for o in ms.outputs:
         shape_list: list[int | Literal["?"]] = []
         mask_list: list[bool] = []
         int_idx = 0
         for ax in o.indices:
             if ax in ms.input_indices:
-                shape_list.append(axis_sizes.get(ax, "?"))
+                shape_list.append(ax_dims[ax])
                 mask_list.append(True)
             else:
-                dim = _output_internal_dim(o.name, internal, int_idx)
-                shape_list.append(dim)
+                shape_list.append(_output_internal_dim(o.name, internal, int_idx))
                 mask_list.append(False)
-                _record_axis_size(axis_sizes, ax, dim, o.name)
                 int_idx += 1
-        shapes[o.name] = tuple(shape_list)
+        reg_shape = tuple(shape_list)
+        shapes[o.name] = reg_shape
         masks[o.name] = tuple(mask_list)
+        logical_shapes[o.name] = reg_shape
     primary = ms.outputs[0].name
-    shapes[output_name] = shapes[primary]
-    masks[output_name] = masks[primary]
+    shapes[output_key] = shapes[primary]
+    masks[output_key] = masks[primary]
 
 
-def _map_shapes_ragged(
-    pipeline: Pipeline,
-    inputs: dict[str, Any],
+def resolve_ragged_shapes(
+    mapspecs: Sequence[MapSpec],
+    ragged_meta: Mapping[str, RaggedArrayMeta],
     internal: ShapeDict,
-    ragged_meta: dict[str, RaggedArrayMeta],
-) -> Shapes:
+    *,
+    root_storage_shapes: Mapping[str, ShapeTuple],
+    root_logical_shapes: Mapping[str, ShapeTuple],
+    ragged_layouts: Mapping[str, RaggedLayout],
+    output_name_mapping: Mapping[tuple[str, ...], OUTPUT_TYPE],
+) -> tuple[
+    dict[OUTPUT_TYPE, ShapeTuple],
+    dict[OUTPUT_TYPE, tuple[bool, ...]],
+    dict[str, ShapeTuple],
+]:
+    """Unified MapSpec-scoped shape resolver for pipelines with ragged arrays.
+
+    Returns ``(storage_shapes, masks, logical_shapes)``.
+    """
     shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
-    axis_sizes: dict[str, int | Literal["?"]] = {}
-    ragged_totals: dict[str, int | Literal["?"]] = {}
+    logical_shapes: dict[str, ShapeTuple] = dict(root_logical_shapes)
+    for name, sh in root_storage_shapes.items():
+        shapes[name] = sh
+        masks[name] = (True,) * len(sh)
 
-    _collect_root_shapes_ragged(
-        pipeline,
-        inputs,
-        ragged_meta,
-        shapes=shapes,
-        masks=masks,
-        axis_sizes=axis_sizes,
-        ragged_totals=ragged_totals,
-    )
-
-    mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
-    for func in mapspec_funcs:
-        ms = func.mapspec
-        assert ms is not None
+    for ms in mapspecs:
+        _validate_mapspec_input_ranks(ms, logical_shapes)
+        output_key = output_name_mapping[ms.output_names]
         if ms.is_ragged_producer:
-            _shapes_for_ragged_producer(
+            _resolve_producer_step_shapes(
                 ms,
-                func.output_name,
+                output_key,
+                ragged_meta,
+                ragged_layouts,
                 shapes=shapes,
                 masks=masks,
-                axis_sizes=axis_sizes,
-                ragged_totals=ragged_totals,
+                logical_shapes=logical_shapes,
             )
         elif ms.is_ragged_consumer:
-            _shapes_for_ragged_consumer(
+            _resolve_consumer_step_shapes(
                 ms,
-                func.output_name,
+                output_key,
                 internal,
                 ragged_meta,
+                ragged_layouts,
                 shapes=shapes,
                 masks=masks,
-                axis_sizes=axis_sizes,
-                ragged_totals=ragged_totals,
+                logical_shapes=logical_shapes,
             )
         else:
-            _shapes_for_regular_in_ragged(
+            _resolve_regular_step_shapes(
                 ms,
-                func.output_name,
+                output_key,
                 internal,
                 shapes=shapes,
                 masks=masks,
-                axis_sizes=axis_sizes,
+                logical_shapes=logical_shapes,
             )
+    return shapes, masks, logical_shapes
 
-    return Shapes(shapes, masks)
+
+def map_shapes_with_logical(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    internal_shapes: UserShapeDict | None = None,
+) -> tuple[Shapes, dict[str, ShapeTuple]]:
+    """Compute storage shapes/masks and MapSpec-scoped logical shapes."""
+    if internal_shapes is None:
+        internal_shapes = {}
+    internal = {k: at_least_tuple(v) for k, v in internal_shapes.items()}
+    mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
+    mapspecs = [f.mapspec for f in mapspec_funcs if f.mapspec is not None]
+
+    if not has_ragged_activity(mapspecs, inputs, pipeline.defaults):
+        shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
+        masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
+        input_shapes, input_masks = _input_shapes_and_masks(pipeline, inputs)
+        shapes.update(input_shapes)
+        masks.update(input_masks)
+
+        for func in mapspec_funcs:
+            assert func.mapspec is not None  # mypy
+            output_shape, mask = shape_and_mask_from_mapspec(func.mapspec, shapes, internal)
+            shapes[func.output_name] = output_shape
+            masks[func.output_name] = mask
+            if isinstance(func.output_name, tuple):
+                for output_name in func.output_name:
+                    shapes[output_name] = output_shape
+                    masks[output_name] = mask
+
+        assert all(k in shapes for k in pipeline.mapspec_names if k not in internal)
+        logical = {k: v for k, v in shapes.items() if isinstance(k, str)}
+        return Shapes(shapes, masks), logical
+
+    root_args = set(pipeline.topological_generations.root_args)
+    inputs_with_defaults = pipeline.defaults | inputs
+    root_ragged = extract_root_ragged_inputs(root_args, inputs, pipeline.defaults)
+    ragged_meta = analyze_ragged_mapspecs(
+        mapspecs,
+        internal,
+        produced_names=pipeline.all_output_names,
+        root_ragged_inputs=root_ragged,
+    )
+
+    root_storage_shapes: dict[str, ShapeTuple] = {}
+    root_logical_shapes: dict[str, ShapeTuple] = {}
+    root_layouts: dict[str, RaggedLayout] = {}
+    for p in root_args:
+        if p not in pipeline.mapspec_names:
+            continue
+        if p in ragged_meta:
+            m = ragged_meta[p]
+            ra = _coerce_root_ragged_input(inputs_with_defaults[p], m)
+            root_layouts[p] = ra.layout
+            extra_dims: ShapeTuple = tuple(int(s) for s in ra.flat_data.shape[1:])
+            root_storage_shapes[p] = (ra.total, *extra_dims)
+            root_logical_shapes[p] = logical_shape_for_ragged(m, ra.parent_shape, extra_dims)
+        else:
+            sh = array_shape(inputs_with_defaults[p], p)
+            root_storage_shapes[p] = sh
+            root_logical_shapes[p] = sh
+
+    output_name_mapping = {at_least_tuple(f.output_name): f.output_name for f in mapspec_funcs}
+    r_shapes, r_masks, logical = resolve_ragged_shapes(
+        mapspecs,
+        ragged_meta,
+        internal,
+        root_storage_shapes=root_storage_shapes,
+        root_logical_shapes=root_logical_shapes,
+        ragged_layouts=root_layouts,
+        output_name_mapping=output_name_mapping,
+    )
+    return Shapes(r_shapes, r_masks), logical
+
+
+def map_shapes(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    internal_shapes: UserShapeDict | None = None,
+) -> Shapes:
+    return map_shapes_with_logical(pipeline, inputs, internal_shapes)[0]
 
 
 S = TypeVar("S")

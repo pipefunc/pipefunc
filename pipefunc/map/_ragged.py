@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
 import importlib
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import os
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -15,11 +20,10 @@ from pipefunc._utils import dump, load, prod, requires
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from ._storage_array._base import StorageBase
 
 _DISALLOWED_ROW_TYPES = (str, bytes, bytearray, memoryview, Mapping)
+_OFFSET_ARCHIVE_PREFIX = "ragged__"
 
 
 def validate_ragged_row(
@@ -35,7 +39,8 @@ def validate_ragged_row(
     )
     if isinstance(value, _DISALLOWED_ROW_TYPES):
         msg = (
-            f"{src} must return a sequence of elements, not `{type(value).__name__}`."
+            f"{src} must return a sequence (like `list` or `tuple`) or `np.ndarray`,"
+            f" not `{type(value).__name__}`."
             " Wrap strings, bytes, or dicts in a list or tuple if they are individual elements."
         )
         raise TypeError(msg)
@@ -44,11 +49,12 @@ def validate_ragged_row(
             msg = f"{src} must return a 1-D or higher sequence, not a 0-D numpy scalar."
             raise TypeError(msg)
         return [value[i] for i in range(value.shape[0])]
-    if isinstance(value, Iterable):
+    if isinstance(value, Sequence):
         return list(value)
     msg = (
-        f"{src} must return a sequence of elements, not non-iterable `{type(value).__name__}`."
-        " Wrap scalar values in a list or tuple."
+        f"{src} must return a reusable sequence (like `list` or `tuple`) or `np.ndarray`,"
+        f" not `{type(value).__name__}`."
+        " Materialize generators/iterators or wrap scalar values in a list or tuple."
     )
     raise TypeError(msg)
 
@@ -62,6 +68,7 @@ class RaggedLayout:
     ragged_axis: str
     offsets: npt.NDArray[np.int64]
     error_parents: tuple[int, ...] = ()
+    computed_parents: tuple[int, ...] | None = None
 
     __hash__ = None  # type: ignore[assignment]
 
@@ -80,7 +87,8 @@ class RaggedLayout:
             raise ValueError(msg)
 
         offsets = np.asarray(self.offsets, dtype=np.int64)
-        expected_len = prod(self.parent_shape) + 1
+        n_parents = prod(self.parent_shape)
+        expected_len = n_parents + 1
         if offsets.ndim != 1 or len(offsets) != expected_len:
             msg = f"`offsets` must be 1-D with length {expected_len}, got shape {offsets.shape}."
             raise ValueError(msg)
@@ -92,7 +100,6 @@ class RaggedLayout:
             raise ValueError(msg)
         object.__setattr__(self, "offsets", offsets)
 
-        n_parents = prod(self.parent_shape)
         errors = tuple(sorted({int(p) for p in self.error_parents}))
         for p in errors:
             if not (0 <= p < n_parents):
@@ -103,6 +110,31 @@ class RaggedLayout:
                 raise ValueError(msg)
         object.__setattr__(self, "error_parents", errors)
 
+        if self.computed_parents is not None:
+            computed = tuple(sorted({int(p) for p in self.computed_parents}))
+            for p in computed:
+                if not (0 <= p < n_parents):
+                    msg = f"Computed parent index {p} out of bounds for {n_parents} parents."
+                    raise ValueError(msg)
+            object.__setattr__(self, "computed_parents", computed)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Exclude derived cached properties (e.g. ``parent_indices``) from pickle state."""
+        return {
+            "parent_axes": self.parent_axes,
+            "parent_shape": self.parent_shape,
+            "ragged_axis": self.ragged_axis,
+            "offsets": self.offsets,
+            "error_parents": self.error_parents,
+            "computed_parents": self.computed_parents,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for key, value in state.items():
+            object.__setattr__(self, key, value)
+        if "computed_parents" not in state:
+            object.__setattr__(self, "computed_parents", None)
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RaggedLayout):
             return NotImplemented
@@ -111,6 +143,7 @@ class RaggedLayout:
             and self.parent_shape == other.parent_shape
             and self.ragged_axis == other.ragged_axis
             and self.error_parents == other.error_parents
+            and self.computed_parents == other.computed_parents
             and bool(np.array_equal(self.offsets, other.offsets))
         )
 
@@ -149,13 +182,27 @@ class RaggedLayout:
         """1-D int64 array mapping each flat CSR slot to its flat parent index."""
         return np.repeat(np.arange(self.n_parents, dtype=np.int64), self.flat_lengths)
 
+    def covers_parents(self, parents: Sequence[int]) -> bool:
+        """Return whether every flat parent index in ``parents`` was computed."""
+        if self.computed_parents is None:
+            return True
+        computed_set = set(self.computed_parents)
+        return all(p in computed_set for p in parents)
+
     def row_slice(self, parent_flat_idx: int) -> slice:
         """Return ``slice(start, stop)`` into flat storage for ``parent_flat_idx``."""
         return slice(int(self.offsets[parent_flat_idx]), int(self.offsets[parent_flat_idx + 1]))
 
+    def flat_parent_for_flat(self, flat_idx: int) -> int:
+        """Return the flat parent index owning ``flat_idx`` in O(log n_parents) time."""
+        if not (0 <= flat_idx < self.total):
+            msg = f"Flat index {flat_idx} out of bounds for ragged total {self.total}."
+            raise IndexError(msg)
+        return int(np.searchsorted(self.offsets, flat_idx, side="right")) - 1
+
     def parent_index_for_flat(self, flat_idx: int) -> tuple[int, ...]:
         """Return multi-dimensional parent coordinates for ``flat_idx``."""
-        parent_flat = int(self.parent_indices[flat_idx])
+        parent_flat = self.flat_parent_for_flat(flat_idx)
         return tuple(int(c) for c in np.unravel_index(parent_flat, self.parent_shape))
 
     def flat_indices_for_parent_mask(
@@ -177,13 +224,21 @@ class RaggedLayout:
         lengths: Sequence[int] | npt.NDArray[np.integer[Any]],
         *,
         error_parents: Sequence[int] = (),
+        computed_parents: Sequence[int] | None = None,
     ) -> RaggedLayout:
         """Construct a ``RaggedLayout`` from flat per-parent lengths."""
         lengths_arr = np.asarray(lengths, dtype=np.int64).ravel()
         offsets = np.empty(len(lengths_arr) + 1, dtype=np.int64)
         offsets[0] = 0
         np.cumsum(lengths_arr, out=offsets[1:])
-        return cls(parent_axes, parent_shape, ragged_axis, offsets, tuple(error_parents))
+        return cls(
+            parent_axes,
+            parent_shape,
+            ragged_axis,
+            offsets,
+            tuple(error_parents),
+            None if computed_parents is None else tuple(computed_parents),
+        )
 
     def rebind_axes(self, parent_axes: tuple[str, ...], ragged_axis: str) -> RaggedLayout:
         """Return a copy of this layout with updated axis names."""
@@ -199,6 +254,7 @@ class RaggedLayout:
             ragged_axis,
             self.offsets,
             self.error_parents,
+            self.computed_parents,
         )
 
     def slice_parents(
@@ -215,6 +271,13 @@ class RaggedLayout:
         new_errors = [
             new_p for new_p, old_p in enumerate(flat_selected) if old_p in self.error_parent_set
         ]
+        new_computed: tuple[int, ...] | None = None
+        if self.computed_parents is not None:
+            computed_set = set(self.computed_parents)
+            kept = tuple(
+                new_p for new_p, old_p in enumerate(flat_selected) if old_p in computed_set
+            )
+            new_computed = None if len(kept) == len(flat_selected) else kept
         ranges = [
             np.arange(int(self.offsets[p]), int(self.offsets[p + 1]), dtype=np.int64)
             for p in flat_selected
@@ -227,40 +290,185 @@ class RaggedLayout:
             self.ragged_axis,
             new_lengths,
             error_parents=new_errors,
+            computed_parents=new_computed,
         )
         return new_layout, flat_selector
 
     def to_metadata(self) -> dict[str, Any]:
         """Serialize JSON-compatible layout metadata (without ``offsets``)."""
-        return {
+        meta: dict[str, Any] = {
             "parent_axes": list(self.parent_axes),
             "parent_shape": list(self.parent_shape),
             "ragged_axis": self.ragged_axis,
             "error_parents": list(self.error_parents),
         }
+        if self.computed_parents is not None:
+            meta["computed_parents"] = list(self.computed_parents)
+        return meta
 
     @classmethod
     def from_metadata(cls, meta: dict[str, Any], offsets: npt.NDArray[np.int64]) -> RaggedLayout:
         """Reconstruct a ``RaggedLayout`` from JSON metadata and ``offsets``."""
+        raw_computed = meta.get("computed_parents")
         return cls(
             parent_axes=tuple(meta["parent_axes"]),
             parent_shape=tuple(meta["parent_shape"]),
             ragged_axis=meta["ragged_axis"],
             offsets=offsets,
             error_parents=tuple(meta.get("error_parents", ())),
+            computed_parents=None if raw_computed is None else tuple(raw_computed),
         )
+
+
+def _intersect_computed_parents(layouts: Sequence[RaggedLayout]) -> tuple[int, ...] | None:
+    if all(layout.computed_parents is None for layout in layouts):
+        return None
+    n_parents = layouts[0].n_parents
+    common = set(range(n_parents))
+    for layout in layouts:
+        if layout.computed_parents is not None:
+            common &= set(layout.computed_parents)
+    return tuple(sorted(common))
+
+
+def join_ragged_layouts(
+    names: Sequence[str],
+    layouts: Sequence[RaggedLayout],
+    *,
+    parent_axes: tuple[str, ...],
+    ragged_axis: str,
+    context: str,
+) -> RaggedLayout:
+    """Validate compatibility of joined ragged inputs and compute their output layout.
+
+    - All joined inputs must share identical ``parent_shape``.
+    - For parents where all inputs succeeded (not in any input's ``error_parents``)
+      and were computed, row lengths must agree; mismatches raise ``ValueError``.
+    - Any parent present in at least one input's ``error_parents`` receives 1 error slot
+      in the returned layout and is included in ``error_parents``.
+    """
+    assert len(names) == len(layouts) >= 1
+    base = layouts[0]
+    for name, other in zip(names[1:], layouts[1:]):
+        if other.parent_shape != base.parent_shape:
+            msg = (
+                f"Ragged inputs `{names[0]}` and `{name}` in `{context}`"
+                f" have incompatible parent shapes: {base.parent_shape} vs {other.parent_shape}."
+            )
+            raise ValueError(msg)
+
+    union_error_set: set[int] = set()
+    for layout in layouts:
+        union_error_set.update(layout.error_parents)
+    computed = _intersect_computed_parents(layouts)
+
+    if not union_error_set and computed is None:
+        for name, other in zip(names[1:], layouts[1:]):
+            if not np.array_equal(other.offsets, base.offsets):
+                msg = (
+                    f"Ragged inputs `{names[0]}` and `{name}` in `{context}`"
+                    " have incompatible ragged layouts (mismatched row lengths)."
+                )
+                raise ValueError(msg)
+        return RaggedLayout(
+            parent_axes=parent_axes,
+            parent_shape=base.parent_shape,
+            ragged_axis=ragged_axis,
+            offsets=base.offsets,
+            error_parents=(),
+            computed_parents=None,
+        )
+
+    n_parents = base.n_parents
+    computed_set = None if computed is None else set(computed)
+    base_lengths = base.flat_lengths
+    other_lengths = [layout.flat_lengths for layout in layouts[1:]]
+    out_lengths = np.empty(n_parents, dtype=np.int64)
+    out_errors: list[int] = []
+    for p in range(n_parents):
+        if computed_set is not None and p not in computed_set:
+            out_lengths[p] = 0
+            continue
+        if p in union_error_set:
+            out_lengths[p] = 1
+            out_errors.append(p)
+            continue
+        expected_len = int(base_lengths[p])
+        for name, o_lens in zip(names[1:], other_lengths):
+            if int(o_lens[p]) != expected_len:
+                msg = (
+                    f"Ragged inputs `{names[0]}` and `{name}` in `{context}`"
+                    f" have incompatible ragged layouts at parent index {p}"
+                    f" ({expected_len} vs {int(o_lens[p])})."
+                )
+                raise ValueError(msg)
+        out_lengths[p] = expected_len
+
+    return RaggedLayout.from_lengths(
+        parent_axes,
+        base.parent_shape,
+        ragged_axis,
+        out_lengths,
+        error_parents=out_errors,
+        computed_parents=computed,
+    )
 
 
 def save_ragged_offsets(layouts: dict[str, RaggedLayout], path: Path) -> None:
     """Persist all ``RaggedLayout.offsets`` arrays into a single ``.npz`` file."""
-    arrays: dict[str, Any] = {name: layout.offsets for name, layout in layouts.items()}
+    arrays: dict[str, Any] = {
+        f"{_OFFSET_ARCHIVE_PREFIX}{name}": layout.offsets for name, layout in layouts.items()
+    }
     np.savez(path, **arrays)
 
 
 def load_ragged_offsets(path: Path) -> dict[str, npt.NDArray[np.int64]]:
     """Load ``RaggedLayout.offsets`` arrays from a ``.npz`` file."""
     with np.load(path) as data:
-        return {name: np.asarray(data[name], dtype=np.int64) for name in data.files}
+        return {
+            (
+                key.removeprefix(_OFFSET_ARCHIVE_PREFIX)
+                if key.startswith(_OFFSET_ARCHIVE_PREFIX)
+                else key
+            ): np.asarray(data[key], dtype=np.int64)
+            for key in data.files
+        }
+
+
+class _SplitRaggedKey(NamedTuple):
+    parent_keys: tuple[int | slice, ...]
+    ragged_key: int | slice
+    extra_keys: tuple[int | slice, ...]
+    rem_extra: tuple[str, ...]
+    rem_logical: tuple[str, ...]
+
+
+def split_ragged_logical_key(
+    logical_key: Sequence[int | slice],
+    logical_axes: tuple[str, ...],
+    parent_axes: tuple[str, ...],
+    ragged_axis: str,
+    extra_axes: tuple[str, ...],
+) -> _SplitRaggedKey:
+    """Partition a logical-order index tuple into parent, ragged, and extra-axis components."""
+    axis_to_key = dict(zip(logical_axes, logical_key))
+    parent_keys = tuple(axis_to_key[ax] for ax in parent_axes)
+    ragged_key = axis_to_key[ragged_axis]
+    extra_keys = tuple(axis_to_key[ax] for ax in extra_axes)
+    rem_extra = tuple(ax for ax, k in zip(extra_axes, extra_keys) if isinstance(k, slice))
+    rem_logical = tuple(ax for ax, k in zip(logical_axes, logical_key) if isinstance(k, slice))
+    return _SplitRaggedKey(parent_keys, ragged_key, extra_keys, rem_extra, rem_logical)
+
+
+def transpose_to_logical_order(
+    arr: np.ndarray,
+    current_axes: tuple[str, ...],
+    target_axes: tuple[str, ...],
+) -> np.ndarray:
+    """Transpose ``arr`` from ``current_axes`` order into ``target_axes`` order if needed."""
+    if target_axes != current_axes:
+        return np.transpose(arr, [current_axes.index(ax) for ax in target_axes])
+    return arr
 
 
 def _normalize_index(idx: int, size: int, axis_name: str) -> int:
@@ -332,6 +540,14 @@ class RaggedArray:
             expected = set(layout.parent_axes) | {layout.ragged_axis} | set(extra_axes)
             if set(logical_axes) != expected or len(logical_axes) != len(expected):
                 msg = f"`logical_axes` ({logical_axes}) must permute {expected}."
+                raise ValueError(msg)
+            r_pos = logical_axes.index(layout.ragged_axis)
+            after_r = tuple(ax for ax in layout.parent_axes if logical_axes.index(ax) > r_pos)
+            if after_r:
+                msg = (
+                    f"Parent axis(es) {after_r} cannot appear after ragged axis"
+                    f" '{layout.ragged_axis}' in `logical_axes` {logical_axes}."
+                )
                 raise ValueError(msg)
 
         self.flat_data: np.ndarray = flat_data
@@ -487,37 +703,35 @@ class RaggedArray:
                 raise TypeError(msg)
         full_key.extend([slice(None)] * (self.ndim - len(full_key)))
 
-        axis_to_key = dict(zip(self.logical_axes, full_key))
-        parent_keys = tuple(axis_to_key[ax] for ax in self.layout.parent_axes)
-        ragged_key = axis_to_key[self.layout.ragged_axis]
-        extra_keys = tuple(axis_to_key[ax] for ax in self.extra_axes)
-
-        sub_flat = self.flat_data[(slice(None), *extra_keys)]
-        rem_extra = tuple(ax for ax, k in zip(self.extra_axes, extra_keys) if isinstance(k, slice))
-        rem_logical = tuple(
-            ax for ax, k in zip(self.logical_axes, full_key) if isinstance(k, slice)
+        split = split_ragged_logical_key(
+            full_key,
+            self.logical_axes,
+            self.layout.parent_axes,
+            self.layout.ragged_axis,
+            self.extra_axes,
         )
+        sub_flat = self.flat_data[(slice(None), *split.extra_keys)]
 
-        if all(isinstance(k, int) for k in parent_keys):
+        if all(isinstance(k, int) for k in split.parent_keys):
             return self._getitem_single_parent(
-                parent_keys,  # type: ignore[arg-type]
-                ragged_key,
+                split.parent_keys,  # type: ignore[arg-type]
+                split.ragged_key,
                 sub_flat,
-                rem_extra,
-                rem_logical,
+                split.rem_extra,
+                split.rem_logical,
             )
-        if isinstance(ragged_key, int):
+        if isinstance(split.ragged_key, int):
             msg = "Cannot index a ragged axis with an integer while slicing parent axes."
             raise IndexError(msg)
-        new_layout, flat_sel = self.layout.slice_parents(parent_keys)
+        new_layout, flat_sel = self.layout.slice_parents(split.parent_keys)
         new_flat = sub_flat[flat_sel]
-        if ragged_key != slice(None):
-            new_layout, new_flat = _slice_ragged_axis(new_layout, new_flat, ragged_key)
+        if split.ragged_key != slice(None):
+            new_layout, new_flat = _slice_ragged_axis(new_layout, new_flat, split.ragged_key)
         return RaggedArray(
             new_flat,
             new_layout,
-            logical_axes=rem_logical,
-            extra_axes=rem_extra,
+            logical_axes=split.rem_logical,
+            extra_axes=split.rem_extra,
         )
 
     def _getitem_single_parent(
@@ -543,10 +757,11 @@ class RaggedArray:
         if isinstance(ragged_key, int):
             return row[_normalize_index(ragged_key, stop - start, self.layout.ragged_axis)]
         sliced = row[ragged_key]
-        current_axes = (self.layout.ragged_axis, *rem_extra)
-        if rem_logical != current_axes:
-            sliced = np.transpose(sliced, [current_axes.index(ax) for ax in rem_logical])
-        return sliced
+        return transpose_to_logical_order(
+            sliced,
+            (self.layout.ragged_axis, *rem_extra),
+            rem_logical,
+        )
 
     def to_list(self) -> list[Any]:
         """Convert to nested Python lists; error parents preserve their snapshot directly."""
@@ -660,6 +875,7 @@ def _slice_ragged_axis(
         layout.ragged_axis,
         new_lengths,
         error_parents=new_errors,
+        computed_parents=layout.computed_parents,
     )
     return new_layout, flat_data[flat_sel]
 
@@ -670,7 +886,6 @@ class _RaggedLength:
 
     length: int
     is_error: bool = False
-    is_propagated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -691,8 +906,15 @@ class _RaggedStoredArray:
     extra_axes: tuple[str, ...]
 
 
+def ragged_staging_dir(run_folder: Path, output_names: Sequence[str]) -> Path:
+    """Return a dedicated staging directory under ``run_folder`` outside ``outputs/``."""
+    key = "\0".join(output_names)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return run_folder / "_ragged_staging" / f"{output_names[0]}_{digest}"
+
+
 def _staging_file(staging_dir: Path, output_name: str, parent_idx: int) -> Path:
-    return staging_dir / f"{output_name}__{parent_idx}.cloudpickle"
+    return staging_dir / output_name / f"{parent_idx}.cloudpickle"
 
 
 def stage_ragged_row(
@@ -701,8 +923,23 @@ def stage_ragged_row(
     parent_idx: int,
     items: list[Any],
 ) -> None:
-    """Write a producer parent's ragged row to disk staging."""
-    dump(items, _staging_file(staging_dir, output_name, parent_idx))
+    """Atomically write a producer parent's ragged row to disk staging."""
+    final_path = _staging_file(staging_dir, output_name, parent_idx)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=final_path.parent,
+        prefix=f".{parent_idx}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        dump(items, tmp_path)
+        tmp_path.replace(final_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def load_staged_ragged_row(

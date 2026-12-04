@@ -24,7 +24,7 @@ from ._mapspec import (
 )
 from ._ragged import RaggedArray, RaggedLayout
 from ._run_info import RunInfo
-from ._shapes import _coerce_root_ragged_input
+from ._shapes import _coerce_root_ragged_input, extract_root_ragged_inputs, has_ragged_activity
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -325,6 +325,16 @@ def _xarray_ragged(
     return da
 
 
+def _ragged_meta_for_xarray(
+    mapspecs: list[MapSpec],
+    inputs: dict[str, Any],
+) -> dict[str, RaggedArrayMeta]:
+    if not has_ragged_activity(mapspecs, inputs):
+        return {}
+    root_ragged = extract_root_ragged_inputs(inputs, inputs)
+    return analyze_ragged_mapspecs(mapspecs, root_ragged_inputs=root_ragged)
+
+
 def _xarray(
     output_name: str,
     mapspecs: list[MapSpec],
@@ -336,7 +346,7 @@ def _xarray(
 ) -> xr.DataArray:
     """Load and represent the data as an `xarray.DataArray`."""
     if ragged_meta is None:
-        ragged_meta = analyze_ragged_mapspecs(mapspecs)
+        ragged_meta = _ragged_meta_for_xarray(mapspecs, inputs)
     data = data_loader(output_name)
     if isinstance(data, RaggedArray):
         return _xarray_ragged(
@@ -411,7 +421,7 @@ def _xarray_dataset(
     load_intermediate: bool = True,
 ) -> xr.Dataset:
     """Load the xarray dataset."""
-    ragged_meta = analyze_ragged_mapspecs(mapspecs)
+    ragged_meta = _ragged_meta_for_xarray(mapspecs, inputs)
     mapspec_output_names = [n for ms in mapspecs for n in ms.output_names if n in output_names]
     single_output_names = [n for n in output_names if n not in mapspec_output_names]
     data_arrays = {

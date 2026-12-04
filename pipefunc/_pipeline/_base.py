@@ -1664,17 +1664,20 @@ class Pipeline:
                 raise ValueError(msg)
         mapspecs = self.mapspecs(ordered=False)
         validate_consistent_axes(mapspecs)
-        internal_shapes = {
-            name: f.internal_shape
-            for f in self.functions
-            if f.internal_shape is not None
-            for name in at_least_tuple(f.output_name)
-        }
-        analyze_ragged_mapspecs(mapspecs, internal_shapes)
         self._autogen_mapspec_axes()
-        # Re-validate after autogeneration in case generated mapspecs interact with ragged arrays
-        if any(ms.has_ragged for ms in self.mapspecs(ordered=False)):
-            analyze_ragged_mapspecs(self.mapspecs(ordered=False), internal_shapes)
+        mapspecs = self.mapspecs(ordered=False)
+        if any(ms.has_ragged for ms in mapspecs):
+            internal_shapes = {
+                name: f.internal_shape
+                for f in self.functions
+                if f.internal_shape is not None
+                for name in at_least_tuple(f.output_name)
+            }
+            analyze_ragged_mapspecs(
+                mapspecs,
+                internal_shapes,
+                produced_names=self.all_output_names,
+            )
 
     @functools.cached_property
     def unique_leaf_node(self) -> PipeFunc:

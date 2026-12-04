@@ -262,7 +262,7 @@ def test_mapspec_ragged_parsing_and_properties() -> None:
     # Rename & rename_axes preserve ragged marker
     assert str(prod.rename({"doc": "text", "chunks": "toks"})) == "text[i] -> toks[i, j*]"
     assert str(prod.rename_axes({"i": "d", "j": "t"})) == "doc[d] -> chunks[d, t*]"
-    assert str(prod.add_axes("k")) == "doc[i, k] -> chunks[i, j*, k]"
+    assert str(prod.add_axes("k")) == "doc[i, k] -> chunks[i, k, j*]"
 
 
 @pytest.mark.parametrize(
@@ -277,6 +277,10 @@ def test_mapspec_ragged_parsing_and_properties() -> None:
         ("chunks[i, j*] -> emb[i, j]", "must also be marked ragged"),
         ("y[:, j*] -> z[j*]", "at least one regular parent axis"),
         ("x[k], y[:, j*] -> z[k, j*]", "Column slicing across ragged axis"),
+        ("y[:, j*, k] -> z[j*, k]", "Column slicing across ragged axis"),
+        ("x[i] -> rev[j*, i]", "cannot appear after ragged axis"),
+        ("x[a, b] -> multi[a, j*, b]", "cannot appear after ragged axis"),
+        ("x[j*, i] -> out[j*, i]", "Parent axis\\(es\\) must precede ragged axis"),
     ],
 )
 def test_mapspec_v1_rejections(expr: str, match: str) -> None:
@@ -310,7 +314,7 @@ def test_pipeline_v1_rejections(tmp_path: Path) -> None:
         Pipeline([prod_2d, col_slice])
 
     # 2b. Column slice across ragged axis on root ragged input
-    @pipefunc(output_name="z", mapspec="y[:, j*, k] -> z[j*, k]")
+    @pipefunc(output_name="z", mapspec="y[:, b, j*] -> z[b, j*]")
     def root_col_slice(y: Any) -> int:
         return 1
 
@@ -353,6 +357,7 @@ def test_pipeline_v1_rejections(tmp_path: Path) -> None:
         b"bare bytes",
         bytearray(b"abc"),
         {"k": "v"},
+        {1, 2, 3},
         42,
         np.array(5),
     ],
@@ -1354,3 +1359,555 @@ def test_xarray_dataframe_mixed_coord_non_mapspec_ragged_and_root_join(tmp_path:
     df_join = r_join.to_dataframe()
     assert len(df_join) == 3  # 2 + 0 + 1 (no parent-only data var)
     assert df_join["score"].tolist() == [11, 12, 33]
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 review regression tests (blockers #1-#10 + RaggedLayout pickle size)
+# ---------------------------------------------------------------------------
+
+
+def test_fix1_staging_outside_outputs_no_sibling_collision(tmp_path: Path) -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="__ragged_staging_chunks", mapspec="doc[i] -> __ragged_staging_chunks[i]")
+    def sibling(doc: str) -> int:
+        return len(doc)
+
+    pipeline = Pipeline([split, sibling])
+    pipeline.map(
+        {"doc": ["a b", "c"]},
+        run_folder=tmp_path,
+        storage="file_array",
+        return_results=False,
+        parallel=False,
+    )
+    chunks, sib = load_outputs("chunks", "__ragged_staging_chunks", run_folder=tmp_path)
+    assert isinstance(chunks, RaggedArray)
+    assert chunks.to_list() == [["a", "b"], ["c"]]
+    assert sib.tolist() == [3, 1]
+    assert not (tmp_path / "_ragged_staging").exists()
+
+
+def test_fix1_atomic_staging_failure_and_resume(tmp_path: Path) -> None:
+    class _Unpickleable:
+        def __reduce__(self) -> tuple[Any, ...]:
+            msg = "intentional pickle failure"
+            raise RuntimeError(msg)
+
+    fail_flag = {"fail": True}
+    calls: list[int] = []
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def produce(x: int) -> list[Any]:
+        calls.append(x)
+        if x == 1 and fail_flag["fail"]:
+            return [_Unpickleable()]
+        return [x * 10, x * 10 + 1]
+
+    pipeline = Pipeline([produce])
+    with pytest.raises(RuntimeError, match="intentional pickle failure"):
+        pipeline.map(
+            {"x": [0, 1]},
+            run_folder=tmp_path,
+            storage="file_array",
+            return_results=False,
+            parallel=False,
+        )
+
+    staging_root = tmp_path / "_ragged_staging"
+    assert staging_root.exists()
+    staged_files = list(staging_root.rglob("*.cloudpickle"))
+    tmp_files = list(staging_root.rglob("*.tmp"))
+    assert len(staged_files) == 1
+    assert staged_files[0].name == "0.cloudpickle"
+    assert tmp_files == []
+
+    fail_flag["fail"] = False
+    pipeline.map(
+        {"x": [0, 1]},
+        run_folder=tmp_path,
+        storage="file_array",
+        return_results=False,
+        resume=True,
+        parallel=False,
+    )
+    assert calls == [0, 1, 1]
+    chunks = load_outputs("chunks", run_folder=tmp_path)
+    assert isinstance(chunks, RaggedArray)
+    assert chunks.to_list() == [[0, 1], [10, 11]]
+    assert not staging_root.exists()
+
+
+def test_fix2_resume_refuses_expanding_fixed_indices(tmp_path: Path) -> None:
+    calls: list[int] = []
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def produce(x: int) -> list[int]:
+        calls.append(x)
+        return [x] * x
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return chunks * 2
+
+    pipeline = Pipeline([produce, double])
+    res1 = pipeline.map(
+        {"x": [1, 2]},
+        fixed_indices={"i": 0},
+        run_folder=tmp_path,
+        storage="file_array",
+        parallel=False,
+    )
+    assert res1["chunks"].output.to_list() == [[1], []]
+    assert res1["doubled"].output.to_list() == [[2], []]
+    assert calls == [1]
+
+    # Resuming with the same subset works cleanly without recomputing
+    res2 = pipeline.map(
+        {"x": [1, 2]},
+        fixed_indices={"i": 0},
+        run_folder=tmp_path,
+        storage="file_array",
+        resume=True,
+        parallel=False,
+    )
+    assert res2["doubled"].output.to_list() == [[2], []]
+    assert calls == [1]
+
+    # Resuming without fixed_indices (expanding parents) must raise cleanly
+    with pytest.raises(ValueError, match="expanded `fixed_indices`"):
+        pipeline.map(
+            {"x": [1, 2]},
+            run_folder=tmp_path,
+            storage="file_array",
+            resume=True,
+            parallel=False,
+        )
+
+    # Resuming with a different uncomputed parent must also raise
+    with pytest.raises(ValueError, match="expanded `fixed_indices`"):
+        pipeline.map(
+            {"x": [1, 2]},
+            fixed_indices={"i": 1},
+            run_folder=tmp_path,
+            storage="file_array",
+            resume=True,
+            parallel=False,
+        )
+
+
+def test_fix3_independent_branches_sharing_axis_label(tmp_path: Path) -> None:
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def split(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return chunks * 2
+
+    @pipefunc(output_name="reg", mapspec="v[i] -> reg[i]")
+    def scale(v: int) -> int:
+        return v * 10
+
+    pipeline = Pipeline([split, double, scale])
+    res = pipeline.map(
+        {"x": [1, 2], "v": [3]},
+        run_folder=tmp_path,
+        storage="file_array",
+        parallel=False,
+    )
+    assert res["chunks"].output.to_list() == [[0], [0, 1]]
+    assert res["doubled"].output.to_list() == [[0], [0, 2]]
+    assert res["reg"].output.tolist() == [30]
+
+    # Resuming with independent branches must also avoid global axis collision
+    res_resume = pipeline.map(
+        {"x": [1, 2], "v": [3]},
+        run_folder=tmp_path,
+        storage="file_array",
+        resume=True,
+        parallel=False,
+    )
+    assert res_resume["doubled"].output.to_list() == [[0], [0, 2]]
+    assert res_resume["reg"].output.tolist() == [30]
+
+    # Joining two mismatched inputs in the SAME MapSpec must still raise
+    @pipefunc(output_name="bad", mapspec="x[i], v[i] -> bad[i, j*]")
+    def bad_join(x: int, v: int) -> list[int]:
+        return [x + v]
+
+    with pytest.raises(ValueError, match="Dimension mismatch"):
+        Pipeline([bad_join]).map({"x": [1, 2], "v": [3]}, parallel=False, storage="dict")
+
+
+def test_fix4_continue_mode_ragged_join_with_failed_and_empty_parent() -> None:
+    @pipefunc(output_name="left", mapspec="x[i] -> left[i, j*]")
+    def prod_left(x: int) -> list[int]:
+        if x == 0:
+            msg = "left boom"
+            raise ValueError(msg)
+        return [x] * x
+
+    @pipefunc(output_name="right", mapspec="x[i] -> right[i, j*]")
+    def prod_right(x: int) -> list[int]:
+        return [x * 10] * x
+
+    @pipefunc(output_name="joined", mapspec="left[i, j*], right[i, j*] -> joined[i, j*]")
+    def join(left: int, right: int) -> int:
+        return left + right
+
+    pipeline = Pipeline([prod_left, prod_right, join])
+    res = pipeline.map(
+        {"x": [0, 2]},
+        error_handling="continue",
+        parallel=False,
+        storage="dict",
+    )
+    joined = res["joined"].output
+    assert isinstance(joined, RaggedArray)
+    assert joined.error_parents == (0,)
+    assert isinstance(joined[0], PropagatedErrorSnapshot)
+    assert "left" in joined[0].error_info
+    assert joined[1].tolist() == [22, 22]
+
+    # Also test when the surviving input has non-zero length on the failed parent
+    @pipefunc(output_name="right_nonempty", mapspec="x[i] -> right_nonempty[i, j*]")
+    def prod_right_nonempty(x: int) -> list[int]:
+        return [99, 98, 97] if x == 0 else [x * 10] * x
+
+    @pipefunc(
+        output_name="joined2",
+        mapspec="left[i, j*], right_nonempty[i, j*] -> joined2[i, j*]",
+    )
+    def join2(left: int, right_nonempty: int) -> int:
+        return left + right_nonempty
+
+    res2 = Pipeline([prod_left, prod_right_nonempty, join2]).map(
+        {"x": [0, 2]},
+        error_handling="continue",
+        parallel=False,
+        storage="dict",
+    )
+    joined2 = res2["joined2"].output
+    assert isinstance(joined2, RaggedArray)
+    assert joined2.error_parents == (0,)
+    assert isinstance(joined2[0], PropagatedErrorSnapshot)
+    assert joined2[1].tolist() == [22, 22]
+
+    # Valid-parent length mismatch must still raise ValueError
+    @pipefunc(output_name="right_bad", mapspec="x[i] -> right_bad[i, j*]")
+    def prod_right_bad(x: int) -> list[int]:
+        return [1] * (x + 1)
+
+    @pipefunc(
+        output_name="joined_bad",
+        mapspec="left[i, j*], right_bad[i, j*] -> joined_bad[i, j*]",
+    )
+    def join_bad(left: int, right_bad: int) -> int:
+        return left + right_bad
+
+    with pytest.raises(ValueError, match="incompatible ragged layouts"):
+        Pipeline([prod_left, prod_right_bad, join_bad]).map(
+            {"x": [0, 2]},
+            error_handling="continue",
+            parallel=False,
+            storage="dict",
+        )
+
+
+@pytest.mark.parametrize("storage", ["dict", "file_array", "zarr_file_array"])
+def test_fix5_dynamic_internal_shape_zero_selected_work(tmp_path: Path, storage: str) -> None:
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def split(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], v[k] -> out[k, i, j*, p]",
+        internal_shape=("?",),
+    )
+    def expand(chunks: int, v: int) -> list[int]:
+        return [chunks + v, chunks + v + 1, chunks + v + 2]
+
+    pipeline = Pipeline([split, expand])
+    rf_empty = None if storage == "dict" else tmp_path / f"{storage}_empty"
+    res_empty = pipeline.map(
+        {"x": [1, 2], "v": []},
+        run_folder=rf_empty,
+        storage=storage,
+        parallel=False,
+    )
+    out_empty = res_empty["out"].output
+    assert isinstance(out_empty, RaggedArray)
+    assert out_empty.total == 3
+    assert out_empty.shape == (0, 2, None, 0)
+    assert out_empty.flat_data.shape == (3, 0, 0)
+
+    rf_fixed = None if storage == "dict" else tmp_path / f"{storage}_fixed"
+    res_fixed = pipeline.map(
+        {"x": [1, 2], "v": [10, 20]},
+        fixed_indices={"k": slice(0, 0)},
+        run_folder=rf_fixed,
+        storage=storage,
+        parallel=False,
+    )
+    out_fixed = res_fixed["out"].output
+    assert isinstance(out_fixed, RaggedArray)
+    assert out_fixed.total == 3
+    assert out_fixed.shape == (2, 2, None, 0)
+
+    if rf_fixed is not None:
+        ri = RunInfo.load(rf_fixed)
+        assert ri.resolved_shapes["out"] == (3, 2, "?")
+        # Resuming with real work resolves the true internal shape (3)
+        res_resumed = pipeline.map(
+            {"x": [1, 2], "v": [10, 20]},
+            fixed_indices={"k": 0},
+            run_folder=rf_fixed,
+            storage=storage,
+            resume=True,
+            parallel=False,
+        )
+        out_resumed = res_resumed["out"].output
+        assert isinstance(out_resumed, RaggedArray)
+        assert out_resumed.shape == (2, 2, None, 3)
+        assert out_resumed[0, 0].tolist() == [[10, 11, 12]]
+        assert out_resumed[0, 1].tolist() == [[10, 11, 12], [11, 12, 13]]
+
+
+def test_fix6_regular_producer_consumed_as_ragged_rejected() -> None:
+    @pipefunc(output_name="chunks", mapspec="x[i, j] -> chunks[i, j]")
+    def reg_prod(x: int) -> int:
+        return x
+
+    @pipefunc(output_name="out", mapspec="chunks[i, j*] -> out[i, j*]")
+    def rag_cons(chunks: int) -> int:
+        return chunks + 1
+
+    with pytest.raises(ValueError, match="produced as a regular array"):
+        Pipeline([reg_prod, rag_cons])
+
+    # Producer without explicit mapspec (autogenerated regular mapspec) must also be rejected
+    @pipefunc(output_name="auto_chunks", internal_shape=(2, 2))
+    def auto_prod() -> np.ndarray:
+        return np.zeros((2, 2), dtype=int)
+
+    @pipefunc(output_name="auto_out", mapspec="auto_chunks[i, j*] -> auto_out[i, j*]")
+    def auto_cons(auto_chunks: int) -> int:
+        return auto_chunks + 1
+
+    with pytest.raises(ValueError, match="produced as a regular array"):
+        Pipeline([auto_prod, auto_cons])
+
+
+def test_fix7_subpipeline_cut_and_parent_order(tmp_path: Path) -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="summary", mapspec="chunks[i, :] -> summary[i]")
+    def summarize(chunks: np.ndarray) -> str:
+        return "|".join(chunks.tolist())
+
+    @pipefunc(output_name="total_count")
+    def count_all(chunks: RaggedArray) -> int:
+        return chunks.total
+
+    full = Pipeline([split, summarize, count_all])
+    full_res = full.map({"doc": ["a b", "", "c d e"]}, parallel=False, storage="dict")
+    orig_chunks = full_res["chunks"].output
+    assert isinstance(orig_chunks, RaggedArray)
+
+    # Subpipeline cut at `chunks` has NO `*` in its mapspecs
+    sub = full.subpipeline(inputs={"chunks"}, output_names={"summary", "total_count"})
+    sub_res = sub.map(
+        {"chunks": orig_chunks},
+        run_folder=tmp_path,
+        storage="file_array",
+        parallel=False,
+    )
+    assert sub_res["summary"].output.tolist() == ["a|b", "", "c|d|e"]
+    assert sub_res["total_count"].output == 5
+
+    # Subpipeline cut at reducer only supports fixed_indices on parent axis
+    sub_summary = full.subpipeline(inputs={"chunks"}, output_names={"summary"})
+    sub_fixed = sub_summary.map(
+        {"chunks": orig_chunks},
+        fixed_indices={"i": 2},
+        parallel=False,
+        storage="dict",
+    )
+    assert sub_fixed["summary"].output[2] == "c|d|e"
+
+    # Subpipeline resume + xarray
+    sub_resumed = sub.map(
+        {"chunks": orig_chunks},
+        run_folder=tmp_path,
+        storage="file_array",
+        resume=True,
+        parallel=False,
+    )
+    assert sub_resumed["summary"].output.tolist() == ["a|b", "", "c|d|e"]
+    ds = sub_res.to_xarray()
+    assert ds["summary"].to_numpy().tolist() == ["a|b", "", "c|d|e"]
+
+    # Consumer output placing parent axis after ragged axis must be rejected
+    with pytest.raises(ValueError, match="must precede ragged axis"):
+
+        @pipefunc(output_name="bad_out", mapspec="chunks[i, j*] -> bad_out[j*, i]")
+        def bad_order(chunks: str) -> int:
+            return len(chunks)
+
+    @pipefunc(output_name="chunks2d", mapspec="grid[a, b] -> chunks2d[a, b, j*]")
+    def split2d(grid: int) -> list[int]:
+        return [grid]
+
+    @pipefunc(output_name="bad_out2d", mapspec="chunks2d[a, b, j*] -> bad_out2d[a, j*, b]")
+    def bad_order2d(chunks2d: int) -> int:
+        return chunks2d
+
+    with pytest.raises(ValueError, match="cannot appear after ragged axis"):
+        Pipeline([split2d, bad_order2d])
+
+    # RaggedArray itself rejects parent axis after ragged axis
+    with pytest.raises(ValueError, match="cannot appear after ragged axis"):
+        RaggedArray(
+            orig_chunks.flat_data,
+            orig_chunks.layout,
+            logical_axes=("j", "i"),
+            extra_axes=(),
+        )
+
+
+def test_fix8_extra_axis_before_parent_to_list_and_awkward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="resp", mapspec="chunks[i, j*], prompt[k] -> resp[k, i, j*]")
+    def respond(chunks: str, prompt: str) -> str:
+        return f"{prompt}:{chunks}"
+
+    pipeline = Pipeline([split, respond])
+    res = pipeline.map(
+        {"doc": ["a b", "", "c"], "prompt": ["p0", "p1"]},
+        parallel=False,
+        storage="dict",
+    )
+    resp = res["resp"].output
+    assert isinstance(resp, RaggedArray)
+    assert resp.logical_axes == ("k", "i", "j")
+    assert resp.extra_axes == ("k",)
+    assert resp.shape == (2, 3, None)
+    assert resp.to_list() == [
+        [["p0:a", "p0:b"], [], ["p0:c"]],
+        [["p1:a", "p1:b"], [], ["p1:c"]],
+    ]
+
+    # Cut at resp[k, i, j*] and validate fixed_indices on parent axis `i`
+    @pipefunc(output_name="upper", mapspec="resp[k, i, j*] -> upper[k, i, j*]")
+    def up(resp: str) -> str:
+        return resp.upper()
+
+    sub = Pipeline([up])
+    sub_res = sub.map(
+        {"resp": resp},
+        fixed_indices={"i": 2},
+        parallel=False,
+        storage="dict",
+    )
+    assert sub_res["upper"].output[0, 2].tolist() == ["P0:C"]
+    assert sub_res["upper"].output[1, 2].tolist() == ["P1:C"]
+
+    # Verify to_awkward() fallback uses to_list() cleanly when extra axis precedes parent
+    captured: list[Any] = []
+
+    def _fake_array(data: Any) -> Any:
+        captured.append(data)
+        return ("fake_ak", data)
+
+    fake_ak = types.SimpleNamespace(Array=_fake_array)
+    monkeypatch.setattr("pipefunc.map._ragged.requires", lambda *_a, **_kw: None)
+    monkeypatch.setattr("pipefunc.map._ragged.importlib.import_module", lambda _name: fake_ak)
+    ak_val = resp.to_awkward()
+    assert ak_val == ("fake_ak", resp.to_list())
+    assert captured == [resp.to_list()]
+
+
+def test_fix9_reserved_savez_output_names(tmp_path: Path) -> None:
+    @pipefunc(output_name="file", mapspec="x[i] -> file[i, j*]")
+    def make_file(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="allow_pickle", mapspec="x[i] -> allow_pickle[i, j*]")
+    def make_allow_pickle(x: int) -> list[int]:
+        return [x * 10] * x
+
+    pipeline = Pipeline([make_file, make_allow_pickle])
+    res = pipeline.map(
+        {"x": [1, 3]},
+        run_folder=tmp_path,
+        storage="file_array",
+        parallel=False,
+    )
+    assert res["file"].output.to_list() == [[0], [0, 1, 2]]
+    assert res["allow_pickle"].output.to_list() == [[10], [30, 30, 30]]
+
+    loaded_file, loaded_ap = load_outputs("file", "allow_pickle", run_folder=tmp_path)
+    assert loaded_file.to_list() == [[0], [0, 1, 2]]
+    assert loaded_ap.to_list() == [[10], [30, 30, 30]]
+
+    res_resume = pipeline.map(
+        {"x": [1, 3]},
+        run_folder=tmp_path,
+        storage="file_array",
+        resume=True,
+        parallel=False,
+    )
+    assert res_resume["file"].output.to_list() == [[0], [0, 1, 2]]
+    assert res_resume["allow_pickle"].output.to_list() == [[10], [30, 30, 30]]
+
+
+def test_fix10_cached_generator_rejected_and_cached_list_reusable() -> None:
+    @pipefunc(output_name="gen_out", mapspec="x[i] -> gen_out[i, j*]", cache=True)
+    def gen_prod(x: int) -> Any:
+        return (v for v in range(x))
+
+    p_gen = Pipeline([gen_prod], cache_type="simple")
+    with pytest.raises(TypeError, match="reusable sequence"):
+        p_gen.map({"x": [2, 2]}, parallel=False, storage="dict")
+
+    calls: list[int] = []
+
+    @pipefunc(output_name="list_out", mapspec="x[i] -> list_out[i, j*]", cache=True)
+    def list_prod(x: int) -> list[int]:
+        calls.append(x)
+        return [x, x + 1]
+
+    p_list = Pipeline([list_prod], cache_type="simple")
+    res = p_list.map({"x": [2, 2, 3, 2]}, parallel=False, storage="dict")
+    assert calls == [2, 3]
+    assert res["list_out"].output.to_list() == [[2, 3], [2, 3], [3, 4], [2, 3]]
+
+
+def test_arch2_ragged_layout_pickle_stays_tiny_after_parent_indices() -> None:
+    import cloudpickle
+
+    layout = RaggedLayout.from_lengths(("i",), (20,), "j", [100_000] * 20)
+    assert layout.total == 2_000_000
+    size_before = len(cloudpickle.dumps(layout))
+    # Populate the 16 MB cached parent_indices array
+    parent_indices = layout.parent_indices
+    assert len(parent_indices) == 2_000_000
+    dumped = cloudpickle.dumps(layout)
+    size_after = len(dumped)
+    assert size_before < 4096
+    assert size_after < 4096
+    reloaded = cloudpickle.loads(dumped)
+    assert reloaded == layout
+    assert reloaded.flat_parent_for_flat(1_999_999) == 19
+    assert len(reloaded.parent_indices) == 2_000_000

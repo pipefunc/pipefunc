@@ -17,7 +17,9 @@ import numpy.typing as npt
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
+    from ._ragged import RaggedArray
     from ._types import ShapeDict, ShapeTuple
 
 
@@ -396,10 +398,15 @@ class MapSpec:
 
     def add_axes(self, *axis: str | None) -> MapSpec:
         """Return a new MapSpec with additional axes."""
-        return MapSpec(
-            tuple(x.add_axes(*axis) for x in self.inputs),
-            tuple(x.add_axes(*axis) for x in self.outputs),
-        )
+        inputs = tuple(x.add_axes(*axis) for x in self.inputs)
+        if self.is_ragged_producer:
+            outputs = tuple(
+                _insert_axes_before_ragged(o, axis) if o.has_ragged else o.add_axes(*axis)
+                for o in self.outputs
+            )
+        else:
+            outputs = tuple(x.add_axes(*axis) for x in self.outputs)
+        return MapSpec(inputs, outputs)
 
     def rename(self, renames: dict[str, str]) -> MapSpec:
         """Return a new renamed MapSpec if any of the names are in 'renames'."""
@@ -444,6 +451,17 @@ def _shape_to_key(shape: tuple[int, ...], linear_index: int) -> tuple[int, ...]:
     )
 
 
+def _insert_axes_before_ragged(spec: ArraySpec, axis: tuple[str | None, ...]) -> ArraySpec:
+    if any(ax in spec.axes for ax in axis if ax is not None):
+        msg = f"Duplicate axes are not allowed: {axis}"
+        raise ValueError(msg)
+    r = spec.ragged_axis
+    assert r is not None
+    r_pos = spec.axes.index(r)
+    new_axes = (*spec.axes[:r_pos], *axis, *spec.axes[r_pos:])
+    return ArraySpec(spec.name, new_axes, spec.ragged_axes)
+
+
 def _validate_ragged_consumer_mapspec(
     mapspec: MapSpec,
     r: str,
@@ -455,18 +473,26 @@ def _validate_ragged_consumer_mapspec(
                 f"Axis '{r}' is ragged in `{mapspec}` and must be indexed as '{r}*' on input `{x}`."
             )
             raise ValueError(msg)
-        if r in x.ragged_axes and not any(ax is not None and ax != r for ax in x.axes):
-            msg = (
-                f"Column slicing across ragged axis '{r}*' or missing parent axis"
-                f" is not supported in `{x}`."
-            )
-            raise ValueError(msg)
+        if r in x.ragged_axes:
+            r_pos = x.axes.index(r)
+            if r_pos == 0:
+                msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{x}` of `{mapspec}`."
+                raise ValueError(msg)
+            if not any(ax is not None for ax in x.axes[:r_pos]):
+                msg = (
+                    f"Column slicing across ragged axis '{r}*' or missing parent axis"
+                    f" before '{r}*' is not supported in `{x}`."
+                )
+                raise ValueError(msg)
     for o in mapspec.outputs:
         if r not in o.ragged_axes:
             msg = (
                 f"Ragged input axis '{r}*' must also be marked ragged ('{r}*')"
                 f" on output `{o}` in `{mapspec}`."
             )
+            raise ValueError(msg)
+        if o.indices.index(r) == 0:
+            msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{o}` of `{mapspec}`."
             raise ValueError(msg)
     first_out = mapspec.outputs[0]
     if not all(
@@ -506,7 +532,15 @@ def _validate_ragged_producer_mapspec(
             f" {sorted(extra_internal)}."
         )
         raise ValueError(msg)
-    parent_axes = tuple(ax for ax in primary.indices if ax != r)
+    r_pos = primary.indices.index(r)
+    if r_pos != len(primary.indices) - 1:
+        after_r = primary.indices[r_pos + 1 :]
+        msg = (
+            f"Parent axis(es) {after_r} cannot appear after ragged axis '{r}*'"
+            f" in `{primary}` of `{mapspec}`."
+        )
+        raise ValueError(msg)
+    parent_axes = primary.indices[:r_pos]
     if not parent_axes:
         msg = f"Ragged producer `{mapspec}` requires at least one regular parent axis."
         raise ValueError(msg)
@@ -841,10 +875,103 @@ def _collect_ragged_producer_meta(
             )
 
 
+def _infer_runtime_root_logical_axes(
+    name: str,
+    ra: RaggedArray,
+    specs: Sequence[ArraySpec],
+    ra_r_pos: int,
+) -> tuple[str, ...]:
+    pos_names: dict[int, str] = {}
+    for spec in specs:
+        if len(spec.axes) != ra.ndim:
+            msg = (
+                f"Ragged input '{name}' has rank {ra.ndim}, but `{spec}` expects rank"
+                f" {len(spec.axes)}."
+            )
+            raise ValueError(msg)
+        if spec.has_ragged:
+            assert spec.ragged_axis is not None
+            spec_r_pos = spec.axes.index(spec.ragged_axis)
+            if spec_r_pos != ra_r_pos:
+                msg = (
+                    f"Ragged input '{name}' has ragged axis at dimension {ra_r_pos},"
+                    f" but `{spec}` marks dimension {spec_r_pos} as ragged."
+                )
+                raise ValueError(msg)
+        pos_names.update({idx: ax for idx, ax in enumerate(spec.axes) if ax is not None})
+    used = set(pos_names.values())
+    logical_list: list[str] = []
+    for idx in range(ra.ndim):
+        if idx in pos_names:
+            logical_list.append(pos_names[idx])
+            continue
+        candidate = ra.logical_axes[idx]
+        if candidate in used:
+            candidate = f"__ragged_axis_{idx}"
+            while candidate in used:
+                candidate = f"_{candidate}"
+        used.add(candidate)
+        logical_list.append(candidate)
+    return tuple(logical_list)
+
+
+def _collect_runtime_root_ragged_meta(
+    mapspecs: Sequence[MapSpec],
+    root_ragged_inputs: Mapping[str, RaggedArray],
+    produced_names: AbstractSet[str],
+    meta: dict[str, RaggedArrayMeta],
+) -> None:
+    for name, ra in root_ragged_inputs.items():
+        if name in produced_names or name in meta:
+            continue
+        specs = [s for ms in mapspecs for s in ms.inputs if s.name == name]
+        if not specs:
+            meta[name] = RaggedArrayMeta(
+                name=name,
+                parent_axes=ra.parent_axes,
+                ragged_axis=ra.ragged_axis,
+                extra_external_axes=ra.extra_axes,
+                internal_axes=(),
+                logical_axes=ra.logical_axes,
+            )
+            continue
+        ra_r_pos = ra.logical_axes.index(ra.ragged_axis)
+        ra_parent_pos = tuple(ra.logical_axes.index(ax) for ax in ra.parent_axes)
+        ra_extra_pos = tuple(ra.logical_axes.index(ax) for ax in ra.extra_axes)
+        logical = _infer_runtime_root_logical_axes(name, ra, specs, ra_r_pos)
+        meta[name] = RaggedArrayMeta(
+            name=name,
+            parent_axes=tuple(logical[p] for p in ra_parent_pos),
+            ragged_axis=logical[ra_r_pos],
+            extra_external_axes=tuple(logical[p] for p in ra_extra_pos),
+            internal_axes=(),
+            logical_axes=logical,
+        )
+
+
+def _logical_axes_for_spec(
+    spec: ArraySpec,
+    all_axes: dict[str, dict[int, str]],
+) -> tuple[str, ...]:
+    named = all_axes.get(spec.name, {})
+    used = set(named.values())
+    out: list[str] = []
+    for pos in range(len(spec.axes)):
+        if pos in named:
+            out.append(named[pos])
+        else:
+            candidate = f"__unnamed_{pos}"
+            while candidate in used:
+                candidate = f"_{candidate}"
+            used.add(candidate)
+            out.append(candidate)
+    return tuple(out)
+
+
 def _collect_root_ragged_meta(
     mapspecs: Sequence[MapSpec],
-    all_axes: dict[str, tuple[str, ...]],
-    produced_names: set[str],
+    all_axes: dict[str, dict[int, str]],
+    produced_names: AbstractSet[str],
     meta: dict[str, RaggedArrayMeta],
 ) -> None:
     for ms in mapspecs:
@@ -854,16 +981,17 @@ def _collect_root_ragged_meta(
             r = spec.ragged_axis
             assert r is not None
             r_pos = spec.axes.index(r)
+            if r_pos == 0:
+                msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{spec}`."
+                raise ValueError(msg)
             if any(spec.axes[k] is None for k in range(r_pos)):
                 msg = f"Column slicing across ragged axis '{r}*' is not supported in `{spec}`."
                 raise ValueError(msg)
-            logical = all_axes.get(spec.name, spec.indices)
             parent_axes = tuple(ax for ax in spec.axes[:r_pos] if ax is not None)
-            if not parent_axes:
-                parent_axes = tuple(ax for ax in spec.axes if ax is not None and ax != r)
             if not parent_axes:
                 msg = f"Ragged input `{spec}` requires at least one regular parent axis."
                 raise ValueError(msg)
+            logical = _logical_axes_for_spec(spec, all_axes)
             extra_axes = tuple(ax for ax in logical if ax not in parent_axes and ax != r)
             meta[spec.name] = RaggedArrayMeta(
                 name=spec.name,
@@ -898,9 +1026,25 @@ def _propagate_ragged_consumer_meta(
                     raise ValueError(msg)
             r = ms.ragged_axis
             assert r is not None
+            for s in ragged_inputs:
+                in_m = meta[s.name]
+                for p_ax in in_m.parent_axes:
+                    if s.axes[in_m.logical_axes.index(p_ax)] is None:
+                        msg = f"Column slicing across ragged axis '{r}*' is not supported in `{s}`."
+                        raise ValueError(msg)
             for o in ms.outputs:
                 if o.name in meta:
                     continue
+                r_pos = o.indices.index(r)
+                after_r = tuple(
+                    p for p in parent_axes if p in o.indices and o.indices.index(p) > r_pos
+                )
+                if after_r:
+                    msg = (
+                        f"Parent axis(es) {after_r} cannot appear after ragged axis '{r}*'"
+                        f" in `{o}` of `{ms}`."
+                    )
+                    raise ValueError(msg)
                 external_axes = tuple(ax for ax in o.indices if ax in ms.input_indices)
                 internal_axes = tuple(ax for ax in o.indices if ax not in ms.input_indices)
                 extra_external = tuple(
@@ -917,39 +1061,67 @@ def _propagate_ragged_consumer_meta(
                 changed = True
 
 
-def _named_axes_by_array(mapspecs: Sequence[MapSpec]) -> dict[str, tuple[str, ...]]:
+def _named_axes_by_position(mapspecs: Sequence[MapSpec]) -> dict[str, dict[int, str]]:
     axes: dict[str, dict[int, str]] = defaultdict(dict)
     for mapspec in mapspecs:
         for arrayspec in itertools.chain(mapspec.inputs, mapspec.outputs):
             for i, axis in enumerate(arrayspec.axes):
                 if axis is not None:
                     axes[arrayspec.name][i] = axis
-    return {name: tuple(dct[i] for i in sorted(dct)) for name, dct in axes.items()}
+    return axes
 
 
 def analyze_ragged_mapspecs(
     mapspecs: Sequence[MapSpec],
     internal_shapes: Mapping[str, Any] | None = None,
+    *,
+    produced_names: AbstractSet[str] | None = None,
+    root_ragged_inputs: Mapping[str, RaggedArray] | None = None,
 ) -> dict[str, RaggedArrayMeta]:
     """Validate ragged MapSpecs across a pipeline and return static metadata per ragged array."""
-    if not any(ms.has_ragged for ms in mapspecs):
+    if not any(ms.has_ragged for ms in mapspecs) and not root_ragged_inputs:
         return {}
 
-    all_axes = _named_axes_by_array(mapspecs)
-    produced_names = {o.name for ms in mapspecs for o in ms.outputs}
+    all_axes = _named_axes_by_position(mapspecs)
+    all_produced: set[str] = {o.name for ms in mapspecs for o in ms.outputs}
+    if produced_names is not None:
+        all_produced.update(produced_names)
     meta: dict[str, RaggedArrayMeta] = {}
     _collect_ragged_producer_meta(mapspecs, internal_shapes, meta)
-    _collect_root_ragged_meta(mapspecs, all_axes, produced_names, meta)
+    if root_ragged_inputs:
+        _collect_runtime_root_ragged_meta(mapspecs, root_ragged_inputs, all_produced, meta)
+    _collect_root_ragged_meta(mapspecs, all_axes, all_produced, meta)
     _propagate_ragged_consumer_meta(mapspecs, meta)
-    _validate_ragged_usage_consistency(mapspecs, meta)
+    _validate_ragged_usage_consistency(mapspecs, meta, all_produced)
     return meta
 
 
 def _validate_ragged_usage_consistency(
     mapspecs: Sequence[MapSpec],
     meta: dict[str, RaggedArrayMeta],
+    produced_names: AbstractSet[str],
 ) -> None:
     for ms in mapspecs:
+        for spec in ms.inputs:
+            if spec.has_ragged and spec.name in produced_names:
+                assert spec.ragged_axis is not None
+                if spec.name not in meta:
+                    msg = (
+                        f"Input `{spec}` in `{ms}` indexes axis '{spec.ragged_axis}*' as ragged,"
+                        f" but '{spec.name}' is produced as a regular array."
+                        " Declare the ragged axis with '*' on its producer output."
+                    )
+                    raise ValueError(msg)
+                m = meta[spec.name]
+                spec_r_pos = spec.axes.index(spec.ragged_axis)
+                meta_r_pos = m.logical_axes.index(m.ragged_axis)
+                if spec_r_pos != meta_r_pos:
+                    msg = (
+                        f"Input `{spec}` in `{ms}` marks axis '{spec.ragged_axis}*' at"
+                        f" dimension {spec_r_pos}, but '{spec.name}' is ragged along"
+                        f" '{m.ragged_axis}' at dimension {meta_r_pos}."
+                    )
+                    raise ValueError(msg)
         for spec in (*ms.inputs, *ms.outputs):
             if spec.name not in meta:
                 continue

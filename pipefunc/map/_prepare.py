@@ -12,7 +12,7 @@ from ._mapspec import analyze_ragged_mapspecs, validate_consistent_axes
 from ._progress import init_tracker
 from ._result import ResultDict
 from ._run_info import RunInfo
-from ._shapes import normalize_ragged_inputs
+from ._shapes import extract_root_ragged_inputs, has_ragged_activity, normalize_ragged_inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -224,6 +224,29 @@ def _validate_complete_inputs(pipeline: Pipeline, inputs: dict[str, Any]) -> Non
         raise ValueError(msg)
 
 
+def _validate_fixed_ragged_axes(
+    fixed_indices: dict[str, int | slice],
+    inputs: dict[str, Any],
+    pipeline: Pipeline,
+) -> dict[str, Any]:
+    mapspecs = pipeline.mapspecs(ordered=False)
+    if not has_ragged_activity(mapspecs, inputs, pipeline.defaults):
+        return {}
+    root_args = set(pipeline.topological_generations.root_args)
+    root_ragged = extract_root_ragged_inputs(root_args, inputs, pipeline.defaults)
+    ragged_meta = analyze_ragged_mapspecs(
+        mapspecs,
+        produced_names=pipeline.all_output_names,
+        root_ragged_inputs=root_ragged,
+    )
+    ragged_axes = {m.ragged_axis for m in ragged_meta.values()}
+    if fixed_ragged := ragged_axes & set(fixed_indices):
+        fixed_str = ", ".join(sorted(fixed_ragged))
+        msg = f"Cannot fix ragged axis `{fixed_str}` in `fixed_indices`."
+        raise ValueError(msg)
+    return ragged_meta
+
+
 def _validate_fixed_indices(
     fixed_indices: dict[str, int | slice] | None,
     inputs: dict[str, Any],
@@ -231,12 +254,7 @@ def _validate_fixed_indices(
 ) -> None:
     if fixed_indices is None:
         return
-    ragged_meta = analyze_ragged_mapspecs(pipeline.mapspecs(ordered=False))
-    ragged_axes = {m.ragged_axis for m in ragged_meta.values()}
-    if fixed_ragged := ragged_axes & set(fixed_indices):
-        fixed_str = ", ".join(sorted(fixed_ragged))
-        msg = f"Cannot fix ragged axis `{fixed_str}` in `fixed_indices`."
-        raise ValueError(msg)
+    ragged_meta = _validate_fixed_ragged_axes(fixed_indices, inputs, pipeline)
     extra = set(fixed_indices)
     axes = pipeline.mapspec_axes
     for parameter, axes_ in axes.items():
@@ -244,7 +262,8 @@ def _validate_fixed_indices(
             if axis in fixed_indices:
                 extra.discard(axis)
         if parameter in inputs:
-            key = tuple(fixed_indices.get(axis, slice(None)) for axis in axes_)
+            param_axes = ragged_meta[parameter].logical_axes if parameter in ragged_meta else axes_
+            key = tuple(fixed_indices.get(axis, slice(None)) for axis in param_axes)
             if len(key) == 1:
                 key = key[0]  # type: ignore[assignment]
             try:
