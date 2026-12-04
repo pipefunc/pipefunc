@@ -272,6 +272,8 @@ class ZarrFileArray(StorageBase):
 
     def has_index(self, index: int) -> bool:
         """Return whether the given linear index exists."""
+        if not self.full_shape_is_resolved():
+            return False
         np_index = np.unravel_index(index, self.resolved_shape)
         return not self._mask[np_index]
 
@@ -346,6 +348,8 @@ class ZarrFileArray(StorageBase):
 
     def mask_linear(self) -> list[bool]:
         """Return a list of booleans indicating which elements are missing."""
+        if not self.full_shape_is_resolved():
+            return [True] * prod(self.resolved_shape)
         return list(self._mask[:].flat)
 
     def dump(self, key: tuple[int | slice, ...], value: Any) -> None:

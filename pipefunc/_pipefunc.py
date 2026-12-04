@@ -254,6 +254,16 @@ class PipeFunc(Generic[P, R]):
         self.print_error = print_error
         self.cache = cache
         self.mapspec = _maybe_mapspec(mapspec)
+        if (
+            self.mapspec is not None
+            and self.mapspec.is_ragged_producer
+            and internal_shape is not None
+        ):
+            msg = (
+                f"`internal_shape` cannot be specified for ragged producer `{self.mapspec}`."
+                " Ragged row lengths are determined dynamically from producer outputs."
+            )
+            raise ValueError(msg)
         self.internal_shape: int | Literal["?"] | ShapeTuple | None = internal_shape
         self.post_execution_hook = post_execution_hook
         self._output_picker: Callable[[Any, str], Any] | None = output_picker

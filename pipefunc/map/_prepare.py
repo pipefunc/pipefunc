@@ -8,10 +8,11 @@ from pipefunc._pipeline._pydantic import maybe_pydantic_model_to_dict
 from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_in_ipynb
 
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
-from ._mapspec import validate_consistent_axes
+from ._mapspec import analyze_ragged_mapspecs, validate_consistent_axes
 from ._progress import init_tracker
 from ._result import ResultDict
 from ._run_info import RunInfo
+from ._shapes import normalize_ragged_inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -76,6 +77,7 @@ def prepare_run(
     validate_slurm_executor(executor, in_async)
     _validate_complete_inputs(pipeline, inputs)
     validate_consistent_axes(pipeline.mapspecs(ordered=False))
+    inputs, _ = normalize_ragged_inputs(pipeline, inputs)
     _validate_fixed_indices(fixed_indices, inputs, pipeline)
     chunksizes = _expand_output_name_in_chunksizes(pipeline, chunksizes)
     run_info = RunInfo.create(
@@ -90,7 +92,7 @@ def prepare_run(
         resume=resume,
         resume_validation=resume_validation,
     )
-    outputs = ResultDict(_inputs_=inputs, _pipeline_=pipeline)
+    outputs = ResultDict(_inputs_=run_info.inputs, _pipeline_=pipeline)
     store = run_info.init_store()
     progress = _create_progress_tracker(
         store=store,
@@ -229,6 +231,12 @@ def _validate_fixed_indices(
 ) -> None:
     if fixed_indices is None:
         return
+    ragged_meta = analyze_ragged_mapspecs(pipeline.mapspecs(ordered=False))
+    ragged_axes = {m.ragged_axis for m in ragged_meta.values()}
+    if fixed_ragged := ragged_axes & set(fixed_indices):
+        fixed_str = ", ".join(sorted(fixed_ragged))
+        msg = f"Cannot fix ragged axis `{fixed_str}` in `fixed_indices`."
+        raise ValueError(msg)
     extra = set(fixed_indices)
     axes = pipeline.mapspec_axes
     for parameter, axes_ in axes.items():

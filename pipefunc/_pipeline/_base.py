@@ -39,6 +39,7 @@ from pipefunc.exceptions import ErrorSnapshot, UnusedParametersError
 from pipefunc.lazy import _LazyFunction, task_graph
 from pipefunc.map._mapspec import (
     MapSpec,
+    analyze_ragged_mapspecs,
     mapspec_axes,
     mapspec_dimensions,
     validate_consistent_axes,
@@ -1661,8 +1662,19 @@ class Pipeline:
                     f" in the MapSpec: `{f.output_name}` != `{f.mapspec.output_names}`."
                 )
                 raise ValueError(msg)
-        validate_consistent_axes(self.mapspecs(ordered=False))
+        mapspecs = self.mapspecs(ordered=False)
+        validate_consistent_axes(mapspecs)
+        internal_shapes = {
+            name: f.internal_shape
+            for f in self.functions
+            if f.internal_shape is not None
+            for name in at_least_tuple(f.output_name)
+        }
+        analyze_ragged_mapspecs(mapspecs, internal_shapes)
         self._autogen_mapspec_axes()
+        # Re-validate after autogeneration in case generated mapspecs interact with ragged arrays
+        if any(ms.has_ragged for ms in self.mapspecs(ordered=False)):
+            analyze_ragged_mapspecs(self.mapspecs(ordered=False), internal_shapes)
 
     @functools.cached_property
     def unique_leaf_node(self) -> PipeFunc:

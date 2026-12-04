@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+import numpy as np
+
 from pipefunc._utils import (
     at_least_tuple,
     load,
@@ -11,6 +13,7 @@ from pipefunc._utils import (
 )
 from pipefunc.helpers import FileValue
 
+from ._ragged import RaggedArray, _RaggedStoredArray
 from ._result import DirectValue
 from ._run_info import RunInfo
 from ._storage_array._base import StorageBase
@@ -45,8 +48,19 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
     """
     run_info = RunInfo.load(run_folder)
     store = run_info.init_store()
-    outputs = [_load_from_store(output_name, store).value for output_name in output_names]
-    outputs = [maybe_load_data(o) for o in outputs]
+    outputs = []
+    for output_name in output_names:
+        val = maybe_load_data(_load_from_store(output_name, store).value)
+        if output_name in run_info.ragged_layouts and isinstance(val, np.ndarray):
+            layout = run_info.ragged_layouts[output_name]
+            meta = run_info.ragged_meta.get(output_name)
+            val = RaggedArray(
+                val,
+                layout,
+                logical_axes=meta.logical_axes if meta is not None else None,
+                extra_axes=meta.extra_axes if meta is not None else None,
+            )
+        outputs.append(val)
     return outputs[0] if len(output_names) == 1 else outputs
 
 
@@ -151,7 +165,14 @@ def load_dataframe(
 
 
 def maybe_load_data(x: Any) -> Any:
-    """Load data if it is a `FileValue` or `StorageBase`."""
+    """Load data if it is a `FileValue`, `StorageBase`, or `_RaggedStoredArray`."""
+    if isinstance(x, _RaggedStoredArray):
+        return RaggedArray.from_storage(
+            x.storage,
+            x.layout,
+            logical_axes=x.logical_axes,
+            extra_axes=x.extra_axes,
+        )
     if isinstance(x, StorageBase):
         return x.to_array()
     if isinstance(x, FileValue):

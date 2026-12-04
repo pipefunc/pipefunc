@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import copy
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args, get_origin
 
 import numpy as np
 
 from pipefunc._utils import pandas_to_polars, requires
 
+from ._ragged import RaggedArray
 from ._storage_array._base import StorageBase
 
 if TYPE_CHECKING:
@@ -92,17 +94,18 @@ class ResultDict(dict[str, Result]):
             raise ValueError(msg)
         result = self.copy() if not inplace else self  # shallow copy
         for output_name, annotation in self._pipeline.output_annotations.items():
-            if output_name not in self._pipeline.mapspec_names:
-                continue  # not an array
-            if _is_np_subdtype(annotation):
+            if output_name not in self._pipeline.mapspec_names or output_name not in result:
+                continue  # not an array or not present
+            target_dtype = _target_cast_dtype(annotation, result[output_name].output)
+            if target_dtype is not None:
                 if not inplace:  # avoid modifying the original if inplace=False
                     result[output_name] = copy.deepcopy(result[output_name])
 
                 try:
-                    casted_array = result[output_name].output.astype(annotation)
+                    casted_array = result[output_name].output.astype(target_dtype)
                 except (TypeError, ValueError) as e:
                     warnings.warn(
-                        f"Could not cast output '{output_name}' to {annotation}"
+                        f"Could not cast output '{output_name}' to {target_dtype}"
                         f" due to error: {e}. Likely due to an incorrect type annotation."
                         " Leaving as original dtype.",
                         UserWarning,
@@ -189,6 +192,22 @@ class ResultDict(dict[str, Result]):
             return pandas_to_polars(df)
         msg = f"Unknown backend '{backend}'. Expected 'pandas' or 'polars'."  # pragma: no cover
         raise ValueError(msg)  # pragma: no cover
+
+
+def _target_cast_dtype(annotation: Any, output: Any) -> Any | None:
+    if _is_np_subdtype(annotation):
+        return annotation
+    if isinstance(output, RaggedArray):
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        if (
+            isinstance(origin, type)
+            and issubclass(origin, (list, tuple, Sequence))
+            and args
+            and _is_np_subdtype(args[0])
+        ):
+            return args[0]
+    return None
 
 
 def _is_np_subdtype(annotation: Any) -> bool:

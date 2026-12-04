@@ -333,8 +333,16 @@ class _FunctionTracker:
 
         # Track futures for this function
         if isinstance(kwargs_task.task, _MapTask):
-            for chunk_task in kwargs_task.task.chunk_tasks:
-                fut = _ensure_future(chunk_task.value)
+            if kwargs_task.task.chunk_tasks:
+                for chunk_task in kwargs_task.task.chunk_tasks:
+                    fut = _ensure_future(chunk_task.value)
+                    self.future_to_func[fut] = func
+                    self.func_futures[func].add(fut)
+            else:
+                # Empty map (e.g. total == 0 or all indices already cached on resume):
+                # schedule a completed sentinel future so _process_task and downstream
+                # dependencies still run.
+                fut = _ensure_future(None)
                 self.future_to_func[fut] = func
                 self.func_futures[func].add(fut)
         else:

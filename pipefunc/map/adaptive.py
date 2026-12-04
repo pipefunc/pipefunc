@@ -249,6 +249,9 @@ def create_learners(
         ``split_independent_axes`` is ``False``, then the only key is ``None``.
 
     """
+    if any(ms.has_ragged for ms in pipeline.mapspecs(ordered=False)):
+        msg = "Ragged `MapSpec`s are not supported in `create_learners`."
+        raise NotImplementedError(msg)
     run_info = RunInfo.create(
         run_folder,
         pipeline,

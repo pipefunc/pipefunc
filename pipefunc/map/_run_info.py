@@ -5,7 +5,7 @@ import json
 import shutil
 import tempfile
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,18 +17,22 @@ from pipefunc._version import __version__
 from pipefunc.helpers import FileArray, FileValue
 
 from ._adaptive_scheduler_slurm_executor import is_slurm_executor
-from ._mapspec import MapSpec
+from ._mapspec import MapSpec, RaggedArrayMeta, analyze_ragged_mapspecs, mapspec_axes
+from ._ragged import RaggedLayout, load_ragged_offsets, save_ragged_offsets
 from ._result import DirectValue
 from ._shapes import (
+    _coerce_root_ragged_input,
     external_shape_from_mask,
     internal_shape_from_mask,
     map_shapes,
+    normalize_ragged_inputs,
     shape_and_mask_from_mapspec,
     shape_is_resolved,
 )
 from ._storage_array._base import StorageBase, get_storage_class
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from concurrent.futures import Executor
 
     from pipefunc import Pipeline
@@ -42,8 +46,8 @@ if TYPE_CHECKING:
 class RunInfo:
     """Information about a ``pipeline.map()`` run.
 
-    The data in this class is immutable, except for ``resolved_shapes`` which
-    is updated as new shapes are resolved.
+    The data in this class is immutable, except for ``resolved_shapes`` and
+    ``ragged_layouts`` which are updated as new shapes/layouts are resolved.
     """
 
     inputs: dict[str, Any]
@@ -58,6 +62,7 @@ class RunInfo:
     storage: str | dict[OUTPUT_TYPE, str]
     error_handling: Literal["raise", "continue"] = "raise"
     pipefunc_version: str = __version__
+    ragged_layouts: dict[str, RaggedLayout] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.run_folder is None:
@@ -87,15 +92,22 @@ class RunInfo:
         resume = _handle_cleanup_deprecation(cleanup, resume, warning=True)
         storage, run_folder = _resolve_storage_and_run_folder(run_folder, storage)
         internal_shapes = _construct_internal_shapes(internal_shapes, pipeline)
+        inputs, root_layouts = normalize_ragged_inputs(pipeline, inputs)
+        ragged_meta = analyze_ragged_mapspecs(pipeline.mapspecs(ordered=False), internal_shapes)
+        defaults = _normalize_ragged_defaults(pipeline, inputs, ragged_meta)
+        old_run_info: RunInfo | None = None
         if run_folder is not None:
             if not resume:
                 _cleanup_run_folder(run_folder)
             else:
-                _compare_to_previous_run_info(
+                old_run_info = _compare_to_previous_run_info(
                     pipeline,
                     run_folder,
                     inputs,
+                    defaults,
                     internal_shapes,
+                    root_layouts,
+                    ragged_meta,
                     resume_validation,
                     error_handling,
                 )
@@ -103,9 +115,18 @@ class RunInfo:
         _maybe_inputs_to_disk_for_slurm(pipeline, inputs, run_folder, executor)
         shapes, masks = map_shapes(pipeline, inputs, internal_shapes)
         resolved_shapes = shapes.copy()
+        ragged_layouts = dict(root_layouts)
+        if old_run_info is not None:
+            for name, layout in old_run_info.ragged_layouts.items():
+                ragged_layouts.setdefault(name, layout)
+            for shape_key, old_shape in old_run_info.resolved_shapes.items():
+                if shape_key in resolved_shapes and not shape_is_resolved(
+                    resolved_shapes[shape_key],
+                ):
+                    resolved_shapes[shape_key] = old_shape
         return cls(
             inputs=inputs,
-            defaults=pipeline.defaults,
+            defaults=defaults,
             all_output_names=pipeline.all_output_names,
             shapes=shapes,
             resolved_shapes=resolved_shapes,
@@ -115,6 +136,7 @@ class RunInfo:
             run_folder=run_folder,
             storage=storage,
             error_handling=error_handling,
+            ragged_layouts=ragged_layouts,
         )
 
     def storage_class(self, output_name: OUTPUT_TYPE) -> type[StorageBase]:
@@ -139,16 +161,17 @@ class RunInfo:
             # `mapspec.output_names` is always tuple, even for single output
             output_name: OUTPUT_TYPE = name_mapping[mapspec.output_names]
             if mapspec.inputs:
-                shape = self.resolved_shapes[output_name]
-                mask = self.shape_masks[output_name]
-                arrays = _init_arrays(
-                    output_name,
-                    shape,
-                    mask,
-                    self.storage_class(output_name),
-                    self.run_folder,
-                )
-                store.update(zip(mapspec.output_names, arrays))
+                storage_class = self.storage_class(output_name)
+                if mapspec.has_ragged and len(mapspec.output_names) > 1:
+                    for name in mapspec.output_names:
+                        shape = self.resolved_shapes.get(name, self.resolved_shapes[output_name])
+                        mask = self.shape_masks.get(name, self.shape_masks[output_name])
+                        store[name] = _init_array(name, shape, mask, storage_class, self.run_folder)
+                else:
+                    shape = self.resolved_shapes[output_name]
+                    mask = self.shape_masks[output_name]
+                    arrays = _init_arrays(output_name, shape, mask, storage_class, self.run_folder)
+                    store.update(zip(mapspec.output_names, arrays))
 
         # Set up paths or DirectValue for outputs not initialized as StorageBase
         for output_name in self.all_output_names:
@@ -178,15 +201,23 @@ class RunInfo:
     def mapspecs(self) -> list[MapSpec]:
         return [MapSpec.from_string(ms) for ms in self.mapspecs_as_strings]
 
+    @functools.cached_property
+    def ragged_meta(self) -> dict[str, RaggedArrayMeta]:
+        return analyze_ragged_mapspecs(self.mapspecs, self.internal_shapes)
+
     def dump(self) -> None:
         """Dump the RunInfo to a file."""
         if self.run_folder is None:
             return
         path = self.path(self.run_folder)
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = asdict(self)
-        del data["inputs"]  # Cannot serialize inputs
-        del data["defaults"]  # or defaults
+        if self.ragged_layouts:
+            save_ragged_offsets(self.ragged_layouts, _ragged_offsets_path(self.run_folder))
+        data: dict[str, Any] = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.name not in {"inputs", "defaults", "ragged_layouts"}
+        }
         # Here .relative_to to lstrip(run_folder) prefix for both input_paths and defaults_path
         # We used to *not* do this in versions <=0.86.0, see _legacy_fix
         data["input_paths"] = {
@@ -200,6 +231,9 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
+        data["ragged_layouts"] = {
+            name: layout.to_metadata() for name, layout in self.ragged_layouts.items()
+        }
         with path.open("w") as f:
             json.dump(data, f, indent=4)
 
@@ -221,6 +255,15 @@ class RunInfo:
                 k: tuple(v) if isinstance(v, list) else v
                 for k, v in data["internal_shapes"].items()
             }
+        raw_layouts = data.pop("ragged_layouts", {})
+        if raw_layouts:
+            offsets_map = load_ragged_offsets(_ragged_offsets_path(run_folder_abs))
+            data["ragged_layouts"] = {
+                name: RaggedLayout.from_metadata(meta, offsets_map[name])
+                for name, meta in raw_layouts.items()
+            }
+        else:
+            data["ragged_layouts"] = {}
         data["run_folder"] = run_folder_abs
         data["inputs"] = {k: load(v) for k, v in data.pop("input_paths").items()}
         data["defaults"] = load(run_folder_abs / data.pop("defaults_path"))
@@ -230,6 +273,32 @@ class RunInfo:
     def path(run_folder: str | Path) -> Path:
         return Path(run_folder) / "run_info.json"
 
+    def register_ragged_layout(
+        self,
+        names: Sequence[str],
+        layout: RaggedLayout,
+        store: dict[str, StoreType],
+        *,
+        full_shapes: Mapping[str, ShapeTuple] | None = None,
+        dump: bool = True,
+    ) -> None:
+        """Record a resolved ``RaggedLayout`` and propagate downstream ragged/regular shapes."""
+        has_updated = False
+        for name in names:
+            if self.ragged_layouts.get(name) != layout:
+                self.ragged_layouts[name] = layout
+                has_updated = True
+            if full_shapes is not None and name in full_shapes:
+                new_shape = full_shapes[name]
+                if self.resolved_shapes.get(name) != new_shape:
+                    self.resolved_shapes[name] = new_shape
+                    _update_shape_in_store(new_shape, self.shape_masks[name], store, name)
+                    has_updated = True
+        if self._propagate_ragged_shapes(store):
+            has_updated = True
+        if has_updated and dump:
+            self.dump()
+
     def resolve_downstream_shapes(
         self,
         output_name: str,
@@ -238,6 +307,9 @@ class RunInfo:
         shape: tuple[int, ...] | None = None,
     ) -> None:
         if output_name not in self.resolved_shapes:
+            return
+        if self.ragged_meta:
+            self._resolve_downstream_shapes_ragged(output_name, store, output=output, shape=shape)
             return
         if shape_is_resolved(self.resolved_shapes[output_name]):
             return
@@ -272,6 +344,231 @@ class RunInfo:
                     internal[name] = internal_shape_from_mask(new_shape, self.shape_masks[name])
         if has_updated:
             self.dump()
+
+    def _resolve_downstream_shapes_ragged(
+        self,
+        output_name: str,
+        store: dict[str, StoreType],
+        *,
+        output: Any | None = None,
+        shape: tuple[int, ...] | None = None,
+    ) -> None:
+        if output is not None:
+            assert shape is None
+            shape = np.shape(output)
+        has_updated = False
+        if shape is not None and self.resolved_shapes[output_name] != shape:
+            mask = self.shape_masks[output_name]
+            if len(shape) == len(mask):
+                self.resolved_shapes[output_name] = shape
+                _update_shape_in_store(shape, mask, store, output_name)
+                has_updated = True
+            else:
+                # Output may have extra trailing dimensions beyond internal_shape
+                new_int = internal_shape_from_mask(shape, mask)
+                old_ext = external_shape_from_mask(self.resolved_shapes[output_name], mask)
+                rebuilt = _reconstruct_shape(mask, old_ext, new_int)
+                if self.resolved_shapes[output_name] != rebuilt:
+                    self.resolved_shapes[output_name] = rebuilt
+                    _update_shape_in_store(rebuilt, mask, store, output_name)
+                    has_updated = True
+        if self._propagate_ragged_shapes(store):
+            has_updated = True
+        if has_updated:
+            self.dump()
+
+    def _collect_known_axis_sizes(self) -> tuple[dict[str, int], dict[str, int]]:
+        all_axes = mapspec_axes(self.mapspecs)
+        axis_sizes: dict[str, int] = {}
+        ragged_totals: dict[str, int] = {}
+
+        for name, layout in self.ragged_layouts.items():
+            ragged_totals[name] = layout.total
+            axis_sizes.update(zip(layout.parent_axes, layout.parent_shape))
+
+        for shape_key, sh in self.resolved_shapes.items():
+            if isinstance(shape_key, tuple):
+                continue
+            if shape_key in self.ragged_meta:
+                m = self.ragged_meta[shape_key]
+                if sh and isinstance(sh[0], int):
+                    ragged_totals.setdefault(shape_key, sh[0])
+                axis_sizes.update(
+                    (ax, size) for ax, size in zip(m.extra_axes, sh[1:]) if isinstance(size, int)
+                )
+            elif shape_key in all_axes:
+                axis_sizes.update(
+                    (ax, size) for ax, size in zip(all_axes[shape_key], sh) if isinstance(size, int)
+                )
+        return axis_sizes, ragged_totals
+
+    def _apply_propagated_shape(
+        self,
+        output_name: str,
+        new_shape: ShapeTuple,
+        store: dict[str, StoreType],
+    ) -> bool:
+        if new_shape == self.resolved_shapes[output_name]:
+            return False
+        self.resolved_shapes[output_name] = new_shape
+        _update_shape_in_store(new_shape, self.shape_masks[output_name], store, output_name)
+        return True
+
+    def _sync_primary_output_shape(self, output_key: OUTPUT_TYPE, primary: str) -> bool:
+        if self.resolved_shapes[output_key] == self.resolved_shapes[primary]:
+            return False
+        self.resolved_shapes[output_key] = self.resolved_shapes[primary]
+        return True
+
+    def _propagate_ragged_producer_shapes(
+        self,
+        ms: MapSpec,
+        output_key: OUTPUT_TYPE,
+        *,
+        axis_sizes: dict[str, int],
+        ragged_totals: dict[str, int],
+        store: dict[str, StoreType],
+    ) -> bool:
+        has_updated = False
+        for o in ms.outputs:
+            if o.has_ragged:
+                t_dim: int | Literal["?"] = _lookup_dim(ragged_totals, o.name)
+                new_shape: ShapeTuple = (t_dim,)
+            else:
+                new_shape = tuple(_lookup_dim(axis_sizes, ax) for ax in o.indices)
+            has_updated |= self._apply_propagated_shape(o.name, new_shape, store)
+        return has_updated | self._sync_primary_output_shape(output_key, ms._primary_output.name)
+
+    def _propagate_ragged_consumer_shapes(
+        self,
+        ms: MapSpec,
+        output_key: OUTPUT_TYPE,
+        *,
+        axis_sizes: dict[str, int],
+        ragged_totals: dict[str, int],
+        store: dict[str, StoreType],
+    ) -> bool:
+        has_updated = False
+        ragged_ins = [s.name for s in ms.inputs if s.has_ragged]
+        in_total = next((ragged_totals[n] for n in ragged_ins if n in ragged_totals), None)
+        for o in ms.outputs:
+            m = self.ragged_meta[o.name]
+            old_sh = self.resolved_shapes[o.name]
+            old_int = internal_shape_from_mask(old_sh, self.shape_masks[o.name])
+            fallback: int | Literal["?"] = in_total if in_total is not None else "?"
+            t_dim: int | Literal["?"] = ragged_totals.get(o.name, fallback)
+            ext_dims: tuple[int | Literal["?"], ...] = tuple(
+                _lookup_dim(axis_sizes, ax) for ax in m.extra_external_axes
+            )
+            int_dims: tuple[int | Literal["?"], ...] = tuple(
+                old_d if isinstance(old_d, int) else _lookup_dim(axis_sizes, ax)
+                for ax, old_d in zip(m.internal_axes, old_int)
+            )
+            axis_sizes.update(
+                (ax, d) for ax, d in zip(m.internal_axes, int_dims) if isinstance(d, int)
+            )
+            if isinstance(t_dim, int):
+                ragged_totals[o.name] = t_dim
+            new_shape: ShapeTuple = (t_dim, *ext_dims, *int_dims)
+            has_updated |= self._apply_propagated_shape(o.name, new_shape, store)
+        return has_updated | self._sync_primary_output_shape(output_key, ms.outputs[0].name)
+
+    def _propagate_regular_step_shapes(
+        self,
+        ms: MapSpec,
+        output_key: OUTPUT_TYPE,
+        *,
+        axis_sizes: dict[str, int],
+        store: dict[str, StoreType],
+    ) -> bool:
+        has_updated = False
+        for o in ms.outputs:
+            old_sh = self.resolved_shapes[o.name]
+            old_mask = self.shape_masks[o.name]
+            old_int = internal_shape_from_mask(old_sh, old_mask)
+            int_idx = 0
+            shape_list: list[int | Literal["?"]] = []
+            for ax, is_ext in zip(o.indices, old_mask):
+                if is_ext:
+                    shape_list.append(_lookup_dim(axis_sizes, ax))
+                else:
+                    old_d = old_int[int_idx]
+                    d: int | Literal["?"] = (
+                        old_d if isinstance(old_d, int) else _lookup_dim(axis_sizes, ax)
+                    )
+                    if isinstance(d, int):
+                        axis_sizes[ax] = d
+                    shape_list.append(d)
+                    int_idx += 1
+            has_updated |= self._apply_propagated_shape(o.name, tuple(shape_list), store)
+        return has_updated | self._sync_primary_output_shape(output_key, ms.outputs[0].name)
+
+    def _propagate_ragged_shapes(self, store: dict[str, StoreType]) -> bool:
+        axis_sizes, ragged_totals = self._collect_known_axis_sizes()
+        name_mapping = {at_least_tuple(k): k for k in self.shapes}
+        has_updated = False
+        for ms in self.mapspecs:
+            output_key = name_mapping[ms.output_names]
+            if ms.is_ragged_producer:
+                has_updated |= self._propagate_ragged_producer_shapes(
+                    ms,
+                    output_key,
+                    axis_sizes=axis_sizes,
+                    ragged_totals=ragged_totals,
+                    store=store,
+                )
+            elif ms.is_ragged_consumer:
+                has_updated |= self._propagate_ragged_consumer_shapes(
+                    ms,
+                    output_key,
+                    axis_sizes=axis_sizes,
+                    ragged_totals=ragged_totals,
+                    store=store,
+                )
+            else:
+                has_updated |= self._propagate_regular_step_shapes(
+                    ms,
+                    output_key,
+                    axis_sizes=axis_sizes,
+                    store=store,
+                )
+        return has_updated
+
+
+def _lookup_dim(sizes: dict[str, int], key: str) -> int | Literal["?"]:
+    return sizes.get(key, "?")
+
+
+def _reconstruct_shape(
+    mask: tuple[bool, ...],
+    external: ShapeTuple,
+    internal: ShapeTuple,
+) -> ShapeTuple:
+    ext_idx = 0
+    int_idx = 0
+    out: list[int | Literal["?"]] = []
+    for m in mask:
+        if m:
+            out.append(external[ext_idx])
+            ext_idx += 1
+        else:
+            out.append(internal[int_idx])
+            int_idx += 1
+    return tuple(out)
+
+
+def _normalize_ragged_defaults(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    ragged_meta: dict[str, RaggedArrayMeta],
+) -> dict[str, Any]:
+    if not ragged_meta:
+        return pipeline.defaults
+    defaults = dict(pipeline.defaults)
+    for p in pipeline.topological_generations.root_args:
+        if p in ragged_meta and p not in inputs and p in defaults:
+            defaults[p] = _coerce_root_ragged_input(defaults[p], ragged_meta[p])
+    return defaults
 
 
 def _handle_cleanup_deprecation(
@@ -316,6 +613,10 @@ def _legacy_fix(data: dict, run_folder: Path) -> None:
     ``run_info.json`` files omit it, so we inject the default value to keep
     ``RunInfo.load`` backward compatible.
 
+    Ragged layouts
+    --------------
+    Older ``run_info.json`` files omit ``ragged_layouts``, so we inject ``{}``.
+
     Parameters
     ----------
     data
@@ -329,6 +630,7 @@ def _legacy_fix(data: dict, run_folder: Path) -> None:
     # ``error_handling`` was introduced in v0.89.0; older run_info.json files lack it
     # which would otherwise cause RunInfo(**data) to raise.
     data.setdefault("error_handling", "raise")
+    data.setdefault("ragged_layouts", {})
 
     # Detect legacy: check if paths start with stored run_folder
     legacy_path = data["defaults_path"].startswith(stored_run_folder)
@@ -395,8 +697,16 @@ def _update_shape_in_store(
     storage = store.get(name)
     if isinstance(storage, StorageBase):
         external_shape = external_shape_from_mask(shape, mask)
+        internal_shape = internal_shape_from_mask(shape, mask)
         assert len(storage.shape) == len(external_shape)
         storage.shape = external_shape
+        if len(storage.internal_shape) == len(internal_shape):
+            storage.internal_shape = internal_shape
+        storage._is_resolved = False
+        for attr in ("resolved_shape", "resolved_internal_shape", "full_shape", "strides"):
+            storage.__dict__.pop(attr, None)
+        if storage.full_shape_is_resolved() and hasattr(storage, "_ensure_initialized"):
+            storage._ensure_initialized()
 
 
 def _requires_serialization(storage: str | dict[OUTPUT_TYPE, str]) -> bool:
@@ -480,16 +790,108 @@ def _validate_dict_equality(  # pragma: no cover
     return True
 
 
+def _validate_root_resume_layout(
+    name: str,
+    new_layout: RaggedLayout,
+    old_layouts: dict[str, RaggedLayout],
+) -> None:
+    if name not in old_layouts:
+        msg = f"Ragged layout for `{name}` missing from previous run, cannot use `resume=True`."
+        raise ValueError(msg)
+    old_layout = old_layouts[name]
+    if old_layout.parent_axes != new_layout.parent_axes:
+        msg = (
+            f"Ragged `parent_axes` for `{name}` do not match previous run"
+            f" ({new_layout.parent_axes} vs {old_layout.parent_axes}), cannot use `resume=True`."
+        )
+        raise ValueError(msg)
+    if old_layout.parent_shape != new_layout.parent_shape:
+        msg = (
+            f"Ragged `parent_shape` for `{name}` do not match previous run"
+            f" ({new_layout.parent_shape} vs {old_layout.parent_shape}), cannot use `resume=True`."
+        )
+        raise ValueError(msg)
+    if old_layout.ragged_axis != new_layout.ragged_axis:
+        msg = (
+            f"Ragged axis for `{name}` does not match previous run"
+            f" ({new_layout.ragged_axis!r} vs {old_layout.ragged_axis!r}), cannot use `resume=True`."
+        )
+        raise ValueError(msg)
+    if not np.array_equal(old_layout.offsets, new_layout.offsets):
+        msg = f"Ragged `offsets` for `{name}` do not match previous run, cannot use `resume=True`."
+        raise ValueError(msg)
+
+
+def _validate_persisted_resume_layout(
+    name: str,
+    old_layout: RaggedLayout,
+    ragged_meta: dict[str, RaggedArrayMeta],
+    known_axis_sizes: dict[str, int],
+) -> None:
+    if name not in ragged_meta:
+        msg = f"Unexpected ragged layout `{name}` in previous run, cannot use `resume=True`."
+        raise ValueError(msg)
+    meta = ragged_meta[name]
+    if old_layout.parent_axes != meta.parent_axes:
+        msg = (
+            f"Ragged `parent_axes` for `{name}` do not match previous run"
+            f" ({meta.parent_axes} vs {old_layout.parent_axes}), cannot use `resume=True`."
+        )
+        raise ValueError(msg)
+    if old_layout.ragged_axis != meta.ragged_axis:
+        msg = (
+            f"Ragged axis for `{name}` do not match previous run"
+            f" ({meta.ragged_axis!r} vs {old_layout.ragged_axis!r}), cannot use `resume=True`."
+        )
+        raise ValueError(msg)
+    for ax, old_dim in zip(old_layout.parent_axes, old_layout.parent_shape):
+        if ax in known_axis_sizes and known_axis_sizes[ax] != old_dim:
+            msg = (
+                f"Ragged `parent_shape` for `{name}` do not match previous run"
+                f" along axis `{ax}` ({known_axis_sizes[ax]} vs {old_dim}), cannot use `resume=True`."
+            )
+            raise ValueError(msg)
+
+
+def _validate_resume_ragged_layouts(
+    old: RunInfo,
+    root_layouts: dict[str, RaggedLayout],
+    ragged_meta: dict[str, RaggedArrayMeta],
+    shapes: dict[OUTPUT_TYPE, ShapeTuple],
+    all_axes: dict[str, tuple[str, ...]],
+) -> None:
+    for name, new_layout in root_layouts.items():
+        _validate_root_resume_layout(name, new_layout, old.ragged_layouts)
+
+    known_axis_sizes: dict[str, int] = {
+        ax: dim
+        for layout in root_layouts.values()
+        for ax, dim in zip(layout.parent_axes, layout.parent_shape)
+    }
+    for shape_key, sh in shapes.items():
+        if isinstance(shape_key, tuple) or shape_key in ragged_meta or shape_key not in all_axes:
+            continue
+        known_axis_sizes.update(
+            (ax, size) for ax, size in zip(all_axes[shape_key], sh) if isinstance(size, int)
+        )
+
+    for name, old_layout in old.ragged_layouts.items():
+        _validate_persisted_resume_layout(name, old_layout, ragged_meta, known_axis_sizes)
+
+
 def _compare_to_previous_run_info(
     pipeline: Pipeline,
     run_folder: Path,
     inputs: dict[str, Any],
+    defaults: dict[str, Any],
     internal_shapes: UserShapeDict | None = None,
+    root_layouts: dict[str, RaggedLayout] | None = None,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
     resume_validation: Literal["auto", "strict", "skip"] = "auto",
     error_handling: Literal["raise", "continue"] = "raise",
-) -> None:  # pragma: no cover
+) -> RunInfo | None:  # pragma: no cover
     if not RunInfo.path(run_folder).is_file():
-        return
+        return None
     try:
         old = RunInfo.load(run_folder)
     except Exception as e:  # noqa: BLE001
@@ -505,7 +907,7 @@ def _compare_to_previous_run_info(
         )
         raise ValueError(msg)
 
-    # Always validate shapes and mapspecs regardless of resume_validation mode
+    # Always validate shapes, mapspecs, and ragged layouts regardless of resume_validation mode
     if internal_shapes != old.internal_shapes:
         msg = "Internal shapes do not match previous run, cannot use `resume=True`."
         raise ValueError(msg)
@@ -516,17 +918,26 @@ def _compare_to_previous_run_info(
     if shapes != old.shapes:
         msg = "Shapes do not match previous run, cannot use `resume=True`."
         raise ValueError(msg)
+    if root_layouts or old.ragged_layouts:
+        _validate_resume_ragged_layouts(
+            old,
+            root_layouts or {},
+            ragged_meta or {},
+            shapes,
+            pipeline.mapspec_axes,
+        )
 
     # Skip input/default validation if requested
     if resume_validation == "skip":
-        return
+        return old
 
     # Validate inputs
     if not _validate_dict_equality("inputs", inputs, old.inputs, resume_validation, verbose=True):
-        return
+        return old
 
     # Validate defaults
-    _validate_dict_equality("defaults", pipeline.defaults, old.defaults, resume_validation)
+    _validate_dict_equality("defaults", defaults, old.defaults, resume_validation)
+    return old
 
 
 def _check_inputs(pipeline: Pipeline, inputs: dict[str, Any]) -> None:
@@ -561,6 +972,23 @@ def _defaults_path(run_folder: Path) -> Path:
     return run_folder / "defaults" / "defaults.cloudpickle"
 
 
+def _ragged_offsets_path(run_folder: Path) -> Path:
+    return run_folder / "ragged_offsets.npz"
+
+
+def _init_array(
+    output_name: str,
+    shape: ShapeTuple,
+    mask: tuple[bool, ...],
+    storage_class: type[StorageBase],
+    run_folder: Path | None,
+) -> StorageBase:
+    external_shape = external_shape_from_mask(shape, mask)
+    internal_shape = internal_shape_from_mask(shape, mask)
+    path = _maybe_array_path(output_name, run_folder)
+    return storage_class(path, external_shape, internal_shape, mask)
+
+
 def _init_arrays(
     output_name: OUTPUT_TYPE,
     shape: ShapeTuple,
@@ -571,7 +999,7 @@ def _init_arrays(
     external_shape = external_shape_from_mask(shape, mask)
     internal_shape = internal_shape_from_mask(shape, mask)
     output_names = at_least_tuple(output_name)
-    paths = [_maybe_array_path(output_name, run_folder) for output_name in output_names]  # type: ignore[misc]
+    paths = [_maybe_array_path(name, run_folder) for name in output_names]
     return [storage_class(path, external_shape, internal_shape, mask) for path in paths]
 
 

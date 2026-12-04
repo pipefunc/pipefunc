@@ -82,7 +82,12 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                     and not isinstance(output_type, Unresolvable)
                     and output_type is not NoAnnotation
                 ):
-                    output_type = Array[output_type]  # type: ignore[valid-type]
+                    if _is_whole_ragged_consumption(node, dep, parameter_name):
+                        from pipefunc.map._ragged import RaggedArray
+
+                        output_type = RaggedArray
+                    else:
+                        output_type = Array[output_type]  # type: ignore[valid-type]
                 if not is_type_compatible(output_type, input_type):
                     msg = (
                         f"Inconsistent type annotations for:"
@@ -149,3 +154,21 @@ def validate_unique_output_names(
             if name in at_least_tuple(other):
                 msg = f"The function with output name `{name!r}` already exists in the pipeline (`{func}`)."
                 raise ValueError(msg)
+
+
+def _is_whole_ragged_consumption(f_out: PipeFunc, f_in: PipeFunc, parameter_name: str) -> bool:
+    if f_out.mapspec is None:
+        return False
+    is_ragged_output = any(s.name == parameter_name and s.has_ragged for s in f_out.mapspec.outputs)
+    if not is_ragged_output:
+        return False
+    if f_in.mapspec is None or parameter_name not in f_in.mapspec.input_names:
+        return True
+    in_spec = next(s for s in f_in.mapspec.inputs if s.name == parameter_name)
+    out_spec = next(s for s in f_out.mapspec.outputs if s.name == parameter_name)
+    r_ax = out_spec.ragged_axis
+    assert r_ax is not None
+    # Slicing both the ragged axis and at least one parent axis yields a RaggedArray
+    return any(
+        spec_ax is None and out_ax != r_ax for spec_ax, out_ax in zip(in_spec.axes, out_spec.axes)
+    )

@@ -10,12 +10,14 @@ import itertools
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from ._types import ShapeDict, ShapeTuple
 
 
@@ -48,6 +50,7 @@ class ArraySpec:
 
     name: str
     axes: tuple[str | None, ...]
+    ragged_axes: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if "." in self.name:
@@ -65,15 +68,44 @@ class ArraySpec:
             if not (i is None or i.isidentifier()):
                 msg = f"Index name '{i}' is not a valid Python identifier."
                 raise ValueError(msg)
+        if self.ragged_axes:
+            if not isinstance(self.ragged_axes, frozenset):
+                object.__setattr__(self, "ragged_axes", frozenset(self.ragged_axes))
+            for ax in self.ragged_axes:
+                if ax not in self.axes:
+                    msg = f"Ragged axis '{ax}' is not present in axes {self.axes} of `{self.name}`."
+                    raise ValueError(msg)
+            if len(self.ragged_axes) > 1:
+                msg = (
+                    f"Only one ragged axis per array is supported in `{self}`,"
+                    f" got {sorted(self.ragged_axes)}."
+                )
+                raise ValueError(msg)
+            min_ragged_rank = 2
+            if len(self.axes) < min_ragged_rank:
+                msg = f"Ragged array `{self}` requires at least one regular parent axis."
+                raise ValueError(msg)
 
     def __str__(self) -> str:
-        indices = (":" if x is None else x for x in self.axes)
+        indices = (
+            ":" if x is None else (f"{x}*" if x in self.ragged_axes else x) for x in self.axes
+        )
         return f"{self.name}[{', '.join(indices)}]"
 
     @property
     def indices(self) -> tuple[str, ...]:
         """Return the names of the indices for this array spec."""
         return tuple(x for x in self.axes if x is not None)
+
+    @property
+    def has_ragged(self) -> bool:
+        """Whether this array spec contains a ragged axis."""
+        return bool(self.ragged_axes)
+
+    @property
+    def ragged_axis(self) -> str | None:
+        """Return the single ragged axis name, or ``None`` if regular."""
+        return next(iter(self.ragged_axes), None)
 
     @property
     def rank(self) -> int:
@@ -94,7 +126,7 @@ class ArraySpec:
         if any(ax in self.axes for ax in axis if ax is not None):
             msg = f"Duplicate axes are not allowed: {axis}"
             raise ValueError(msg)
-        return ArraySpec(self.name, self.axes + axis)
+        return ArraySpec(self.name, self.axes + axis, self.ragged_axes)
 
     def rename_axes(self, renames: dict[str, str]) -> ArraySpec:
         """Return a new ArraySpec with renamed axes.
@@ -117,7 +149,8 @@ class ArraySpec:
 
         """
         new_axes = tuple(renames.get(ax, ax) if ax is not None else ax for ax in self.axes)
-        return ArraySpec(self.name, new_axes)
+        new_ragged = frozenset(renames.get(ax, ax) for ax in self.ragged_axes)
+        return ArraySpec(self.name, new_axes, new_ragged)
 
 
 @dataclass(frozen=True)
@@ -136,20 +169,42 @@ class MapSpec:
     _is_generated: bool = False
 
     def __post_init__(self) -> None:
-        if any(x is None for x in self.outputs[0].axes):
+        if any(x is None for o in self.outputs for x in o.axes):
             msg = "Output array must have all axes indexed (no ':')."
             raise ValueError(msg)
 
-        if not all(x.indices == self.outputs[0].indices for x in self.outputs[1:]):
-            msg = "All output arrays must have identical indices."
+        input_ragged: frozenset[str] = frozenset().union(*(x.ragged_axes for x in self.inputs))
+        output_ragged: frozenset[str] = frozenset().union(*(x.ragged_axes for x in self.outputs))
+        all_ragged = input_ragged | output_ragged
+        if len(all_ragged) > 1:
+            msg = (
+                f"At most one distinct ragged axis is allowed per MapSpec,"
+                f" got {sorted(all_ragged)} in `{self}`."
+            )
             raise ValueError(msg)
 
-        output_indices = set(self.outputs[0].indices)
         input_indices: set[str] = {index for x in self.inputs for index in x.indices}
+        if not all_ragged:
+            if not all(x.indices == self.outputs[0].indices for x in self.outputs[1:]):
+                msg = "All output arrays must have identical indices."
+                raise ValueError(msg)
+            output_indices = set(self.outputs[0].indices)
+            if unused_indices := input_indices - output_indices:
+                msg = (
+                    f"Input arrays have indices that do not appear in the output: {unused_indices}"
+                )
+                raise ValueError(msg)
+            return
 
-        if unused_indices := input_indices - output_indices:
-            msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
-            raise ValueError(msg)
+        r = next(iter(all_ragged))
+        if r in input_ragged:
+            _validate_ragged_consumer_mapspec(self, r, input_indices)
+        else:
+            _validate_ragged_producer_mapspec(self, r, input_indices)
+
+    @property
+    def _primary_output(self) -> ArraySpec:
+        return next((o for o in self.outputs if o.ragged_axes), self.outputs[0])
 
     @property
     def input_names(self) -> tuple[str, ...]:
@@ -164,7 +219,56 @@ class MapSpec:
     @property
     def output_indices(self) -> tuple[str, ...]:
         """Return the index names of the output array."""
-        return self.outputs[0].indices  # All outputs have the same indices
+        return self._primary_output.indices
+
+    @property
+    def input_ragged_axes(self) -> frozenset[str]:
+        """Ragged axes present on any input array spec."""
+        return frozenset().union(*(x.ragged_axes for x in self.inputs))
+
+    @property
+    def output_ragged_axes(self) -> frozenset[str]:
+        """Ragged axes present on any output array spec."""
+        return frozenset().union(*(x.ragged_axes for x in self.outputs))
+
+    @property
+    def has_ragged(self) -> bool:
+        """Whether any input or output array spec has a ragged axis."""
+        return bool(self.input_ragged_axes or self.output_ragged_axes)
+
+    @property
+    def ragged_axis(self) -> str | None:
+        """Return the unique ragged axis in this MapSpec, or ``None``."""
+        all_ragged = self.input_ragged_axes | self.output_ragged_axes
+        return next(iter(all_ragged), None)
+
+    @property
+    def is_ragged_producer(self) -> bool:
+        """Whether this MapSpec introduces a new ragged axis on its output(s)."""
+        return bool(self.output_ragged_axes - self.input_ragged_axes)
+
+    @property
+    def is_ragged_consumer(self) -> bool:
+        """Whether this MapSpec maps element-wise over an input ragged axis."""
+        return bool(self.input_ragged_axes)
+
+    @property
+    def ragged_output_names(self) -> tuple[str, ...]:
+        """Names of outputs that have a ragged axis."""
+        return tuple(o.name for o in self.outputs if o.ragged_axes)
+
+    @property
+    def regular_output_names(self) -> tuple[str, ...]:
+        """Names of outputs that do not have a ragged axis."""
+        return tuple(o.name for o in self.outputs if not o.ragged_axes)
+
+    def output_spec(self, name: str) -> ArraySpec:
+        """Return the ``ArraySpec`` for a given output name."""
+        for o in self.outputs:
+            if o.name == name:
+                return o
+        msg = f"Output '{name}' not found in MapSpec `{self}`."
+        raise KeyError(msg)
 
     @functools.cached_property
     def external_indices(self) -> tuple[str, ...]:
@@ -303,7 +407,7 @@ class MapSpec:
             return self
 
         def _rename(spec: ArraySpec) -> ArraySpec:
-            return ArraySpec(renames.get(spec.name, spec.name), spec.axes)
+            return ArraySpec(renames.get(spec.name, spec.name), spec.axes, spec.ragged_axes)
 
         return MapSpec(tuple(map(_rename, self.inputs)), tuple(map(_rename, self.outputs)))
 
@@ -340,9 +444,113 @@ def _shape_to_key(shape: tuple[int, ...], linear_index: int) -> tuple[int, ...]:
     )
 
 
+def _validate_ragged_consumer_mapspec(
+    mapspec: MapSpec,
+    r: str,
+    input_indices: set[str],
+) -> None:
+    for x in mapspec.inputs:
+        if r in x.indices and r not in x.ragged_axes:
+            msg = (
+                f"Axis '{r}' is ragged in `{mapspec}` and must be indexed as '{r}*' on input `{x}`."
+            )
+            raise ValueError(msg)
+        if r in x.ragged_axes and not any(ax is not None and ax != r for ax in x.axes):
+            msg = (
+                f"Column slicing across ragged axis '{r}*' or missing parent axis"
+                f" is not supported in `{x}`."
+            )
+            raise ValueError(msg)
+    for o in mapspec.outputs:
+        if r not in o.ragged_axes:
+            msg = (
+                f"Ragged input axis '{r}*' must also be marked ragged ('{r}*')"
+                f" on output `{o}` in `{mapspec}`."
+            )
+            raise ValueError(msg)
+    first_out = mapspec.outputs[0]
+    if not all(
+        o.indices == first_out.indices and o.ragged_axes == first_out.ragged_axes
+        for o in mapspec.outputs[1:]
+    ):
+        msg = "All output arrays must have identical indices."
+        raise ValueError(msg)
+    if unused_indices := input_indices - set(first_out.indices):
+        msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
+        raise ValueError(msg)
+
+
+def _validate_ragged_producer_mapspec(
+    mapspec: MapSpec,
+    r: str,
+    input_indices: set[str],
+) -> None:
+    if r in input_indices:
+        msg = f"Ragged output axis '{r}*' cannot match regular input axis '{r}' in `{mapspec}`."
+        raise ValueError(msg)
+    if not input_indices:
+        msg = f"Ragged producer `{mapspec}` requires at least one regular parent axis."
+        raise ValueError(msg)
+    ragged_outs = [o for o in mapspec.outputs if o.ragged_axes]
+    regular_outs = [o for o in mapspec.outputs if not o.ragged_axes]
+    primary = ragged_outs[0]
+    if not all(
+        o.indices == primary.indices and o.ragged_axes == primary.ragged_axes
+        for o in ragged_outs[1:]
+    ):
+        msg = "All ragged output arrays must have identical indices."
+        raise ValueError(msg)
+    if extra_internal := set(primary.indices) - input_indices - {r}:
+        msg = (
+            f"Ragged producer `{mapspec}` cannot have extra internal axis(es)"
+            f" {sorted(extra_internal)}."
+        )
+        raise ValueError(msg)
+    parent_axes = tuple(ax for ax in primary.indices if ax != r)
+    if not parent_axes:
+        msg = f"Ragged producer `{mapspec}` requires at least one regular parent axis."
+        raise ValueError(msg)
+    for o in regular_outs:
+        if o.indices != parent_axes:
+            msg = (
+                f"Regular output `{o}` of ragged producer `{mapspec}` must match"
+                f" parent axes {parent_axes}."
+            )
+            raise ValueError(msg)
+    if unused_indices := input_indices - set(primary.indices):
+        msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
+        raise ValueError(msg)
+
+
+def _parse_index_string_with_ragged(
+    index_string: str,
+) -> tuple[tuple[str | None, ...], frozenset[str]]:
+    axes: list[str | None] = []
+    ragged: set[str] = set()
+    for raw in index_string.split(","):
+        idx = raw.strip()
+        if idx == ":":
+            axes.append(None)
+        elif idx.endswith("*"):
+            name = idx[:-1].strip()
+            if not name.isidentifier():
+                msg = f"Index name '{idx}' is not a valid Python identifier."
+                raise ValueError(msg)
+            if name in axes:
+                msg = f"Duplicate ragged axis '{name}' in index list '{index_string}'."
+                raise ValueError(msg)
+            axes.append(name)
+            ragged.add(name)
+        else:
+            if idx in ragged:
+                msg = f"Duplicate ragged axis '{idx}' in index list '{index_string}'."
+                raise ValueError(msg)
+            axes.append(idx)
+    return tuple(axes), frozenset(ragged)
+
+
 def _parse_index_string(index_string: str) -> tuple[str | None, ...]:
-    indices = (idx.strip() for idx in index_string.split(","))
-    return tuple(i if i != ":" else None for i in indices)
+    return _parse_index_string_with_ragged(index_string)[0]
 
 
 def _parse_indexed_arrays(expr: str) -> tuple[ArraySpec, ...]:
@@ -356,10 +564,11 @@ def _parse_indexed_arrays(expr: str) -> tuple[ArraySpec, ...]:
         )
         raise ValueError(msg)
     array_pattern = r"(\w+(?:\.\w+)?\w*)\[(.+?)\]"
-    return tuple(
-        ArraySpec(name, _parse_index_string(indices))
-        for name, indices in re.findall(array_pattern, expr)
-    )
+    specs: list[ArraySpec] = []
+    for name, indices in re.findall(array_pattern, expr):
+        axes, ragged = _parse_index_string_with_ragged(indices)
+        specs.append(ArraySpec(name, axes, ragged))
+    return tuple(specs)
 
 
 # NOTE: This function is not used in the current implementation!
@@ -583,3 +792,172 @@ def trace_dependencies(mapspecs: list[MapSpec]) -> dict[str, dict[str, tuple[str
         output_name: {name: order_like_mapspec_axes(name, axs) for name, axs in dct.items()}
         for output_name, dct in reordered.items()
     }
+
+
+@dataclass(frozen=True, slots=True)
+class RaggedArrayMeta:
+    """Static axis metadata for a ragged array derived from pipeline MapSpecs."""
+
+    name: str
+    parent_axes: tuple[str, ...]
+    ragged_axis: str
+    extra_external_axes: tuple[str, ...]
+    internal_axes: tuple[str, ...]
+    logical_axes: tuple[str, ...]
+
+    @property
+    def extra_axes(self) -> tuple[str, ...]:
+        """All non-parent, non-ragged axes stored after flat CSR dimension 0."""
+        return self.extra_external_axes + self.internal_axes
+
+
+def _collect_ragged_producer_meta(
+    mapspecs: Sequence[MapSpec],
+    internal_shapes: Mapping[str, Any] | None,
+    meta: dict[str, RaggedArrayMeta],
+) -> None:
+    for ms in mapspecs:
+        if not ms.is_ragged_producer:
+            continue
+        r = ms.ragged_axis
+        assert r is not None
+        for o in ms.outputs:
+            if not o.ragged_axes:
+                continue
+            if internal_shapes and o.name in internal_shapes:
+                msg = (
+                    f"`internal_shape` cannot be specified for ragged producer output"
+                    f" '{o.name}' in `{ms}`."
+                )
+                raise ValueError(msg)
+            parent_axes = tuple(ax for ax in o.indices if ax != r)
+            meta[o.name] = RaggedArrayMeta(
+                name=o.name,
+                parent_axes=parent_axes,
+                ragged_axis=r,
+                extra_external_axes=(),
+                internal_axes=(),
+                logical_axes=o.indices,
+            )
+
+
+def _collect_root_ragged_meta(
+    mapspecs: Sequence[MapSpec],
+    all_axes: dict[str, tuple[str, ...]],
+    produced_names: set[str],
+    meta: dict[str, RaggedArrayMeta],
+) -> None:
+    for ms in mapspecs:
+        for spec in ms.inputs:
+            if not spec.ragged_axes or spec.name in produced_names or spec.name in meta:
+                continue
+            r = spec.ragged_axis
+            assert r is not None
+            r_pos = spec.axes.index(r)
+            if any(spec.axes[k] is None for k in range(r_pos)):
+                msg = f"Column slicing across ragged axis '{r}*' is not supported in `{spec}`."
+                raise ValueError(msg)
+            logical = all_axes.get(spec.name, spec.indices)
+            parent_axes = tuple(ax for ax in spec.axes[:r_pos] if ax is not None)
+            if not parent_axes:
+                parent_axes = tuple(ax for ax in spec.axes if ax is not None and ax != r)
+            if not parent_axes:
+                msg = f"Ragged input `{spec}` requires at least one regular parent axis."
+                raise ValueError(msg)
+            extra_axes = tuple(ax for ax in logical if ax not in parent_axes and ax != r)
+            meta[spec.name] = RaggedArrayMeta(
+                name=spec.name,
+                parent_axes=parent_axes,
+                ragged_axis=r,
+                extra_external_axes=extra_axes,
+                internal_axes=(),
+                logical_axes=logical,
+            )
+
+
+def _propagate_ragged_consumer_meta(
+    mapspecs: Sequence[MapSpec],
+    meta: dict[str, RaggedArrayMeta],
+) -> None:
+    changed = True
+    while changed:
+        changed = False
+        for ms in mapspecs:
+            if not ms.is_ragged_consumer:
+                continue
+            ragged_inputs = [s for s in ms.inputs if s.ragged_axes]
+            if not all(s.name in meta for s in ragged_inputs):
+                continue
+            parent_axes = meta[ragged_inputs[0].name].parent_axes
+            for s in ragged_inputs[1:]:
+                if meta[s.name].parent_axes != parent_axes:
+                    msg = (
+                        f"Ragged inputs in `{ms}` have incompatible parent axes:"
+                        f" {parent_axes} vs {meta[s.name].parent_axes}."
+                    )
+                    raise ValueError(msg)
+            r = ms.ragged_axis
+            assert r is not None
+            for o in ms.outputs:
+                if o.name in meta:
+                    continue
+                external_axes = tuple(ax for ax in o.indices if ax in ms.input_indices)
+                internal_axes = tuple(ax for ax in o.indices if ax not in ms.input_indices)
+                extra_external = tuple(
+                    ax for ax in external_axes if ax not in parent_axes and ax != r
+                )
+                meta[o.name] = RaggedArrayMeta(
+                    name=o.name,
+                    parent_axes=parent_axes,
+                    ragged_axis=r,
+                    extra_external_axes=extra_external,
+                    internal_axes=internal_axes,
+                    logical_axes=o.indices,
+                )
+                changed = True
+
+
+def analyze_ragged_mapspecs(
+    mapspecs: Sequence[MapSpec],
+    internal_shapes: Mapping[str, Any] | None = None,
+) -> dict[str, RaggedArrayMeta]:
+    """Validate ragged MapSpecs across a pipeline and return static metadata per ragged array."""
+    if not any(ms.has_ragged for ms in mapspecs):
+        return {}
+
+    all_axes = mapspec_axes(list(mapspecs))
+    produced_names = {o.name for ms in mapspecs for o in ms.outputs}
+    meta: dict[str, RaggedArrayMeta] = {}
+    _collect_ragged_producer_meta(mapspecs, internal_shapes, meta)
+    _collect_root_ragged_meta(mapspecs, all_axes, produced_names, meta)
+    _propagate_ragged_consumer_meta(mapspecs, meta)
+    _validate_ragged_usage_consistency(mapspecs, meta)
+    return meta
+
+
+def _validate_ragged_usage_consistency(
+    mapspecs: Sequence[MapSpec],
+    meta: dict[str, RaggedArrayMeta],
+) -> None:
+    for ms in mapspecs:
+        for spec in (*ms.inputs, *ms.outputs):
+            if spec.name not in meta:
+                continue
+            m = meta[spec.name]
+            r_pos = m.logical_axes.index(m.ragged_axis)
+            r_ax = spec.axes[r_pos]
+            if r_ax is not None:
+                if r_ax not in spec.ragged_axes:
+                    msg = (
+                        f"Array '{spec.name}' is ragged along axis '{m.ragged_axis}';"
+                        f" index it as '{m.ragged_axis}*' or slice it with ':' in `{ms}`."
+                    )
+                    raise ValueError(msg)
+                for p_ax in m.parent_axes:
+                    p_pos = m.logical_axes.index(p_ax)
+                    if spec.axes[p_pos] is None:
+                        msg = (
+                            f"Column slicing across ragged axis '{m.ragged_axis}*'"
+                            f" is not supported in `{spec}`."
+                        )
+                        raise ValueError(msg)
