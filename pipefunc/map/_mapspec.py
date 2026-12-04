@@ -917,6 +917,16 @@ def _propagate_ragged_consumer_meta(
                 changed = True
 
 
+def _named_axes_by_array(mapspecs: Sequence[MapSpec]) -> dict[str, tuple[str, ...]]:
+    axes: dict[str, dict[int, str]] = defaultdict(dict)
+    for mapspec in mapspecs:
+        for arrayspec in itertools.chain(mapspec.inputs, mapspec.outputs):
+            for i, axis in enumerate(arrayspec.axes):
+                if axis is not None:
+                    axes[arrayspec.name][i] = axis
+    return {name: tuple(dct[i] for i in sorted(dct)) for name, dct in axes.items()}
+
+
 def analyze_ragged_mapspecs(
     mapspecs: Sequence[MapSpec],
     internal_shapes: Mapping[str, Any] | None = None,
@@ -925,7 +935,7 @@ def analyze_ragged_mapspecs(
     if not any(ms.has_ragged for ms in mapspecs):
         return {}
 
-    all_axes = mapspec_axes(list(mapspecs))
+    all_axes = _named_axes_by_array(mapspecs)
     produced_names = {o.name for ms in mapspecs for o in ms.outputs}
     meta: dict[str, RaggedArrayMeta] = {}
     _collect_ragged_producer_meta(mapspecs, internal_shapes, meta)

@@ -663,7 +663,24 @@ def pandas_to_polars(df: Any) -> Any:
     except ImportError:
         # Fallback to manual conversion if pyarrow is not available
         # This happens when pandas has nullable types but pyarrow is not installed
-        return pl.DataFrame({col: df[col].to_numpy() for col in df.columns})
+        return pl.DataFrame([_series_to_polars(col, df[col]) for col in df.columns])
+
+
+def _series_to_polars(col: str, series: Any) -> Any:
+    import pandas as pd
+    import polars as pl
+
+    if isinstance(series.dtype, pd.api.extensions.ExtensionDtype):
+        return pl.Series(col, series.to_numpy(dtype=object, na_value=None).tolist())
+    if series.dtype == object:
+        vals = [None if (isinstance(v, float) and np.isnan(v)) else v for v in series.to_numpy()]
+        try:
+            return pl.Series(col, vals)
+        except TypeError:
+            arr_obj = np.empty(len(vals), dtype=object)
+            arr_obj[:] = vals
+            return pl.Series(col, arr_obj)
+    return pl.Series(col, series.to_numpy())
 
 
 def is_lazyframe_annotation(annotation: Any) -> bool:

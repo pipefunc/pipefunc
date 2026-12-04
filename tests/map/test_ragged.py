@@ -1,0 +1,1356 @@
+"""Comprehensive tests for first-class ragged/irregular array support (`j*` + `RaggedArray`)."""
+
+from __future__ import annotations
+
+import builtins
+import importlib.util
+import json
+import sys
+import types
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from pipefunc import Pipeline, RaggedArray, pipefunc
+from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
+from pipefunc.map import (
+    MapSpec,
+    RunInfo,
+    load_all_outputs,
+    load_dataframe,
+    load_outputs,
+    load_xarray_dataset,
+    run_map,
+    run_map_async,
+)
+from pipefunc.map import (
+    RaggedArray as MapRaggedArray,
+)
+from pipefunc.map._ragged import RaggedLayout, validate_ragged_row
+from pipefunc.map.xarray import load_xarray, xarray_dataset_from_results
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+has_zarr = importlib.util.find_spec("zarr") is not None
+has_polars = importlib.util.find_spec("polars") is not None
+has_adaptive = importlib.util.find_spec("adaptive") is not None
+
+
+# ---------------------------------------------------------------------------
+# Module-level picklable functions (for ProcessPoolExecutor tests)
+# ---------------------------------------------------------------------------
+
+
+@pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+def _split_doc(doc: str) -> list[str]:
+    return doc.split()
+
+
+@pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+def _embed_chunk(chunks: str) -> int:
+    return len(chunks)
+
+
+@pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+def _sum_emb(emb: np.ndarray) -> int:
+    return int(np.sum(emb))
+
+
+def _make_basic_pipeline() -> Pipeline:
+    return Pipeline([_split_doc, _embed_chunk, _sum_emb])
+
+
+# ===========================================================================
+# 1. Public Exports & RaggedArray / RaggedLayout Core API
+# ===========================================================================
+
+
+def test_public_exports() -> None:
+    assert RaggedArray is MapRaggedArray
+
+
+def test_ragged_array_api_indexing_and_methods() -> None:
+    ra = RaggedArray.from_lists([[10, 20], [], [30, 40, 50]])
+    assert ra.shape == (3, None)
+    assert ra.ndim == 2
+    assert len(ra) == 3
+    assert ra.total == 5
+    assert ra.parent_shape == (3,)
+    assert ra.parent_axes == ("i",)
+    assert ra.ragged_axis == "j"
+    assert ra.lengths.tolist() == [2, 0, 3]
+    assert ra.offsets.tolist() == [0, 2, 2, 5]
+    assert ra.error_parents == ()
+    assert not ra.contains_error
+    assert "RaggedArray(" in repr(ra)
+
+    # Single-parent and tuple indexing (including negative indices)
+    assert ra[0].tolist() == [10, 20]
+    assert ra[1].tolist() == []
+    assert ra[-1].tolist() == [30, 40, 50]
+    assert ra[0, 1] == 20
+    assert ra[-1, -1] == 50
+    assert ra[2, 1:].tolist() == [40, 50]
+
+    # Iteration and to_list
+    assert [row.tolist() for row in ra] == [[10, 20], [], [30, 40, 50]]
+    assert ra.to_list() == [[10, 20], [], [30, 40, 50]]
+
+    # Parent slice -> sub-RaggedArray
+    sub = ra[1:]
+    assert isinstance(sub, RaggedArray)
+    assert sub.shape == (2, None)
+    assert sub.to_list() == [[], [30, 40, 50]]
+
+    # Ragged axis slice while slicing parents
+    first_items = ra[:, :1]
+    assert isinstance(first_items, RaggedArray)
+    assert first_items.to_list() == [[10], [], [30]]
+
+    # astype & equality
+    ra_int = ra.astype(np.int64)
+    assert ra_int.dtype == np.int64
+    assert ra_int == ra
+    assert ra != RaggedArray.from_lists([[10, 99], [], [30, 40, 50]])
+    assert ra != [[10, 20], [], [30, 40, 50]]
+
+    # Index error & type error cases
+    with pytest.raises(IndexError, match="out of bounds"):
+        _ = ra[5]
+    with pytest.raises(IndexError, match="out of bounds"):
+        _ = ra[0, 5]
+    with pytest.raises(IndexError, match="Too many indices"):
+        _ = ra[0, 0, 0]
+    with pytest.raises(IndexError, match="integer while slicing parent"):
+        _ = ra[:, 0]
+    with pytest.raises(TypeError, match="Unsupported RaggedArray index type"):
+        _ = ra["bad"]  # type: ignore[index]
+
+    # RaggedLayout serialization round-trip & validation
+    layout = RaggedLayout.from_lengths(("i",), (3,), "j", np.array([2, 0, 3]))
+    assert RaggedLayout.from_metadata(layout.to_metadata(), layout.offsets) == layout
+    with pytest.raises(ValueError, match="monotonically non-decreasing"):
+        RaggedLayout(
+            parent_shape=(2,),
+            offsets=np.array([0, 3, 2], dtype=np.int64),
+            parent_axes=("i",),
+            ragged_axis="j",
+        )
+
+
+def test_ragged_array_to_awkward_import_error_and_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    ra = RaggedArray.from_lists([[1, 2], [], [3]]).astype(np.int64)
+
+    # 1. Missing awkward raises ImportError
+    real_import = builtins.__import__
+
+    def fake_import_missing(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "awkward":
+            msg = "No module named 'awkward'"
+            raise ImportError(msg)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import_missing)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, orig=importlib.util.find_spec: None if name == "awkward" else orig(name),
+    )
+    with pytest.raises(ImportError, match="awkward"):
+        ra.to_awkward()
+
+    # 2. Mock awkward module verifies fast ListOffsetArray path & fallback path
+    fake_ak = types.ModuleType("awkward")
+
+    class _FakeArray:
+        def __init__(self, payload: Any) -> None:
+            self.payload = payload
+            self.layout = ("layout", payload)
+
+    class _FakeIndex64:
+        def __init__(self, offsets: np.ndarray) -> None:
+            self.offsets = offsets
+
+    class _FakeListOffsetArray:
+        def __init__(self, offsets: _FakeIndex64, content: Any) -> None:
+            self.offsets = offsets
+            self.content = content
+
+    fake_contents = types.SimpleNamespace(ListOffsetArray=_FakeListOffsetArray)
+    fake_index = types.SimpleNamespace(Index64=_FakeIndex64)
+    fake_ak.Array = _FakeArray  # type: ignore[attr-defined]
+    fake_ak.from_numpy = _FakeArray  # type: ignore[attr-defined]
+    fake_ak.contents = fake_contents  # type: ignore[attr-defined]
+    fake_ak.index = fake_index  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, orig=importlib.util.find_spec: object() if name == "awkward" else orig(name),
+    )
+    monkeypatch.setitem(sys.modules, "awkward", fake_ak)
+
+    ak_fast = ra.to_awkward()
+    assert isinstance(ak_fast.payload, _FakeListOffsetArray)
+    np.testing.assert_array_equal(ak_fast.payload.offsets.offsets, [0, 2, 2, 3])
+
+    # Multi-parent takes fallback to_list() path
+    ra_2d = RaggedArray.from_nested([[[1], [2, 3]]], parent_axes=("a", "b"), ragged_axis="j")
+    ak_fallback = ra_2d.to_awkward()
+    assert ak_fallback.payload == [[[1], [2, 3]]]
+
+
+def test_result_dict_type_cast_ragged() -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split_ints(doc: str) -> list[int]:
+        return [len(w) for w in doc.split()]
+
+    @pipefunc(output_name="scaled", mapspec="chunks[i, j*] -> scaled[i, j*]")
+    def scale(chunks: int) -> float:
+        return chunks * 0.5
+
+    pipeline = Pipeline([split_ints, scale])
+    results = pipeline.map({"doc": ["hi there", "", "a"]}, parallel=False, storage="dict")
+    assert results["chunks"].output.dtype == object
+    assert results["scaled"].output.dtype == object
+
+    casted_copy = results.type_cast(inplace=False)
+    assert results["chunks"].output.dtype == object  # original untouched
+    assert casted_copy["chunks"].output.dtype == np.int64
+    assert casted_copy["scaled"].output.dtype == np.float64
+    assert casted_copy["chunks"].output.to_list() == [[2, 5], [], [1]]
+    assert casted_copy["scaled"].output.to_list() == [[1.0, 2.5], [], [0.5]]
+
+    results.type_cast(inplace=True)
+    assert results["chunks"].output.dtype == np.int64
+    assert results["scaled"].output.dtype == np.float64
+
+
+# ===========================================================================
+# 2. MapSpec Parsing, Round-Trip, Properties & Explicit Rejections
+# ===========================================================================
+
+
+def test_mapspec_ragged_parsing_and_properties() -> None:
+    prod = MapSpec.from_string("doc[i] -> chunks[i, j*]")
+    assert str(prod) == "doc[i] -> chunks[i, j*]"
+    assert prod.has_ragged
+    assert prod.is_ragged_producer
+    assert not prod.is_ragged_consumer
+    assert prod.ragged_axis == "j"
+    assert prod.ragged_output_names == ("chunks",)
+    assert prod.regular_output_names == ()
+
+    cons = MapSpec.from_string("chunks[i, j*], prompt[k] -> resp[i, j*, k]")
+    assert str(cons) == "chunks[i, j*], prompt[k] -> resp[i, j*, k]"
+    assert cons.has_ragged
+    assert not cons.is_ragged_producer
+    assert cons.is_ragged_consumer
+    assert cons.ragged_axis == "j"
+
+    mixed = MapSpec.from_string("doc[i] -> chunks[i, j*], count[i]")
+    assert str(mixed) == "doc[i] -> chunks[i, j*], count[i]"
+    assert mixed.is_ragged_producer
+    assert mixed.ragged_output_names == ("chunks",)
+    assert mixed.regular_output_names == ("count",)
+
+    # Rename & rename_axes preserve ragged marker
+    assert str(prod.rename({"doc": "text", "chunks": "toks"})) == "text[i] -> toks[i, j*]"
+    assert str(prod.rename_axes({"i": "d", "j": "t"})) == "doc[d] -> chunks[d, t*]"
+    assert str(prod.add_axes("k")) == "doc[i, k] -> chunks[i, j*, k]"
+
+
+@pytest.mark.parametrize(
+    ("expr", "match"),
+    [
+        ("x[i] -> y[i, j*, k*]", "Only one ragged axis per array"),
+        ("a[i, j*] -> b[i, k*]", "At most one distinct ragged axis"),
+        ("doc[i] -> a[i, j*], b[i, k*]", "At most one distinct ragged axis"),
+        ("... -> x[j*]", "at least one regular parent axis"),
+        ("x[j*] -> y[j*]", "at least one regular parent axis"),
+        ("a[i] -> x[i, j*, k]", "extra internal axis"),
+        ("chunks[i, j*] -> emb[i, j]", "must also be marked ragged"),
+        ("y[:, j*] -> z[j*]", "at least one regular parent axis"),
+        ("x[k], y[:, j*] -> z[k, j*]", "Column slicing across ragged axis"),
+    ],
+)
+def test_mapspec_v1_rejections(expr: str, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        MapSpec.from_string(expr)
+
+
+def test_pipeline_v1_rejections(tmp_path: Path) -> None:
+    # 1. Missing `*` on ragged axis element-wise indexing in downstream consumer
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="emb", mapspec="chunks[i, j] -> emb[i, j]")
+    def bad_consumer(chunks: str) -> int:
+        return len(chunks)
+
+    with pytest.raises(ValueError, match="is ragged along axis 'j'"):
+        Pipeline([split, bad_consumer])
+
+    # 2. Column slice across ragged axis on multi-parent
+    @pipefunc(output_name="y", mapspec="x[a, b] -> y[a, b, j*]")
+    def prod_2d(x: int) -> list[int]:
+        return [x]
+
+    @pipefunc(output_name="z", mapspec="y[:, b, j*] -> z[b, j*]")
+    def col_slice(y: Any) -> int:
+        return 1
+
+    with pytest.raises(ValueError, match="Column slicing across ragged axis"):
+        Pipeline([prod_2d, col_slice])
+
+    # 2b. Column slice across ragged axis on root ragged input
+    @pipefunc(output_name="z", mapspec="y[:, j*, k] -> z[j*, k]")
+    def root_col_slice(y: Any) -> int:
+        return 1
+
+    with pytest.raises(ValueError, match="Column slicing across ragged axis"):
+        Pipeline([root_col_slice])
+
+    # 3. `internal_shape` on ragged producer (both on @pipefunc and via map internal_shapes)
+    with pytest.raises(ValueError, match="internal_shape"):
+
+        @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]", internal_shape=(2,))
+        def bad_internal(doc: str) -> list[str]:
+            return doc.split()
+
+    p_internal = Pipeline([split])
+    with pytest.raises(ValueError, match="internal_shape"):
+        p_internal.map(
+            {"doc": ["a b"]},
+            internal_shapes={"chunks": (2,)},
+            parallel=False,
+            storage="dict",
+        )
+
+    # 4. `fixed_indices` on ragged axis
+    p_basic = _make_basic_pipeline()
+    with pytest.raises(ValueError, match="Cannot fix ragged axis"):
+        p_basic.map({"doc": ["a b"]}, fixed_indices={"j": 0}, parallel=False, storage="dict")
+
+    # 5. adaptive.create_learners rejection
+    if has_adaptive:
+        from pipefunc.map.adaptive import create_learners
+
+        with pytest.raises(NotImplementedError, match="Ragged"):
+            create_learners(p_basic, {"doc": ["a b"]}, run_folder=tmp_path / "adaptive")
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        "bare string",
+        b"bare bytes",
+        bytearray(b"abc"),
+        {"k": "v"},
+        42,
+        np.array(5),
+    ],
+)
+def test_disallowed_ragged_row_types(bad_row: Any) -> None:
+    with pytest.raises(TypeError):
+        validate_ragged_row(bad_row, "chunks", "split")
+
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def bad_producer(doc: int) -> Any:
+        return bad_row
+
+    pipeline = Pipeline([bad_producer])
+    with pytest.raises(TypeError):
+        pipeline.map({"doc": [1]}, parallel=False, storage="dict")
+
+
+# ===========================================================================
+# 3. Core Execution Patterns (Producer -> Consumer -> Reducer, Joins, Broadcast, etc.)
+# ===========================================================================
+
+
+def test_basic_producer_consumer_reducer() -> None:
+    pipeline = _make_basic_pipeline()
+    results = pipeline.map(
+        {"doc": ["hello world", "a b c", "single"]},
+        parallel=False,
+        storage="dict",
+    )
+    chunks = results["chunks"].output
+    emb = results["emb"].output
+    summary = results["summary"].output
+    assert isinstance(chunks, RaggedArray)
+    assert isinstance(emb, RaggedArray)
+    assert chunks.to_list() == [["hello", "world"], ["a", "b", "c"], ["single"]]
+    assert emb.to_list() == [[5, 5], [1, 1, 1], [6]]
+    assert summary.tolist() == [10, 3, 6]
+
+
+def test_multi_parent_consumer_reducer_and_partial_slice() -> None:
+    @pipefunc(output_name="y", mapspec="x[a, b] -> y[a, b, j*]")
+    def produce(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="z", mapspec="y[a, b, j*] -> z[a, b, j*]")
+    def consume(y: int) -> int:
+        return y * 10
+
+    @pipefunc(output_name="s", mapspec="z[a, b, :] -> s[a, b]")
+    def reduce_row(z: np.ndarray) -> int:
+        return int(np.sum(z))
+
+    @pipefunc(output_name="sub", mapspec="z[a, :, :] -> sub[a]")
+    def partial_slice(z: RaggedArray) -> list[list[int]]:
+        assert isinstance(z, RaggedArray)
+        assert z.parent_axes == ("b",)
+        return z.to_list()
+
+    pipeline = Pipeline([produce, consume, reduce_row, partial_slice])
+    x = np.array([[2, 0, 1], [3, 1, 0]])
+    results = pipeline.map({"x": x}, parallel=False, storage="dict")
+
+    assert isinstance(results["y"].output, RaggedArray)
+    assert results["y"].output.shape == (2, 3, None)
+    assert results["z"].output.to_list() == [
+        [[0, 10], [], [0]],
+        [[0, 10, 20], [0], []],
+    ]
+    assert results["s"].output.tolist() == [[10, 0, 0], [30, 0, 0]]
+    assert results["sub"].output.tolist() == [
+        [[0, 10], [], [0]],
+        [[0, 10, 20], [0], []],
+    ]
+
+
+def test_non_mapspec_downstream_and_type_validation() -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="stats")
+    def aggregate(chunks: RaggedArray) -> tuple[int, list[int]]:
+        assert isinstance(chunks, RaggedArray)
+        return chunks.total, chunks.lengths.tolist()
+
+    pipeline = Pipeline([split, aggregate], validate_type_annotations=True)
+    results = pipeline.map({"doc": ["a b", "", "c d e"]}, parallel=False, storage="dict")
+    assert results["stats"].output == (5, [2, 0, 3])
+
+    # Incompatible annotation raises TypeError during pipeline validation
+    @pipefunc(output_name="bad_stats")
+    def bad_agg(chunks: int) -> int:
+        return chunks
+
+    with pytest.raises(TypeError, match="Inconsistent type annotations"):
+        Pipeline([split, bad_agg], validate_type_annotations=True)
+
+
+def test_parent_axis_join() -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="score", mapspec="chunks[i, j*], weight[i] -> score[i, j*]")
+    def score(chunks: str, weight: int) -> int:
+        return len(chunks) * weight
+
+    pipeline = Pipeline([split, score])
+    results = pipeline.map(
+        {"doc": ["hi world", "", "abc"], "weight": [2, 100, 3]},
+        parallel=False,
+        storage="dict",
+    )
+    assert results["score"].output.to_list() == [[4, 10], [], [9]]
+
+
+def test_extra_regular_broadcast_axes_both_orders_and_reducer() -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="resp_tail", mapspec="chunks[i, j*], prompt[k] -> resp_tail[i, j*, k]")
+    def apply_tail(chunks: str, prompt: str) -> str:
+        return f"{prompt}:{chunks}"
+
+    @pipefunc(output_name="resp_head", mapspec="prompt[k], chunks[i, j*] -> resp_head[k, i, j*]")
+    def apply_head(prompt: str, chunks: str) -> str:
+        return f"{prompt}:{chunks}"
+
+    @pipefunc(output_name="summary", mapspec="resp_tail[i, :, k] -> summary[i, k]")
+    def join_row(resp_tail: np.ndarray) -> str:
+        return "|".join(resp_tail.tolist())
+
+    pipeline = Pipeline([split, apply_tail, apply_head, summary := join_row])
+    del summary
+    results = pipeline.map(
+        {"doc": ["a b", "", "c"], "prompt": ["P0", "P1"]},
+        parallel=False,
+        storage="dict",
+    )
+    rt = results["resp_tail"].output
+    rh = results["resp_head"].output
+    assert rt.shape == (3, None, 2)
+    assert rh.shape == (2, 3, None)
+    assert rt[0, :, 0].tolist() == ["P0:a", "P0:b"]
+    assert rt[0, :, 1].tolist() == ["P1:a", "P1:b"]
+    assert rt[1, :, 0].tolist() == []
+    assert rh[0, 0, :].tolist() == ["P0:a", "P0:b"]
+    assert rh[1, 2, :].tolist() == ["P1:c"]
+    assert results["summary"].output.tolist() == [
+        ["P0:a|P0:b", "P1:a|P1:b"],
+        ["", ""],
+        ["P0:c", "P1:c"],
+    ]
+
+
+@pytest.mark.parametrize("internal_shape", [(3,), ("?",)])
+def test_consumer_regular_internal_shape(internal_shape: tuple[int | str, ...]) -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(
+        output_name="vec",
+        mapspec="chunks[i, j*] -> vec[i, j*, d]",
+        internal_shape=internal_shape,  # type: ignore[arg-type]
+    )
+    def embed_vec(chunks: str) -> np.ndarray:
+        n = len(chunks)
+        return np.array([n, n + 1, n + 2])
+
+    pipeline = Pipeline([split, embed_vec])
+    results = pipeline.map({"doc": ["hi there", "", "x"]}, parallel=False, storage="dict")
+    vec = results["vec"].output
+    assert isinstance(vec, RaggedArray)
+    assert vec.shape == (3, None, 3)
+    assert vec[0].tolist() == [[2, 3, 4], [5, 6, 7]]
+    assert vec[1].shape == (0, 3)
+    assert vec[2].tolist() == [[1, 2, 3]]
+
+
+def test_multi_output_ragged_producers() -> None:
+    # 1. Matching ragged outputs
+    @pipefunc(output_name=("chunks", "scores"), mapspec="doc[i] -> chunks[i, j*], scores[i, j*]")
+    def split_and_score(doc: str) -> tuple[list[str], list[int]]:
+        words = doc.split()
+        return words, [len(w) for w in words]
+
+    @pipefunc(output_name="weighted", mapspec="chunks[i, j*], scores[i, j*] -> weighted[i, j*]")
+    def combine(chunks: str, scores: int) -> str:
+        return f"{chunks}({scores})"
+
+    p1 = Pipeline([split_and_score, combine])
+    r1 = p1.map({"doc": ["ab c", "", "def"]}, parallel=False, storage="dict")
+    assert r1["chunks"].output.to_list() == [["ab", "c"], [], ["def"]]
+    assert r1["scores"].output.to_list() == [[2, 1], [], [3]]
+    assert r1["weighted"].output.to_list() == [["ab(2)", "c(1)"], [], ["def(3)"]]
+
+    # 2. Mismatched lengths raise ValueError
+    @pipefunc(output_name=("a", "b"), mapspec="doc[i] -> a[i, j*], b[i, j*]")
+    def mismatched(doc: str) -> tuple[list[str], list[int]]:
+        return doc.split(), [1]
+
+    p2 = Pipeline([mismatched])
+    with pytest.raises(ValueError, match="length"):
+        p2.map({"doc": ["one two"]}, parallel=False, storage="dict")
+
+    # 3. Mixed ragged + regular outputs
+    @pipefunc(output_name=("chunks", "count"), mapspec="doc[i] -> chunks[i, j*], count[i]")
+    def split_and_count(doc: str) -> tuple[list[str], int]:
+        words = doc.split()
+        return words, len(words)
+
+    p3 = Pipeline([split_and_count])
+    r3 = p3.map({"doc": ["a b", "", "c d e"]}, parallel=False, storage="dict")
+    assert r3["chunks"].output.to_list() == [["a", "b"], [], ["c", "d", "e"]]
+    assert r3["count"].output.tolist() == [2, 0, 3]
+
+
+def test_root_ragged_inputs_and_defaults() -> None:
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def double(chunks: int) -> int:
+        return chunks * 2
+
+    @pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+    def total(emb: np.ndarray) -> int:
+        return int(np.sum(emb))
+
+    pipeline = Pipeline([double, total])
+    nested = [[1, 2], [], [3, 4, 5]]
+
+    # Nested Python list-of-lists
+    r_list = pipeline.map({"chunks": nested}, parallel=False, storage="dict")
+    assert r_list["emb"].output.to_list() == [[2, 4], [], [6, 8, 10]]
+    assert r_list["summary"].output.tolist() == [6, 0, 24]
+
+    # RaggedArray directly
+    ra = RaggedArray.from_lists(nested)
+    r_ra = pipeline.map({"chunks": ra}, parallel=False, storage="dict")
+    assert r_ra["emb"].output == r_list["emb"].output
+    assert r_ra["summary"].output.tolist() == [6, 0, 24]
+
+    # Root ragged input in defaults
+    @pipefunc(output_name="out", mapspec="items[i, j*] -> out[i, j*]")
+    def inc(items: int = [[1, 2], [3]]) -> int:  # type: ignore[assignment]
+        return items + 1
+
+    p_def = Pipeline([inc])
+    r_def = p_def.map({}, parallel=False, storage="dict")
+    assert r_def["out"].output.to_list() == [[2, 3], [4]]
+
+
+def test_fixed_indices_on_parent_and_broadcast_axes() -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="resp", mapspec="chunks[i, j*], prompt[k] -> resp[i, j*, k]")
+    def apply(chunks: str, prompt: str) -> str:
+        return f"{prompt}:{chunks}"
+
+    @pipefunc(output_name="summary", mapspec="resp[i, :, k] -> summary[i, k]")
+    def summarize(resp: np.ndarray) -> int:
+        return len(resp)
+
+    pipeline = Pipeline([split, apply, summarize])
+    inputs = {"doc": ["a b", "c", "d e f"], "prompt": ["P0", "P1"]}
+
+    # Integer fixed index on parent axis + broadcast axis
+    r_int = pipeline.map(
+        inputs,
+        fixed_indices={"i": 2, "k": 1},
+        parallel=False,
+        storage="dict",
+    )
+    assert r_int["chunks"].output[2].tolist() == ["d", "e", "f"]
+    assert r_int["resp"].output[2, :, 1].tolist() == ["P1:d", "P1:e", "P1:f"]
+    assert r_int["summary"].output[2, 1] == 3
+
+    # Slice fixed index on parent axis
+    r_slice = pipeline.map(
+        inputs,
+        fixed_indices={"i": slice(0, 2)},
+        parallel=False,
+        storage="dict",
+    )
+    assert r_slice["chunks"].output[0].tolist() == ["a", "b"]
+    assert r_slice["chunks"].output[1].tolist() == ["c"]
+    assert r_slice["summary"].output[0, 0] == 2
+    assert r_slice["summary"].output[1, 1] == 1
+
+
+# ===========================================================================
+# 4. Runners, Executors, Storage Backends, Empty Rows & total == 0
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("docs", [["a b", "", "c d e"], ["", ""]])
+@pytest.mark.parametrize("strategy", ["generation", "eager"])
+async def test_all_four_runners_mixed_and_all_empty(
+    tmp_path: Path,
+    docs: list[str],
+    strategy: str,
+) -> None:
+    pipeline = _make_basic_pipeline()
+    expected_chunks = [d.split() for d in docs]
+    expected_emb = [[len(w) for w in row] for row in expected_chunks]
+    expected_summary = [sum(row) for row in expected_emb]
+
+    # Sync runner (run_map / run_map_eager)
+    if strategy == "generation":
+        r_sync = run_map(
+            pipeline,
+            {"doc": docs},
+            run_folder=tmp_path / "sync",
+            parallel=False,
+            storage="dict",
+        )
+    else:
+        r_sync = pipeline.map(
+            {"doc": docs},
+            run_folder=tmp_path / "sync",
+            parallel=False,
+            storage="dict",
+            scheduling_strategy="eager",
+        )
+    assert r_sync["chunks"].output.to_list() == expected_chunks
+    assert r_sync["emb"].output.to_list() == expected_emb
+    assert r_sync["summary"].output.tolist() == expected_summary
+
+    # Async runner (run_map_async / run_map_eager_async)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        if strategy == "generation":
+            async_map = run_map_async(
+                pipeline,
+                {"doc": docs},
+                run_folder=tmp_path / "async",
+                executor=ex,
+                storage="dict",
+            )
+        else:
+            async_map = pipeline.map_async(
+                {"doc": docs},
+                run_folder=tmp_path / "async",
+                executor=ex,
+                storage="dict",
+                scheduling_strategy="eager",
+            )
+        r_async = await async_map.task
+    assert r_async["chunks"].output.to_list() == expected_chunks
+    assert r_async["emb"].output.to_list() == expected_emb
+    assert r_async["summary"].output.tolist() == expected_summary
+
+
+@pytest.mark.parametrize("executor_kind", ["none", "thread", "process"])
+def test_all_three_executors(tmp_path: Path, executor_kind: str) -> None:
+    pipeline = _make_basic_pipeline()
+    inputs = {"doc": ["alpha beta", "", "gamma"]}
+    if executor_kind == "none":
+        results = pipeline.map(
+            inputs,
+            run_folder=tmp_path,
+            parallel=False,
+            storage="file_array",
+        )
+    elif executor_kind == "thread":
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            results = pipeline.map(
+                inputs,
+                run_folder=tmp_path,
+                executor=ex,
+                storage="file_array",
+            )
+    else:
+        with ProcessPoolExecutor(max_workers=2) as ex:
+            results = pipeline.map(
+                inputs,
+                run_folder=tmp_path,
+                executor=ex,
+                storage="file_array",
+            )
+    assert results["chunks"].output.to_list() == [["alpha", "beta"], [], ["gamma"]]
+    assert results["emb"].output.to_list() == [[5, 4], [], [5]]
+    assert results["summary"].output.tolist() == [9, 0, 5]
+
+
+_ALL_STORAGES = [
+    "dict",
+    "file_array",
+    "shared_memory_dict",
+    *(["zarr_file_array", "zarr_memory", "zarr_shared_memory"] if has_zarr else []),
+]
+
+
+@pytest.mark.parametrize("storage", _ALL_STORAGES)
+@pytest.mark.parametrize("docs", [["hi there", "", "z"], ["", ""]])
+def test_all_storage_backends_and_total_zero(
+    tmp_path: Path,
+    storage: str,
+    docs: list[str],
+) -> None:
+    pipeline = _make_basic_pipeline()
+    results = pipeline.map(
+        {"doc": docs},
+        run_folder=tmp_path,
+        parallel=False,
+        storage=storage,
+    )
+    expected_chunks = [d.split() for d in docs]
+    expected_emb = [[len(w) for w in row] for row in expected_chunks]
+    expected_summary = [sum(row) for row in expected_emb]
+
+    assert results["chunks"].output.to_list() == expected_chunks
+    assert results["emb"].output.to_list() == expected_emb
+    assert results["summary"].output.tolist() == expected_summary
+
+    # Verify disk loading returns RaggedArray for ragged outputs
+    loaded_chunks = load_outputs("chunks", run_folder=tmp_path)
+    loaded_all = load_all_outputs(run_folder=tmp_path)
+    assert isinstance(loaded_chunks, RaggedArray)
+    assert isinstance(loaded_all["emb"], RaggedArray)
+    assert loaded_chunks.to_list() == expected_chunks
+    assert loaded_all["emb"].to_list() == expected_emb
+    assert loaded_all["summary"].tolist() == expected_summary
+
+
+@pytest.mark.parametrize("storage", ["file_array", *(["zarr_file_array"] if has_zarr else [])])
+def test_return_results_false_with_process_pool_and_load(tmp_path: Path, storage: str) -> None:
+    pipeline = _make_basic_pipeline()
+    with ProcessPoolExecutor(max_workers=2) as ex:
+        ret = pipeline.map(
+            {"doc": ["hello world", "", "ok"]},
+            run_folder=tmp_path,
+            executor=ex,
+            storage=storage,
+            return_results=False,
+        )
+    assert ret == {}
+    chunks, emb, summary = load_outputs("chunks", "emb", "summary", run_folder=tmp_path)
+    assert isinstance(chunks, RaggedArray)
+    assert isinstance(emb, RaggedArray)
+    assert chunks.to_list() == [["hello", "world"], [], ["ok"]]
+    assert emb.to_list() == [[5, 5], [], [2]]
+    assert summary.tolist() == [10, 0, 2]
+
+    all_out = load_all_outputs(run_folder=tmp_path)
+    assert all_out["chunks"] == chunks
+    assert all_out["emb"] == emb
+    assert all_out["summary"].tolist() == [10, 0, 2]
+
+
+def test_show_progress_headless_and_total_zero(tmp_path: Path) -> None:
+    pipeline = _make_basic_pipeline()
+    r1 = pipeline.map(
+        {"doc": ["a b", "", "c"]},
+        run_folder=tmp_path / "nonempty",
+        parallel=False,
+        storage="dict",
+        show_progress="headless",
+    )
+    assert r1["summary"].output.tolist() == [2, 0, 1]
+
+    r2 = pipeline.map(
+        {"doc": ["", ""]},
+        run_folder=tmp_path / "empty",
+        parallel=False,
+        storage="dict",
+        show_progress="headless",
+    )
+    assert r2["chunks"].output.total == 0
+    assert r2["summary"].output.tolist() == [0, 0]
+
+
+# ===========================================================================
+# 5. Persistence & Resume Validation
+# ===========================================================================
+
+
+def test_resume_after_consumer_partial_failure_and_full_resume(tmp_path: Path) -> None:
+    calls: dict[str, int] = {"split": 0, "embed": 0}
+    should_fail = {"flag": True}
+
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        calls["split"] += 1
+        return doc.split()
+
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def embed(chunks: str) -> int:
+        calls["embed"] += 1
+        if should_fail["flag"] and chunks == "BOOM":
+            msg = "transient failure"
+            raise RuntimeError(msg)
+        return len(chunks)
+
+    @pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+    def summarize(emb: np.ndarray) -> int:
+        return int(np.sum(emb))
+
+    pipeline = Pipeline([split, embed, summarize])
+    inputs = {"doc": ["ok fine", "BOOM last"]}
+
+    with pytest.raises(RuntimeError, match="transient failure"):
+        pipeline.map(inputs, run_folder=tmp_path, parallel=False, storage="file_array")
+
+    assert calls["split"] == 2
+    assert calls["embed"] == 3  # ok, fine succeeded; BOOM failed
+
+    # Resume with failure cleared: producer and completed consumer items must not rerun
+    should_fail["flag"] = False
+    resumed = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+    )
+    assert calls["split"] == 2  # producer NOT re-run
+    assert calls["embed"] == 5  # only BOOM and last ran (3 + 2)
+    assert resumed["emb"].output.to_list() == [[2, 4], [4, 4]]
+    assert resumed["summary"].output.tolist() == [6, 8]
+
+    # Full resume on completed run does zero extra work
+    resumed_again = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+    )
+    assert calls["split"] == 2
+    assert calls["embed"] == 5
+    assert resumed_again["summary"].output.tolist() == [6, 8]
+
+
+def test_resume_legacy_run_info_without_ragged_layouts(tmp_path: Path) -> None:
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i]")
+    def double(x: int) -> int:
+        return 2 * x
+
+    pipeline = Pipeline([double])
+    pipeline.map({"x": [1, 2, 3]}, run_folder=tmp_path, parallel=False, storage="file_array")
+
+    # Strip `ragged_layouts` to simulate legacy run_info.json
+    info_path = RunInfo.path(tmp_path)
+    raw = json.loads(info_path.read_text())
+    raw.pop("ragged_layouts", None)
+    info_path.write_text(json.dumps(raw))
+
+    loaded = RunInfo.load(tmp_path)
+    assert loaded.ragged_layouts == {}
+
+    resumed = pipeline.map(
+        {"x": [1, 2, 3]},
+        run_folder=tmp_path,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+    )
+    assert resumed["y"].output.tolist() == [2, 4, 6]
+
+
+def test_resume_refuses_layout_or_length_mismatch(tmp_path: Path) -> None:
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def double(chunks: int) -> int:
+        return chunks * 2
+
+    pipeline = Pipeline([double])
+    pipeline.map(
+        {"chunks": [[1, 2], [3]]},
+        run_folder=tmp_path,
+        parallel=False,
+        storage="file_array",
+    )
+
+    # Same total (3) and parent_shape (2,), different CSR offsets ([2, 1] vs [1, 2])
+    with pytest.raises(ValueError, match="offsets"):
+        pipeline.map(
+            {"chunks": [[1], [2, 3]]},
+            run_folder=tmp_path,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+
+    # Different parent_shape
+    with pytest.raises(ValueError, match=r"parent_shape|Shapes"):
+        pipeline.map(
+            {"chunks": [[1], [2], [3]]},
+            run_folder=tmp_path,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+
+
+# ===========================================================================
+# 6. Error Handling ("raise" and "continue")
+# ===========================================================================
+
+
+def test_error_handling_continue_propagates_error_parent_vs_valid_empty_row() -> None:
+    reducer_seen: list[list[Any]] = []
+
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        if doc == "FAIL":
+            msg = "bad doc"
+            raise ValueError(msg)
+        return doc.split()
+
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def embed(chunks: str) -> int:
+        return len(chunks)
+
+    @pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+    def summarize(emb: np.ndarray) -> int:
+        reducer_seen.append(emb.tolist())
+        return int(np.sum(emb))
+
+    @pipefunc(output_name="whole_count")
+    def whole_count(emb: RaggedArray) -> int:
+        return emb.total
+
+    pipeline = Pipeline([split, embed, summarize, whole_count])
+    inputs = {"doc": ["ok hi", "", "FAIL", "yes"]}
+
+    # error_handling="raise" raises directly
+    with pytest.raises(ValueError, match="bad doc"):
+        pipeline.map(inputs, parallel=False, storage="dict", error_handling="raise")
+
+    # error_handling="continue" isolates failed parent into 1-slot error entry,
+    # while valid empty row `""` STILL runs reducer on empty array []!
+    reducer_seen.clear()
+    results = pipeline.map(inputs, parallel=False, storage="dict", error_handling="continue")
+
+    chunks = results["chunks"].output
+    emb = results["emb"].output
+    summary = results["summary"].output
+    whole = results["whole_count"].output
+
+    assert isinstance(chunks, RaggedArray)
+    assert chunks.error_parents == (2,)
+    assert chunks.contains_error
+    assert isinstance(chunks[2], ErrorSnapshot)
+    assert chunks[0].tolist() == ["ok", "hi"]
+    assert chunks[1].tolist() == []
+    assert chunks[3].tolist() == ["yes"]
+
+    assert isinstance(emb, RaggedArray)
+    assert emb.error_parents == (2,)
+    assert isinstance(emb[2], PropagatedErrorSnapshot)
+    assert emb[0].tolist() == [2, 2]
+    assert emb[1].tolist() == []
+    assert emb[3].tolist() == [3]
+
+    # Reducer ran on parents 0, 1 (empty!), and 3; parent 2 got PropagatedErrorSnapshot
+    assert reducer_seen == [[2, 2], [], [3]]
+    assert summary[0] == 4
+    assert summary[1] == 0
+    assert isinstance(summary[2], PropagatedErrorSnapshot)
+    assert summary[3] == 3
+
+    # Non-mapspec downstream received PropagatedErrorSnapshot via error scanning
+    assert isinstance(whole, PropagatedErrorSnapshot)
+
+
+def test_error_handling_continue_consumer_element_error() -> None:
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def embed(chunks: str) -> int:
+        if chunks == "BAD":
+            msg = "bad chunk"
+            raise ValueError(msg)
+        return len(chunks)
+
+    @pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+    def summarize(emb: np.ndarray) -> int:
+        return int(np.sum(emb))
+
+    pipeline = Pipeline([split, embed, summarize])
+    results = pipeline.map(
+        {"doc": ["good word", "ok BAD", "fine"]},
+        parallel=False,
+        storage="dict",
+        error_handling="continue",
+    )
+    emb = results["emb"].output
+    summary = results["summary"].output
+    assert emb.contains_error
+    assert emb[0].tolist() == [4, 4]
+    assert emb[1, 0] == 2
+    assert isinstance(emb[1, 1], ErrorSnapshot)
+    assert emb[2].tolist() == [4]
+    assert summary[0] == 8
+    assert isinstance(summary[1], PropagatedErrorSnapshot)
+    assert summary[2] == 4
+
+
+# ===========================================================================
+# 7. xarray Dataset & Relational DataFrame Join (pandas & polars)
+# ===========================================================================
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_xarray_and_dataframe_no_cartesian_blowup(tmp_path: Path, backend: str) -> None:
+    pipeline = _make_basic_pipeline()
+    docs = ["hello world", "a b c", "single"]  # lengths [2, 3, 1], total=6, N=3
+    results = pipeline.map({"doc": docs}, run_folder=tmp_path, parallel=False, storage="file_array")
+
+    # 1. Verify xarray Dataset structure (from results AND from run_folder)
+    ds_res = results.to_xarray()
+    ds_disk = load_xarray_dataset(run_folder=tmp_path)
+    for ds in (ds_res, ds_disk):
+        assert "i:j*" in ds.dims
+        assert ds.sizes["i:j*"] == 6
+        assert ds.sizes["i"] == 3
+        assert "doc:j" in ds.coords
+        assert "doc" in ds.coords
+        assert ds["chunks"].dims == ("i:j*",)
+        assert ds["emb"].dims == ("i:j*",)
+        assert ds["summary"].dims == ("i",)
+
+    # Also verify single DataArray via load_xarray
+    da = load_xarray("emb", pipeline.mapspecs(), {"doc": docs}, run_folder=tmp_path)
+    assert da.dims == ("i:j*",)
+    assert da.to_numpy().tolist() == [5, 5, 1, 1, 1, 6]
+
+    # 2. Verify DataFrame has EXACTLY total=6 rows (NOT total * N = 18!)
+    df_res = results.to_dataframe(backend=backend)
+    df_disk = load_dataframe(run_folder=tmp_path, backend=backend)
+    for df in (df_res, df_disk):
+        assert len(df) == 6
+        if backend == "pandas":
+            assert set(df.columns) == {"doc", "j", "chunks", "emb", "summary"}
+            assert df["doc"].tolist() == [
+                "hello world",
+                "hello world",
+                "a b c",
+                "a b c",
+                "a b c",
+                "single",
+            ]
+            assert df["j"].tolist() == [0, 1, 0, 1, 2, 0]
+            assert df["chunks"].tolist() == ["hello", "world", "a", "b", "c", "single"]
+            assert df["emb"].tolist() == [5, 5, 1, 1, 1, 6]
+            assert df["summary"].tolist() == [10, 10, 3, 3, 3, 6]
+        else:
+            assert set(df.columns) == {"doc", "j", "chunks", "emb", "summary"}
+            assert df["j"].to_list() == [0, 1, 0, 1, 2, 0]
+            assert df["chunks"].to_list() == ["hello", "world", "a", "b", "c", "single"]
+            assert df["summary"].to_list() == [10, 10, 3, 3, 3, 6]
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_dataframe_mixed_empty_and_total_zero(tmp_path: Path, backend: str) -> None:
+    pipeline = _make_basic_pipeline()
+
+    # Mixed empty + non-empty: ["a b", "", "c"] -> total=3 + 1 empty parent = 4 rows (NOT 3*3=9!)
+    r_mixed = pipeline.map(
+        {"doc": ["a b", "", "c"]},
+        run_folder=tmp_path / "mixed",
+        parallel=False,
+        storage="file_array",
+    )
+    df_mixed = r_mixed.to_dataframe(backend=backend)
+    assert len(df_mixed) == 4
+    if backend == "pandas":
+        assert df_mixed["doc"].tolist() == ["a b", "a b", "", "c"]
+        assert df_mixed["summary"].tolist() == [2, 2, 0, 1]
+        assert pd.isna(df_mixed["chunks"].iloc[2])
+        assert pd.isna(df_mixed["j"].iloc[2])
+    else:
+        assert df_mixed["doc"].to_list() == ["a b", "a b", "", "c"]
+        assert df_mixed["summary"].to_list() == [2, 2, 0, 1]
+        assert df_mixed["chunks"].to_list() == ["a", "b", None, "c"]
+
+    # All-empty (total == 0) WITH parent-level summary -> 2 parent rows preserved
+    r_zero = pipeline.map(
+        {"doc": ["", ""]},
+        run_folder=tmp_path / "zero",
+        parallel=False,
+        storage="file_array",
+    )
+    df_zero_all = r_zero.to_dataframe(backend=backend)
+    assert len(df_zero_all) == 2
+    if backend == "pandas":
+        assert df_zero_all["summary"].tolist() == [0, 0]
+        assert df_zero_all["chunks"].isna().all()
+    else:
+        assert df_zero_all["summary"].to_list() == [0, 0]
+        assert df_zero_all["chunks"].to_list() == [None, None]
+
+    # All-empty (total == 0) ONLY ragged outputs -> 0 rows with expected columns
+    df_zero_rag = load_dataframe("chunks", "emb", run_folder=tmp_path / "zero", backend=backend)
+    assert len(df_zero_rag) == 0
+    assert set(df_zero_rag.columns) == {"doc", "j", "chunks", "emb"}
+
+
+def test_dataframe_duplicate_and_unhashable_parent_coords() -> None:
+    # Duplicate parent values must join by parent position, NOT duplicate-Cartesian
+    pipeline = _make_basic_pipeline()
+    results = pipeline.map({"doc": ["a b", "a b"]}, parallel=False, storage="dict")
+    df = results.to_dataframe()
+    assert len(df) == 4  # NOT 8!
+    assert df["j"].tolist() == [0, 1, 0, 1]
+    assert df["summary"].tolist() == [2, 2, 2, 2]
+
+    # Unhashable parent values (lists) must not fail during MultiIndex or join
+    @pipefunc(output_name="items", mapspec="xs[i] -> items[i, j*]")
+    def expand(xs: list[int]) -> list[int]:
+        return [v * 10 for v in xs]
+
+    @pipefunc(output_name="total", mapspec="items[i, :] -> total[i]")
+    def agg(items: np.ndarray) -> int:
+        return int(np.sum(items))
+
+    p_unhash = Pipeline([expand, agg])
+    r_unhash = p_unhash.map({"xs": [[1, 2], [3]]}, parallel=False, storage="dict")
+    df_unhash = r_unhash.to_dataframe()
+    assert len(df_unhash) == 3
+    assert df_unhash["items"].tolist() == [10, 20, 30]
+    assert df_unhash["total"].tolist() == [30, 30, 30]
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_xarray_dataframe_multi_parent_broadcast_internal_and_root_ragged(
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    # 1. Multi-parent: y[a, b, j*] + s[a, b]
+    @pipefunc(output_name="y", mapspec="a_in[a], b_in[b] -> y[a, b, j*]")
+    def prod_2d(a_in: int, b_in: int) -> list[int]:
+        return [a_in * 10 + b_in + k for k in range(a_in + b_in)]
+
+    @pipefunc(output_name="s", mapspec="y[a, b, :] -> s[a, b]")
+    def red_2d(y: np.ndarray) -> int:
+        return int(np.sum(y))
+
+    p_mp = Pipeline([prod_2d, red_2d])
+    r_mp = p_mp.map({"a_in": [1, 2], "b_in": [1, 2]}, parallel=False, storage="dict")
+    ds_mp = r_mp.to_xarray()
+    assert "a:b:j*" in ds_mp.dims
+    total_mp = r_mp["y"].output.total  # (1+1)+(1+2)+(2+1)+(2+2) = 12
+    assert ds_mp.sizes["a:b:j*"] == total_mp
+    df_mp = r_mp.to_dataframe(backend=backend)
+    assert len(df_mp) == total_mp  # NOT 12 * 4 = 48!
+
+    # 2. Extra broadcast axis: resp[i, j*, k] + summary[i, k]
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="resp", mapspec="chunks[i, j*], prompt[k] -> resp[i, j*, k]")
+    def apply(chunks: str, prompt: str) -> str:
+        return f"{prompt}:{chunks}"
+
+    @pipefunc(output_name="summary", mapspec="resp[i, :, k] -> summary[i, k]")
+    def red_bc(resp: np.ndarray) -> int:
+        return len(resp)
+
+    p_bc = Pipeline([split, apply, red_bc])
+    r_bc = p_bc.map(
+        {"doc": ["a b", "c d e"], "prompt": ["P0", "P1"]},
+        parallel=False,
+        storage="dict",
+    )
+    ds_bc = r_bc.to_xarray()
+    assert ds_bc["resp"].dims == ("i:j*", "k")
+    df_bc = r_bc.to_dataframe(backend=backend)
+    assert len(df_bc) == 5 * 2  # total * len(k), NOT 5 * 2 * 2!
+    assert set(df_bc.columns) == {"doc", "j", "prompt", "chunks", "resp", "summary"}
+
+    # 3. Consumer internal_shape: vec[i, j*, d] + summary[i]
+    @pipefunc(output_name="vec", mapspec="chunks[i, j*] -> vec[i, j*, d]", internal_shape=(3,))
+    def make_vec(chunks: str) -> list[int]:
+        return [len(chunks), 0, 1]
+
+    @pipefunc(output_name="count", mapspec="chunks[i, :] -> count[i]")
+    def count_chunks(chunks: np.ndarray) -> int:
+        return len(chunks)
+
+    p_int = Pipeline([split, make_vec, count_chunks])
+    r_int = p_int.map({"doc": ["hi there", "z"]}, parallel=False, storage="dict")
+    ds_int = r_int.to_xarray()
+    assert ds_int["vec"].dims == ("i:j*", "d")
+    df_int = r_int.to_dataframe(backend=backend)
+    assert len(df_int) == 3 * 3  # total * D, NOT 3 * 3 * 2!
+
+    # 4. Root ragged input -> consumer + reducer (from results AND run_folder)
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def dbl(chunks: int) -> int:
+        return chunks * 2
+
+    @pipefunc(output_name="total", mapspec="emb[i, :] -> total[i]")
+    def tot(emb: np.ndarray) -> int:
+        return int(np.sum(emb))
+
+    p_root = Pipeline([dbl, tot])
+    raw_inputs = {"chunks": [[1, 2], [3]]}
+    r_root = p_root.map(
+        raw_inputs,
+        run_folder=tmp_path / "root",
+        parallel=False,
+        storage="file_array",
+    )
+    ds_root = xarray_dataset_from_results(raw_inputs, r_root, p_root)
+    assert "chunks" in ds_root.coords
+    assert "i:j*" in ds_root.dims
+    df_root = r_root.to_dataframe(backend=backend)
+    df_root_disk = load_dataframe(run_folder=tmp_path / "root", backend=backend)
+    assert len(df_root) == 3
+    assert len(df_root_disk) == 3
+    assert set(df_root.columns) == {"i", "j", "chunks", "emb", "total"}
+
+
+def test_xarray_dataframe_dynamic_upstream_and_two_ragged_dims() -> None:
+    # Dynamic upstream intermediate `... -> x[i]` feeding ragged producer + two ragged dims on `i`
+    @pipefunc(output_name="x", mapspec="... -> x[i]")
+    def gen(n: int) -> list[int]:
+        return list(range(1, n + 1))
+
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod_a(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(output_name="b", mapspec="x[i] -> b[i, k*]")
+    def prod_b(x: int) -> list[int]:
+        return [x * 10]
+
+    @pipefunc(output_name="total_a")
+    def total_a(a: RaggedArray) -> int:
+        return a.total
+
+    pipeline = Pipeline([gen, prod_a, prod_b, total_a])
+    results = pipeline.map({"n": 3}, parallel=False, storage="dict")
+    ds = results.to_xarray()
+    assert "i:j*" in ds.dims
+    assert "i:k*" in ds.dims
+    df = results.to_dataframe()
+    assert "x_x" not in df.columns
+    assert "x_y" not in df.columns
+    assert len(df) == 1 + 2 + 3  # sum_i (len_a[i] * len_b[i]), NOT 6 * 3 * 3!
+    assert df["total_a"].tolist() == [6] * 6
+
+
+def test_xarray_dataframe_mixed_coord_non_mapspec_ragged_and_root_join(tmp_path: Path) -> None:
+    # Mixed (parent, broadcast) input `weights[i, k]` + non-mapspec output returning RaggedArray
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(
+        output_name="weighted",
+        mapspec="chunks[i, j*], weights[i, k] -> weighted[i, j*, k]",
+    )
+    def weight(chunks: str, weights: float) -> float:
+        return len(chunks) * weights
+
+    @pipefunc(output_name="raw_copy")
+    def passthrough(chunks: RaggedArray) -> RaggedArray:
+        return chunks
+
+    pipeline = Pipeline([split, weight, passthrough])
+    inputs = {"doc": ["hi there", "z"], "weights": np.array([[1.0, 2.0], [3.0, 4.0]])}
+    run_folder = tmp_path / "mixed_coord"
+    results = pipeline.map(inputs, run_folder=run_folder, parallel=False, storage="file_array")
+
+    da = load_xarray("weighted", pipeline.mapspecs(), inputs, run_folder=run_folder)
+    assert da.dims == ("i:j*", "k")
+    assert "weights" in da.coords
+
+    ds = results.to_xarray()
+    assert ds["weighted"].dims == ("i:j*", "k")
+    assert ds["raw_copy"].dims == ()
+
+    df = results.to_dataframe()
+    assert len(df) == 3 * 2  # total(3) * K(2)
+    assert isinstance(df["raw_copy"].iloc[0], RaggedArray)
+
+    # Root ragged input joined with parent-level regular input `meta[i]`
+    @pipefunc(output_name="score", mapspec="chunks[i, j*], meta[i] -> score[i, j*]")
+    def score(chunks: int, meta: int) -> int:
+        return chunks + meta
+
+    p_root_join = Pipeline([score])
+    r_join = p_root_join.map(
+        {"chunks": [[1, 2], [], [3]], "meta": [10, 20, 30]},
+        parallel=False,
+        storage="dict",
+    )
+    assert r_join["score"].output.to_list() == [[11, 12], [], [33]]
+    df_join = r_join.to_dataframe()
+    assert len(df_join) == 3  # 2 + 0 + 1 (no parent-only data var)
+    assert df_join["score"].tolist() == [11, 12, 33]

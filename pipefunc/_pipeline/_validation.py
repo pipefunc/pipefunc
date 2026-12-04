@@ -70,23 +70,23 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                 if _mapspec_is_generated(node, dep):
                     # NOTE: We cannot check the type-hints for auto-generated MapSpecs
                     continue
-                if _mapspec_with_internal_shape(node, parameter_name):
+                if _is_whole_ragged_consumption(node, dep, parameter_name):
+                    from pipefunc.map._ragged import RaggedArray
+
+                    output_type: object = RaggedArray
+                elif _mapspec_with_internal_shape(node, parameter_name):
                     # NOTE: We cannot verify the type hints because the output
                     # might be any iterable instead of an Array as returned by
                     # a map operation.
                     continue
-                output_type = output_types[parameter_name]
-                if (
-                    _axis_is_reduced(node, dep, parameter_name)
-                    and not is_object_array_type(output_type)
-                    and not isinstance(output_type, Unresolvable)
-                    and output_type is not NoAnnotation
-                ):
-                    if _is_whole_ragged_consumption(node, dep, parameter_name):
-                        from pipefunc.map._ragged import RaggedArray
-
-                        output_type = RaggedArray
-                    else:
+                else:
+                    output_type = output_types[parameter_name]
+                    if (
+                        _axis_is_reduced(node, dep, parameter_name)
+                        and not is_object_array_type(output_type)
+                        and not isinstance(output_type, Unresolvable)
+                        and output_type is not NoAnnotation
+                    ):
                         output_type = Array[output_type]  # type: ignore[valid-type]
                 if not is_type_compatible(output_type, input_type):
                     msg = (
