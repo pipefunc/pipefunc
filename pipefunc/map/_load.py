@@ -8,7 +8,6 @@ import numpy as np
 from pipefunc._utils import (
     at_least_tuple,
     load,
-    pandas_to_polars,
     requires,
 )
 from pipefunc.helpers import FileValue
@@ -48,20 +47,26 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
     """
     run_info = RunInfo.load(run_folder)
     store = run_info.init_store()
-    outputs = []
-    for output_name in output_names:
-        val = maybe_load_data(_load_from_store(output_name, store).value)
-        if output_name in run_info.ragged_layouts and isinstance(val, np.ndarray):
-            layout = run_info.ragged_layouts[output_name]
-            meta = run_info.ragged_meta.get(output_name)
-            val = RaggedArray(
-                val,
-                layout,
-                logical_axes=meta.logical_axes if meta is not None else None,
-                extra_axes=meta.extra_axes if meta is not None else None,
-            )
-        outputs.append(val)
+    outputs = [_load_output_from_store(name, run_info, store) for name in output_names]
     return outputs[0] if len(output_names) == 1 else outputs
+
+
+def _load_output_from_store(
+    output_name: str,
+    run_info: RunInfo,
+    store: dict[str, StoreType],
+) -> Any:
+    val = maybe_load_data(_load_from_store(output_name, store).value)
+    if output_name in run_info.ragged_layouts and isinstance(val, np.ndarray):
+        layout = run_info.ragged_layouts[output_name]
+        meta = run_info.ragged_meta.get(output_name)
+        return RaggedArray(
+            val,
+            layout,
+            logical_axes=meta.logical_axes if meta is not None else None,
+            extra_axes=meta.extra_axes if meta is not None else None,
+        )
+    return val
 
 
 def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
@@ -121,6 +126,7 @@ def load_xarray_dataset(
         run_folder=run_folder,
         output_names=output_names or None,  # type: ignore[arg-type]
         load_intermediate=load_intermediate,
+        _run_info=run_info,
     )
 
 
@@ -148,20 +154,14 @@ def load_dataframe(
         A DataFrame from the selected backend containing the outputs of the pipeline run.
 
     """
-    from .xarray import xarray_dataset_to_dataframe
+    from .xarray import _dataset_to_dataframe
 
     ds = load_xarray_dataset(
         *output_names,
         run_folder=run_folder,
         load_intermediate=load_intermediate,
     )
-    df = xarray_dataset_to_dataframe(ds)
-    if backend == "pandas":
-        return df
-    if backend == "polars":
-        return pandas_to_polars(df)
-    msg = f"Unknown backend '{backend}'. Expected 'pandas' or 'polars'."  # pragma: no cover
-    raise ValueError(msg)  # pragma: no cover
+    return _dataset_to_dataframe(ds, backend=backend)
 
 
 def maybe_load_data(x: Any) -> Any:

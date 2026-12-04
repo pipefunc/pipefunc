@@ -258,7 +258,8 @@ When `run_folder` is provided, `pipefunc` stores CSR layout metadata in
 `run_info.json` and the `offsets` arrays in `ragged_offsets.npz`. Passing
 `resume=True` reloads existing ragged layouts, skips already-completed consumer
 elements, and raises a `ValueError` if a resumed run attempts to reuse stale
-disk data with a mismatched layout or row lengths.
+disk data with a mismatched layout, mismatched row lengths, or expanded
+`fixed_indices` on an already-persisted partial ragged output.
 
 ## `xarray` and DataFrame Export
 
@@ -272,6 +273,9 @@ Ragged outputs integrate with {meth}`~pipefunc.map.ResultDict.to_xarray`,
   represented on a composite dimension named `i:j*` (or `a:b:j*` for
   multi-parent arrays) with a MultiIndex coordinate pairing the parent
   coordinate values and the per-parent ragged index `0 .. len_p - 1`.
+  Independent ragged outputs with distinct CSR layouts on the same axis
+  spelling automatically receive distinct composite dimensions (such as `i:j*`
+  and `i:j*#2`) and join relationally on their shared parent positions.
 - **No Cartesian-product blowup in DataFrames**: when a pipeline mixes ragged
   variables (on `i:j*`, length `total`) with parent-level variables (on `i`,
   length `N`), naive `ds.to_dataframe()` would compute a Cartesian product of
@@ -303,8 +307,11 @@ The following patterns are explicitly rejected in V1 with a `ValueError`,
   **at most one distinct ragged axis per `MapSpec`** (`a[i, j*] -> b[i, k*]`
   and `doc[i] -> a[i, j*], b[i, k*]` are rejected). Separate pipeline steps may
   introduce different ragged axes (for example `a[i, j*]` and `b[i, k*]`).
-- **At least one regular parent axis is required** (`... -> x[j*]` and
-  `x[j*] -> y[j*]` are rejected).
+- **At least one regular parent axis is required, and parent axes must precede
+  `j*`** (`... -> x[j*]`, `x[j*] -> y[j*]`, and `x[i] -> rev[j*, i]` are
+  rejected). Extra regular broadcast axes such as `k` may appear before or
+  after `(parent_axes..., j*)` (for example `resp[k, i, j*]` or
+  `resp[i, j*, k]`).
 - **No extra internal axes or `internal_shape` on ragged producers**
   (`a[i] -> x[i, j*, k]` and `internal_shape=...` on a producer are rejected;
   `internal_shape` on ragged **consumers** is supported).
@@ -314,13 +321,15 @@ The following patterns are explicitly rejected in V1 with a `ValueError`,
   `ValueError`.
 - **No column slicing across a ragged axis** (`y[:, j*]` and `y[:, b, j*]` are
   rejected).
-- **No `fixed_indices` on a ragged axis**: `fixed_indices={"j": 0}` is
-  rejected. Fixing regular parent axes or extra broadcast axes
-  (`fixed_indices={"i": 1, "k": 0}` or `fixed_indices={"i": slice(0, 2)}`) is
-  supported.
+- **No `fixed_indices` on a ragged axis, and no expanding `fixed_indices` on
+  `resume=True`**: `fixed_indices={"j": 0}` is rejected. Fixing regular parent
+  axes or extra broadcast axes (`fixed_indices={"i": 1, "k": 0}` or
+  `fixed_indices={"i": slice(0, 2)}`) is supported, but `resume=True` refuses to
+  expand `fixed_indices` on an already-persisted partial ragged output.
 - **Adaptive integration**: {func}`~pipefunc.map.adaptive.create_learners` raises
   `NotImplementedError` on pipelines containing ragged `MapSpec`s.
-- **Disallowed producer row types**: returning a bare `str`, `bytes`,
-  `bytearray`, `dict`, or non-iterable scalar from a ragged producer raises
-  `TypeError` to prevent accidentally splitting strings into characters or
-  iterating dictionary keys.
+- **Reusable sequence row types required**: ragged producer rows must be
+  reusable sequences (`list`, `tuple`, or `np.ndarray`), not bare `str`,
+  `bytes`, `bytearray`, `dict`, non-iterable scalars, or one-shot
+  generators/iterators (which raise `TypeError` to prevent silently splitting
+  strings, iterating dictionary keys, or exhausting generators).

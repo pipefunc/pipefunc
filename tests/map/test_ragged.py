@@ -1911,3 +1911,392 @@ def test_arch2_ragged_layout_pickle_stays_tiny_after_parent_indices() -> None:
     assert reloaded == layout
     assert reloaded.flat_parent_for_flat(1_999_999) == 19
     assert len(reloaded.parent_indices) == 2_000_000
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_fix11_distinct_csr_layouts_same_axis_spelling(tmp_path: Path, backend: str) -> None:
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod_a(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(output_name="b", mapspec="x[i] -> b[i, j*]")
+    def prod_b(x: int) -> list[int]:
+        return [x] * (3 - x)
+
+    pipeline = Pipeline([prod_a, prod_b])
+
+    # Case 1: different totals (1 vs 2) -> must NOT raise alignment error
+    rf1 = tmp_path / "run_single"
+    res1 = pipeline.map({"x": [1]}, run_folder=rf1, parallel=False, storage="file_array")
+    for ds in (res1.to_xarray(), load_xarray_dataset(run_folder=rf1)):
+        assert ds["a"].dims == ("i:j*",)
+        assert ds["b"].dims == ("i:j*#2",)
+        assert ds.sizes["i:j*"] == 1
+        assert ds.sizes["i:j*#2"] == 2
+        assert "x:j" in ds.coords
+        assert "x:j#2" in ds.coords
+        assert ds["a"].to_numpy().tolist() == [1]
+        assert ds["b"].to_numpy().tolist() == [1, 1]
+
+    for df in (
+        res1.to_dataframe(backend=backend),
+        load_dataframe(run_folder=rf1, backend=backend),
+    ):
+        assert len(df) == 2
+        if backend == "pandas":
+            rows = list(
+                zip(df["x"], df["j"], df["a"], df["j#2"], df["b"]),
+            )
+        else:
+            rows = list(
+                zip(
+                    df["x"].to_list(),
+                    df["j"].to_list(),
+                    df["a"].to_list(),
+                    df["j#2"].to_list(),
+                    df["b"].to_list(),
+                ),
+            )
+        assert sorted(rows) == [(1, 0, 1, 0, 1), (1, 0, 1, 1, 1)]
+
+    # Case 2: equal totals (3 vs 3), different offsets ([0, 1, 3] vs [0, 2, 3])
+    # Must NOT pair elements from different parents by flat slot!
+    rf2 = tmp_path / "run_equal_total"
+    res2 = pipeline.map({"x": [1, 2]}, run_folder=rf2, parallel=False, storage="file_array")
+    for ds in (res2.to_xarray(), load_xarray_dataset(run_folder=rf2)):
+        assert ds["a"].dims == ("i:j*",)
+        assert ds["b"].dims == ("i:j*#2",)
+        assert ds.sizes["i:j*"] == 3
+        assert ds.sizes["i:j*#2"] == 3
+        assert ds["a"].to_numpy().tolist() == [1, 2, 2]
+        assert ds["b"].to_numpy().tolist() == [1, 1, 2]
+
+    for df in (
+        res2.to_dataframe(backend=backend),
+        load_dataframe(run_folder=rf2, backend=backend),
+    ):
+        # 1*2 + 2*1 = 4 exact relational rows on shared parent i
+        assert len(df) == 4
+        if backend == "pandas":
+            rows = list(zip(df["x"], df["j"], df["a"], df["j#2"], df["b"]))
+        else:
+            rows = list(
+                zip(
+                    df["x"].to_list(),
+                    df["j"].to_list(),
+                    df["a"].to_list(),
+                    df["j#2"].to_list(),
+                    df["b"].to_list(),
+                ),
+            )
+        assert sorted(rows) == [
+            (1, 0, 1, 0, 1),
+            (1, 0, 1, 1, 1),
+            (2, 0, 2, 0, 2),
+            (2, 1, 2, 0, 2),
+        ]
+        # Every row must match parent x for BOTH a and b
+        assert all(x == a == b for x, _, a, _, b in rows)
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_fix11_distinct_csr_layouts_empty_parent_and_consumers(backend: str) -> None:
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod_a(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(output_name="b", mapspec="x[i] -> b[i, j*]")
+    def prod_b(x: int) -> list[int]:
+        return [x] * (3 - x)
+
+    pipeline = Pipeline([prod_a, prod_b])
+    # One producer has an empty row for parent 0 while the other has 3 rows
+    res3 = pipeline.map({"x": [0, 2]}, parallel=False, storage="dict")
+    df3 = res3.to_dataframe(backend=backend)
+    # parent 0: 0 rows in a, 3 rows in b -> outer join gives 3 rows with a=null, x=0, b=0
+    # parent 1: 2 rows in a, 1 row in b -> 2 rows with a=2, x=2, b=2
+    assert len(df3) == 5
+    if backend == "pandas":
+        p0 = df3[df3["x"] == 0]
+        assert len(p0) == 3
+        assert p0["a"].isna().all()
+        assert p0["b"].tolist() == [0, 0, 0]
+        p1 = df3[df3["x"] == 2]
+        assert len(p1) == 2
+        assert p1["a"].tolist() == [2.0, 2.0]
+        assert p1["b"].tolist() == [2, 2]
+    else:
+        import polars as pl
+
+        p0 = df3.filter(pl.col("x") == 0)
+        assert len(p0) == 3
+        assert all(v is None or np.isnan(v) for v in p0["a"].to_list())
+        assert p0["b"].to_list() == [0, 0, 0]
+        p1 = df3.filter(pl.col("x") == 2)
+        assert len(p1) == 2
+        assert p1["a"].to_list() == [2.0, 2.0]
+        assert p1["b"].to_list() == [2, 2]
+
+    # Case 4: downstream consumers on each distinct layout share ONLY their own domain
+    @pipefunc(output_name="a2", mapspec="a[i, j*] -> a2[i, j*]")
+    def inc_a(a: int) -> int:
+        return a + 10
+
+    @pipefunc(output_name="b2", mapspec="b[i, j*] -> b2[i, j*]")
+    def inc_b(b: int) -> int:
+        return b + 100
+
+    p_cons = Pipeline([prod_a, inc_a, prod_b, inc_b])
+    res_c = p_cons.map({"x": [1, 2]}, parallel=False, storage="dict")
+    ds_c = res_c.to_xarray()
+    assert ds_c["a"].dims == ds_c["a2"].dims == ("i:j*",)
+    assert ds_c["b"].dims == ds_c["b2"].dims == ("i:j*#2",)
+    df_c = res_c.to_dataframe(backend=backend)
+    assert len(df_c) == 4
+    cols_c = [
+        df_c[k].tolist() if backend == "pandas" else df_c[k].to_list()
+        for k in ("x", "a", "a2", "b", "b2")
+    ]
+    assert sorted(zip(*cols_c)) == [
+        (1, 1, 11, 1, 101),
+        (1, 1, 11, 1, 101),
+        (2, 2, 12, 2, 102),
+        (2, 2, 12, 2, 102),
+    ]
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_fix12_output_named_j_and_collision_with_j_idx(backend: str) -> None:
+    @pipefunc(output_name="j", mapspec="x[i] -> j[i, j*]")
+    def make_j(x: int) -> list[int]:
+        return [x * 10 + k for k in range(x)]
+
+    @pipefunc(output_name="count", mapspec="j[i, :] -> count[i]")
+    def count_j(j: np.ndarray) -> int:
+        return len(j)
+
+    pipeline = Pipeline([make_j, count_j])
+    res = pipeline.map({"x": [1, 2]}, parallel=False, storage="dict")
+    ds = res.to_xarray()
+    assert ds["j"].to_numpy().tolist() == [10, 20, 21]
+
+    df = res.to_dataframe(backend=backend)
+    assert "j" in df.columns
+    assert "j_idx" in df.columns
+    if backend == "pandas":
+        assert df["j"].tolist() == [10, 20, 21]
+        assert df["j_idx"].tolist() == [0, 0, 1]
+        assert df["x"].tolist() == [1, 2, 2]
+        assert df["count"].tolist() == [1, 2, 2]
+    else:
+        assert df["j"].to_list() == [10, 20, 21]
+        assert df["j_idx"].to_list() == [0, 0, 1]
+        assert df["x"].to_list() == [1, 2, 2]
+        assert df["count"].to_list() == [1, 2, 2]
+
+    # Also test when BOTH `j` and `j_idx` are real outputs -> ragged level gets `j_idx_2`
+    @pipefunc(output_name="j_idx", mapspec="j[i, j*] -> j_idx[i, j*]")
+    def make_j_idx(j: int) -> int:
+        return j + 100
+
+    p2 = Pipeline([make_j, make_j_idx])
+    df2 = p2.map({"x": [1, 2]}, parallel=False, storage="dict").to_dataframe(backend=backend)
+    assert {"x", "j", "j_idx", "j_idx_2"} <= set(df2.columns)
+    vals_j = df2["j"].tolist() if backend == "pandas" else df2["j"].to_list()
+    vals_j_idx = df2["j_idx"].tolist() if backend == "pandas" else df2["j_idx"].to_list()
+    vals_lvl = df2["j_idx_2"].tolist() if backend == "pandas" else df2["j_idx_2"].to_list()
+    assert vals_j == [10, 20, 21]
+    assert vals_j_idx == [110, 120, 121]
+    assert vals_lvl == [0, 0, 1]
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+def test_fix12_output_named_internal_pos_prefix_survives(backend: str) -> None:
+    @pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")
+    def make_rows(x: int) -> list[int]:
+        return [x * 10 + k for k in range(x)]
+
+    @pipefunc(output_name="__pipefunc_pos__i", mapspec="x[i] -> __pipefunc_pos__i[i]")
+    def make_pos_i(x: int) -> int:
+        return x * 100
+
+    @pipefunc(output_name="__pf_pos_i__", mapspec="rows[i, j*] -> __pf_pos_i__[i, j*]")
+    def make_pf_pos_i(rows: int) -> int:
+        return rows + 1
+
+    pipeline = Pipeline([make_rows, make_pos_i, make_pf_pos_i])
+    res = pipeline.map({"x": [0, 2]}, parallel=False, storage="dict")
+    df = res.to_dataframe(backend=backend)
+    assert "__pipefunc_pos__i" in df.columns
+    assert "__pf_pos_i__" in df.columns
+    if backend == "pandas":
+        assert df["x"].tolist() == [0, 2, 2]
+        assert df["__pipefunc_pos__i"].tolist() == [0, 200, 200]
+        assert np.isnan(df["__pf_pos_i__"].iloc[0])
+        assert df["__pf_pos_i__"].iloc[1:].tolist() == [21.0, 22.0]
+    else:
+        assert df["x"].to_list() == [0, 2, 2]
+        assert df["__pipefunc_pos__i"].to_list() == [0, 200, 200]
+        v0 = df["__pf_pos_i__"][0]
+        assert v0 is None or np.isnan(v0)
+        assert df["__pf_pos_i__"].to_list()[1:] == [21.0, 22.0]
+
+
+@pytest.mark.parametrize("backend", ["pandas", *(["polars"] if has_polars else [])])
+@pytest.mark.parametrize(
+    ("mode", "expected_rows"),
+    [
+        ("nan_empty", [(1.75, 1, 10.0), (float("nan"), 0, float("nan"))]),
+        (
+            "first_empty",
+            [(1.75, 0, float("nan")), (float("nan"), 2, 20.0), (float("nan"), 2, 30.0)],
+        ),
+        ("both_nonempty", [(1.75, 1, 10.0), (float("nan"), 2, 20.0), (float("nan"), 2, 30.0)]),
+    ],
+)
+def test_fix12_fractional_and_nan_parent_coords_preserved(
+    backend: str,
+    mode: str,
+    expected_rows: list[tuple[float, int, float]],
+) -> None:
+    @pipefunc(output_name="rows", mapspec="x[x] -> rows[x, j*]")
+    def make_rows(x: float) -> list[int]:
+        if mode == "nan_empty":
+            return [] if np.isnan(x) else [10]
+        if mode == "first_empty":
+            return [20, 30] if np.isnan(x) else []
+        return [20, 30] if np.isnan(x) else [10]
+
+    @pipefunc(output_name="count", mapspec="rows[x, :] -> count[x]")
+    def count_rows(rows: np.ndarray) -> int:
+        return len(rows)
+
+    pipeline = Pipeline([make_rows, count_rows])
+    res = pipeline.map({"x": [1.75, float("nan")]}, parallel=False, storage="dict")
+    df = res.to_dataframe(backend=backend)
+
+    assert len(df) == len(expected_rows)
+    if backend == "pandas":
+        assert pd.api.types.is_float_dtype(df["x"].dtype)
+        actual = list(zip(df["x"].tolist(), df["count"].tolist(), df["rows"].tolist()))
+    else:
+        import polars as pl
+
+        assert df["x"].dtype == pl.Float64
+        actual = list(zip(df["x"].to_list(), df["count"].to_list(), df["rows"].to_list()))
+
+    for (ax, ac, ar), (ex, ec, er) in zip(actual, expected_rows):
+        if np.isnan(ex):
+            assert np.isnan(ax) if backend == "pandas" else (ax is None or np.isnan(ax))
+        else:
+            assert ax == ex
+        assert ac == ec
+        if np.isnan(er):
+            assert np.isnan(ar) if backend == "pandas" else (ar is None or np.isnan(ar))
+        else:
+            assert ar == er
+
+    if mode == "nan_empty":
+        # Also test with string ragged values (triggers Polars fallback when PyArrow is absent)
+        @pipefunc(output_name="tags", mapspec="x[x] -> tags[x, j*]")
+        def make_tags(x: float) -> list[str]:
+            return [] if np.isnan(x) else ["ok"]
+
+        @pipefunc(output_name="n_tags", mapspec="tags[x, :] -> n_tags[x]")
+        def count_tags(tags: np.ndarray) -> int:
+            return len(tags)
+
+        df_str = (
+            Pipeline([make_tags, count_tags])
+            .map(
+                {"x": [1.75, float("nan")]},
+                parallel=False,
+                storage="dict",
+            )
+            .to_dataframe(backend=backend)
+        )
+        xs = df_str["x"].tolist() if backend == "pandas" else df_str["x"].to_list()
+        tags_out = df_str["tags"].tolist() if backend == "pandas" else df_str["tags"].to_list()
+        assert xs[0] == 1.75
+        assert np.isnan(xs[1]) if backend == "pandas" else (xs[1] is None or np.isnan(xs[1]))
+        assert tags_out[0] == "ok"
+        assert pd.isna(tags_out[1]) if backend == "pandas" else tags_out[1] is None
+
+
+@pytest.mark.skipif(not has_polars, reason="polars not installed")
+def test_fix13_polars_without_pyarrow_preserves_dict_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import polars as pl
+
+    def _no_pyarrow(_df: Any) -> Any:
+        msg = "pyarrow is required"
+        raise ImportError(msg)
+
+    monkeypatch.setattr(pl, "from_pandas", _no_pyarrow)
+
+    # 1. Regular mapped output returning dicts -> MUST stay pl.Object, NOT coerced to Struct
+    @pipefunc(output_name="d", mapspec="x[i] -> d[i]")
+    def make_dict(x: int) -> dict[str, int]:
+        return {"a": 1} if x == 0 else {"b": 2}
+
+    p_reg = Pipeline([make_dict])
+    df_reg = p_reg.map({"x": [0, 1]}, parallel=False, storage="dict").to_dataframe(backend="polars")
+    assert df_reg["d"].dtype == pl.Object
+    assert df_reg["d"].to_list() == [{"a": 1}, {"b": 2}]
+
+    # 2. Ragged outer-joined output returning dicts with an empty row -> stays pl.Object, None for empty
+    @pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")
+    def make_ragged_dicts(x: int) -> list[dict[str, int]]:
+        if x == 0:
+            return [{"a": 1}]
+        if x == 1:
+            return []
+        return [{"b": 2}]
+
+    @pipefunc(output_name="cnt", mapspec="rows[i, :] -> cnt[i]")
+    def count_rows(rows: np.ndarray) -> int:
+        return len(rows)
+
+    p_rag = Pipeline([make_ragged_dicts, count_rows])
+    df_rag = p_rag.map({"x": [0, 1, 2]}, parallel=False, storage="dict").to_dataframe(
+        backend="polars",
+    )
+    assert df_rag["rows"].dtype == pl.Object
+    assert df_rag["rows"].to_list() == [{"a": 1}, None, {"b": 2}]
+    assert df_rag["cnt"].to_list() == [1, 0, 1]
+
+
+def test_arch4_load_xarray_dataset_loads_run_info_and_store_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = _make_basic_pipeline()
+    pipeline.map(
+        {"doc": ["hello world", "", "single"]},
+        run_folder=tmp_path,
+        parallel=False,
+        storage="file_array",
+    )
+    load_calls = 0
+    store_calls = 0
+    orig_load = RunInfo.load
+    orig_init_store = RunInfo.init_store
+
+    def _counting_load(cls: type[RunInfo], run_folder: str | Path) -> RunInfo:
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load.__func__(cls, run_folder)  # type: ignore[attr-defined]
+
+    def _counting_init_store(self: RunInfo) -> Any:
+        nonlocal store_calls
+        store_calls += 1
+        return orig_init_store(self)
+
+    monkeypatch.setattr(RunInfo, "load", classmethod(_counting_load))
+    monkeypatch.setattr(RunInfo, "init_store", _counting_init_store)
+
+    ds = load_xarray_dataset(run_folder=tmp_path)
+    assert set(ds.data_vars) == {"chunks", "emb", "summary"}
+    assert load_calls == 1
+    assert store_calls == 1

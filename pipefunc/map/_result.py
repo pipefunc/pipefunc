@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args, get_origin
 
 import numpy as np
 
-from pipefunc._utils import pandas_to_polars, requires
+from pipefunc._utils import requires
 
 from ._ragged import RaggedArray
 from ._storage_array._base import StorageBase
@@ -183,15 +183,9 @@ class ResultDict(dict[str, Result]):
             load_intermediate=load_intermediate,
             type_cast=type_cast,
         )
-        from .xarray import xarray_dataset_to_dataframe
+        from .xarray import _dataset_to_dataframe
 
-        df = xarray_dataset_to_dataframe(ds)
-        if backend == "pandas":
-            return df
-        if backend == "polars":
-            return pandas_to_polars(df)
-        msg = f"Unknown backend '{backend}'. Expected 'pandas' or 'polars'."  # pragma: no cover
-        raise ValueError(msg)  # pragma: no cover
+        return _dataset_to_dataframe(ds, backend=backend)
 
 
 def _target_cast_dtype(annotation: Any, output: Any) -> Any | None:
