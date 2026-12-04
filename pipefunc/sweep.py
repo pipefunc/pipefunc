@@ -371,12 +371,10 @@ class MultiSweep(Sweep):
         return self.combine(other)
 
     def combine(self, other: Sweep) -> MultiSweep:
-        """Add another sweep to this `MultiSweep`."""
+        """Return a new `MultiSweep` with another sweep added; this `MultiSweep` is not modified."""
         if isinstance(other, MultiSweep):
-            self.sweeps.extend(other.sweeps)
-        else:
-            self.sweeps.append(other)
-        return self
+            return MultiSweep(*self.sweeps, *other.sweeps)
+        return MultiSweep(*self.sweeps, other)
 
 
 def _check_dim_lengths(seqs: Sequence[Sequence[Any]], dims: tuple[str, ...]) -> None:
