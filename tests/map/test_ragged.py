@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from pipefunc import Pipeline, RaggedArray, pipefunc
+from pipefunc._run_status import status_from_run_folder
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 from pipefunc.map import (
     MapSpec,
@@ -30,6 +31,13 @@ from pipefunc.map import (
     RaggedArray as MapRaggedArray,
 )
 from pipefunc.map._ragged import RaggedLayout, validate_ragged_row
+from pipefunc.map._ragged_io import (
+    ragged_staging_dir,
+    read_ragged_storage_flat,
+    read_unresolved_ragged_slice,
+    stage_producer_parent,
+)
+from pipefunc.map._storage_array._dict import DictArray
 from pipefunc.map.xarray import load_xarray, xarray_dataset_from_results
 
 if TYPE_CHECKING:
@@ -70,6 +78,24 @@ def _r2_fail_at_k0_dynamic(chunks: int, k: int) -> np.ndarray:
         msg = f"fail at k=0 for {chunks}"
         raise ValueError(msg)
     return np.array([chunks, chunks + 1])
+
+
+@pipefunc(output_name="summary", mapspec="out[i, :, k, :] -> summary[i, k]")
+def _r2_sum_dynamic_out(out: np.ndarray) -> int:
+    return int(np.sum(out))
+
+
+@pipefunc(
+    output_name=("chunks", "count"),
+    mapspec="x[i] -> chunks[i, j*], count[i]",
+)
+def _r3_mixed_producer_with_drift(x: int, mode_file: str) -> tuple[list[int], int]:
+    from pathlib import Path
+
+    mode = Path(mode_file).read_text(encoding="utf-8").strip()
+    if mode == "drift":
+        return [x * 100] * (x + 2), 900 + x
+    return [x * 10 + j for j in range(x)], 100 * x + x
 
 
 def _make_basic_pipeline() -> Pipeline:
@@ -2642,7 +2668,7 @@ def test_r2_finding3_all_error_dynamic_internal_shape_defers_and_resolves_on_res
     tmp_path: Path,
     storage: str,
 ) -> None:
-    """All-error Run 1 keeps internal_shape='?' unresolved; Run 2 resolves width=2 and flushes errors."""
+    """All-error Run 1 keeps '?' unresolved with no sidecar; Run 2 resolves width=2; Run 3 fills k=0."""
     if storage == "zarr_file_array" and not has_zarr:
         pytest.skip("zarr not installed")
 
@@ -2670,7 +2696,7 @@ def test_r2_finding3_all_error_dynamic_internal_shape_defers_and_resolves_on_res
         "k": [0, 1],
     }
 
-    # Run 1: only k=0 (all errors!) -> must NOT guess internal_shape=(1,)
+    # Run 1: only k=0 (all errors!) -> keeps '?' unresolved on disk, propagates in-run
     res1 = pipeline.map(
         inputs,
         run_folder=tmp_path,
@@ -2684,31 +2710,21 @@ def test_r2_finding3_all_error_dynamic_internal_shape_defers_and_resolves_on_res
     assert all(isinstance(res1["summary"].output[i, 0], PropagatedErrorSnapshot) for i in range(2))
     ri1 = RunInfo.load(tmp_path)
     assert ri1.resolved_shapes["out"] == (3, 2, "?")
-    assert set(ri1.pending_ragged_errors["out"]) == {0, 2, 4}
+    assert not (tmp_path / "_ragged_pending_errors").exists()
 
     loaded1 = load_outputs("out", run_folder=tmp_path)
-    assert loaded1.shape == (2, None, 2, 1)
-    assert loaded1.contains_error
-    assert isinstance(loaded1[0, 0, 0, 0], ErrorSnapshot)
-    assert isinstance(loaded1[1, 1, 0, 0], ErrorSnapshot)
-    assert np.ma.is_masked(loaded1[0, 0, 1, 0])
+    assert isinstance(loaded1, RaggedArray)
+    assert loaded1.shape == (2, None, 2, 0)
+    assert isinstance(loaded1.flat_data, np.ma.MaskedArray)
+    assert loaded1.flat_data.size == 0
 
-    # Re-running the same failing selection reuses pending errors without re-executing compute
-    calls_before_retry = len(calls)
-    res1_retry = pipeline.map(
-        inputs,
-        run_folder=tmp_path,
-        storage=storage,
-        persist_memory=(storage == "dict"),
-        error_handling="continue",
-        resume=True,
-        fixed_indices={"k": 0},
-        parallel=False,
-    )
-    assert len(calls) == calls_before_retry
-    assert res1_retry["out"].output.contains_error
+    if storage != "dict":
+        disk_status = status_from_run_folder(tmp_path)
+        assert disk_status["outputs"]["out"]["progress"] == 0.0
+        assert disk_status["outputs"]["out"]["complete"] is False
 
-    # Run 2: resume with k=1 -> resolves width=2, flushes k=0 errors at width=2!
+    # Run 2: resume with k=1 -> resolves true width=2 cleanly!
+    calls.clear()
     res2 = pipeline.map(
         inputs,
         run_folder=tmp_path,
@@ -2719,6 +2735,7 @@ def test_r2_finding3_all_error_dynamic_internal_shape_defers_and_resolves_on_res
         fixed_indices={"k": 1},
         parallel=False,
     )
+    assert len(calls) == 3
     assert res2["out"].output.shape == (2, None, 2, 2)
     assert res2["out"].output[0, :, 1].tolist() == [[1, 2]]
     assert res2["out"].output[1, :, 1].tolist() == [[2, 3], [3, 4]]
@@ -2726,25 +2743,40 @@ def test_r2_finding3_all_error_dynamic_internal_shape_defers_and_resolves_on_res
 
     ri2 = RunInfo.load(tmp_path)
     assert ri2.resolved_shapes["out"] == (3, 2, 2)
-    assert "out" not in ri2.pending_ragged_errors
-    assert not (tmp_path / "_ragged_pending_errors" / "out.cloudpickle").exists()
+    assert not (tmp_path / "_ragged_pending_errors").exists()
 
-    loaded2 = load_outputs("out", run_folder=tmp_path)
-    assert loaded2.shape == (2, None, 2, 2)
-    assert loaded2[0, :, 1].tolist() == [[1, 2]]
-    assert loaded2[1, :, 1].tolist() == [[2, 3], [3, 4]]
+    # Run 3: full resume re-runs ONLY the missing k=0 slice into the resolved width=2 storage
+    calls.clear()
+    res3 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=storage,
+        persist_memory=(storage == "dict"),
+        error_handling="continue",
+        resume=True,
+        parallel=False,
+    )
+    assert calls == [(1, 0), (2, 0), (3, 0)]
+    assert res3["out"].output.shape == (2, None, 2, 2)
+    assert res3["out"].output[0, :, 1].tolist() == [[1, 2]]
+    assert res3["out"].output[1, :, 1].tolist() == [[2, 3], [3, 4]]
+
+    loaded3 = load_outputs("out", run_folder=tmp_path)
+    assert loaded3.shape == (2, None, 2, 2)
+    assert loaded3[0, :, 1].tolist() == [[1, 2]]
+    assert loaded3[1, :, 1].tolist() == [[2, 3], [3, 4]]
     for parent_i, row_len in enumerate((1, 2)):
         for j in range(row_len):
-            assert isinstance(loaded2[parent_i, j, 0, 0], ErrorSnapshot)
-            assert isinstance(loaded2[parent_i, j, 0, 1], ErrorSnapshot)
+            assert isinstance(loaded3[parent_i, j, 0, 0], ErrorSnapshot)
+            assert isinstance(loaded3[parent_i, j, 0, 1], ErrorSnapshot)
 
 
 @pytest.mark.parametrize("storage", ["file_array", "zarr_file_array"])
-def test_r2_finding3_repeated_all_error_merges_and_full_resume_flushes(
+def test_r2_finding3_repeated_all_error_stays_unresolved_until_full_resume(
     tmp_path: Path,
     storage: str,
 ) -> None:
-    """Multiple all-error resumes merge pending errors; subsequent full resume resolves width=3."""
+    """Repeated all-error runs stay pending/unresolved on disk; full resume resolves width=3."""
     if storage == "zarr_file_array" and not has_zarr:
         pytest.skip("zarr not installed")
 
@@ -2765,7 +2797,7 @@ def test_r2_finding3_repeated_all_error_merges_and_full_resume_flushes(
     pipeline = Pipeline([compute])
     inputs = {"chunks": RaggedArray.from_lists([[1], [2, 3]]), "k": [0, 1, 2]}
 
-    # Run 1: k=0 fails
+    # Run 1: k=0 fails -> remains pending/0% on disk with no sidecar
     res1 = pipeline.map(
         inputs,
         run_folder=tmp_path,
@@ -2776,9 +2808,13 @@ def test_r2_finding3_repeated_all_error_merges_and_full_resume_flushes(
     )
     assert res1["out"].output.contains_error
     assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 3, "?")
+    assert not (tmp_path / "_ragged_pending_errors").exists()
+    st1 = status_from_run_folder(tmp_path)
+    assert st1["status"] == "pending"
+    assert st1["outputs"]["out"]["progress"] == 0.0
 
-    # Run 2: k=1 also fails -> merges pending errors, still unresolved
-    pipeline.map(
+    # Run 2: k=1 also fails -> still unresolved, empty masked RaggedArray on disk
+    res2 = pipeline.map(
         inputs,
         run_folder=tmp_path,
         storage=storage,
@@ -2787,11 +2823,14 @@ def test_r2_finding3_repeated_all_error_merges_and_full_resume_flushes(
         fixed_indices={"k": 1},
         parallel=False,
     )
-    ri2 = RunInfo.load(tmp_path)
-    assert ri2.resolved_shapes["out"] == (3, 3, "?")
-    assert len(ri2.pending_ragged_errors["out"]) == 6
+    assert res2["out"].output.contains_error
+    assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 3, "?")
+    assert not (tmp_path / "_ragged_pending_errors").exists()
+    loaded2 = load_outputs("out", run_folder=tmp_path)
+    assert loaded2.shape == (2, None, 3, 0)
+    assert isinstance(loaded2.flat_data, np.ma.MaskedArray)
 
-    # Run 3: full resume (no fixed_indices) -> only k=2 executes; k=0 and k=1 flushed at width=3!
+    # Run 3: full resume executes all slices, resolves width=3, and stores k=0/k=1 errors at width=3
     calls.clear()
     res3 = pipeline.map(
         inputs,
@@ -2801,7 +2840,7 @@ def test_r2_finding3_repeated_all_error_merges_and_full_resume_flushes(
         resume=True,
         parallel=False,
     )
-    assert calls == [2, 2, 2]  # k=0 and k=1 were NOT re-executed
+    assert sorted(calls) == [0, 0, 0, 1, 1, 1, 2, 2, 2]
     assert res3["out"].output.shape == (2, None, 3, 3)
     assert res3["out"].output[0, :, 2].tolist() == [[1, 2, 3]]
     assert res3["out"].output[1, :, 2].tolist() == [[2, 3, 4], [3, 4, 5]]
@@ -3030,11 +3069,13 @@ def test_r2_default_valued_root_ragged_array_xarray_and_dataframe_export(tmp_pat
 
 
 @pytest.mark.parametrize("storage", ["file_array", "dict", "zarr_file_array"])
+@pytest.mark.parametrize("return_results", [True, False])
 def test_r2_finding3_all_error_downstream_full_reducer_and_non_mapspec(
     tmp_path: Path,
     storage: str,
+    return_results: bool,
 ) -> None:
-    """Full all-error run with internal_shape='?' propagates errors to reducers & non-mapspec steps."""
+    """Full all-error run with '?' propagates in-run to reducers & non-mapspec; disk reload is empty."""
     if storage == "zarr_file_array" and not has_zarr:
         pytest.skip("zarr not installed")
 
@@ -3062,15 +3103,23 @@ def test_r2_finding3_all_error_downstream_full_reducer_and_non_mapspec(
         storage=storage,
         persist_memory=(storage == "dict"),
         error_handling="continue",
+        return_results=return_results,
         parallel=False,
     )
-    assert res["out"].output.contains_error
-    assert all(isinstance(v, PropagatedErrorSnapshot) for v in res["summary"].output)
-    assert isinstance(res["whole"].output, PropagatedErrorSnapshot)
+    if return_results:
+        assert res["out"].output.contains_error
+        assert all(isinstance(v, PropagatedErrorSnapshot) for v in res["summary"].output)
+        assert isinstance(res["whole"].output, PropagatedErrorSnapshot)
+    else:
+        assert res == {}
     assert RunInfo.load(tmp_path).resolved_shapes["out"] == (3, 1, "?")
+    assert not (tmp_path / "_ragged_pending_errors").exists()
 
     loaded = load_all_outputs(tmp_path)
-    assert loaded["out"].contains_error
+    assert isinstance(loaded["out"], RaggedArray)
+    assert loaded["out"].shape == (2, None, 1, 0)
+    assert isinstance(loaded["out"].flat_data, np.ma.MaskedArray)
+    assert loaded["out"].flat_data.size == 0
     assert all(isinstance(v, PropagatedErrorSnapshot) for v in loaded["summary"])
     assert isinstance(loaded["whole"], PropagatedErrorSnapshot)
 
@@ -3082,11 +3131,11 @@ def test_r2_finding3_parallel_return_results_false_all_error_then_resume(
     storage: str,
     executor_cls: type[ThreadPoolExecutor | ProcessPoolExecutor],
 ) -> None:
-    """Parallel + return_results=False preserves unresolved errors in Run 1 and flushes in Run 2."""
+    """Parallel + return_results=False propagates in-run errors, stays unresolved, resolves on resume."""
     if storage == "zarr_file_array" and not has_zarr:
         pytest.skip("zarr not installed")
 
-    pipeline = Pipeline([_r2_fail_at_k0_dynamic])
+    pipeline = Pipeline([_r2_fail_at_k0_dynamic, _r2_sum_dynamic_out])
     inputs = {"chunks": RaggedArray.from_lists([[1], [2, 3]]), "k": [0, 1]}
 
     with executor_cls(max_workers=2) as executor:
@@ -3103,7 +3152,14 @@ def test_r2_finding3_parallel_return_results_false_all_error_then_resume(
         assert res1 == {}
         ri1 = RunInfo.load(tmp_path)
         assert ri1.resolved_shapes["out"] == (3, 2, "?")
-        assert set(ri1.pending_ragged_errors["out"]) == {0, 2, 4}
+        assert not (tmp_path / "_ragged_pending_errors").exists()
+        st1 = status_from_run_folder(tmp_path)
+        assert st1["outputs"]["out"]["progress"] == 0.0
+        assert st1["outputs"]["out"]["complete"] is False
+        out1, summary1 = load_outputs("out", "summary", run_folder=tmp_path)
+        assert out1.shape == (2, None, 2, 0)
+        assert isinstance(out1.flat_data, np.ma.MaskedArray)
+        assert all(isinstance(summary1[i, 0], PropagatedErrorSnapshot) for i in range(2))
 
         res2 = pipeline.map(
             inputs,
@@ -3118,16 +3174,30 @@ def test_r2_finding3_parallel_return_results_false_all_error_then_resume(
         )
         assert res2 == {}
 
-    ri2 = RunInfo.load(tmp_path)
-    assert ri2.resolved_shapes["out"] == (3, 2, 2)
-    assert "out" not in ri2.pending_ragged_errors
+        # Full resume fills the remaining k=0 errors into the now-resolved width=2 storage
+        res3 = pipeline.map(
+            inputs,
+            run_folder=tmp_path,
+            storage=storage,
+            error_handling="continue",
+            resume=True,
+            parallel=True,
+            executor=executor,
+            return_results=False,
+        )
+        assert res3 == {}
 
-    loaded = load_outputs("out", run_folder=tmp_path)
+    ri3 = RunInfo.load(tmp_path)
+    assert ri3.resolved_shapes["out"] == (3, 2, 2)
+    assert not (tmp_path / "_ragged_pending_errors").exists()
+
+    loaded, summary3 = load_outputs("out", "summary", run_folder=tmp_path)
     assert loaded.shape == (2, None, 2, 2)
     assert loaded[0, :, 1].tolist() == [[1, 2]]
     assert loaded[1, :, 1].tolist() == [[2, 3], [3, 4]]
     assert isinstance(loaded[0, 0, 0, 0], ErrorSnapshot)
     assert isinstance(loaded[1, 1, 0, 1], ErrorSnapshot)
+    assert summary3[:, 1].tolist() == [3, 12]
 
 
 def test_r2_finding5_polars_fallback_without_pyarrow(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3209,3 +3279,461 @@ def test_r2_type_validation_ragged_reducer_with_extra_axes_vs_whole_ragged() -> 
         Pipeline([make_chunks, expand, reduce_whole_bad])
     with pytest.raises(TypeError, match="Inconsistent type annotations"):
         Pipeline([make_chunks, expand, consume_whole_bad])
+
+
+# ===========================================================================
+# Round 3 / Call 4 Regression Tests (Decisions A & B)
+# ===========================================================================
+
+
+def test_r3_dict_persist_memory_unresolved_all_error_and_downstream_abort_then_resume(
+    tmp_path: Path,
+) -> None:
+    """storage='dict' + persist_memory=True stays clean across unresolved '?' + downstream abort."""
+
+    class _SimulatedAbort(BaseException):
+        pass
+
+    abort_downstream = {"abort": False}
+
+    @pipefunc(
+        output_name="out",
+        mapspec="chunks[i, j*], k[k] -> out[i, j*, k, p]",
+        internal_shape="?",
+    )
+    def compute(chunks: int, k: int) -> np.ndarray:
+        if k == 0:
+            msg = f"fail at k=0 for {chunks}"
+            raise ValueError(msg)
+        return np.array([chunks, chunks + 10])
+
+    @pipefunc(output_name="final", mapspec="out[i, :, k, :] -> final[i, k]")
+    def finish(out: np.ndarray) -> int:
+        return int(np.sum(out))
+
+    # Part 1: error_handling='continue' with persist_memory=True and resume
+    pipe_cont = Pipeline([compute, finish])
+    inputs = {"chunks": RaggedArray.from_lists([[1], [2, 3]]), "k": [0, 1]}
+    res1 = pipe_cont.map(
+        inputs,
+        run_folder=tmp_path / "cont",
+        storage="dict",
+        persist_memory=True,
+        error_handling="continue",
+        fixed_indices={"k": 0},
+        parallel=False,
+    )
+    assert res1["out"].output.contains_error
+    assert all(isinstance(res1["final"].output[i, 0], PropagatedErrorSnapshot) for i in range(2))
+    assert not (tmp_path / "cont" / "_ragged_pending_errors").exists()
+    assert RunInfo.load(tmp_path / "cont").resolved_shapes["out"] == (3, 2, "?")
+    loaded1 = load_outputs("out", run_folder=tmp_path / "cont")
+    assert loaded1.shape == (2, None, 2, 0)
+    assert isinstance(loaded1.flat_data, np.ma.MaskedArray)
+
+    # Resume on k=1 -> resolves width=2 without lost or corrupted state
+    res2 = pipe_cont.map(
+        inputs,
+        run_folder=tmp_path / "cont",
+        storage="dict",
+        persist_memory=True,
+        error_handling="continue",
+        resume=True,
+        fixed_indices={"k": 1},
+        parallel=False,
+    )
+    assert res2["out"].output.shape == (2, None, 2, 2)
+    assert res2["out"].output[0, :, 1].tolist() == [[1, 11]]
+    assert res2["out"].output[1, :, 1].tolist() == [[2, 12], [3, 13]]
+    assert res2["final"].output[:, 1].tolist() == [12, 30]
+
+    # Part 2: Mid-run abort AFTER compute produces all-error unresolved '?'
+    # (aborts before _maybe_persist_memory); subsequent resume succeeds cleanly!
+    @pipefunc(output_name="abort_step", mapspec="k[k] -> abort_step[k]")
+    def abort_after_compute(k: int) -> int:
+        if abort_downstream["abort"]:
+            msg = "downstream abort"
+            raise _SimulatedAbort(msg)
+        return k + 1
+
+    abort_downstream["abort"] = True
+    pipe_abort = Pipeline([compute, abort_after_compute])
+    with pytest.raises(_SimulatedAbort, match="downstream abort"):
+        pipe_abort.map(
+            inputs,
+            run_folder=tmp_path / "abort",
+            storage="dict",
+            persist_memory=True,
+            error_handling="continue",
+            fixed_indices={"k": 0},
+            parallel=False,
+        )
+    assert not (tmp_path / "abort" / "_ragged_pending_errors").exists()
+    assert RunInfo.load(tmp_path / "abort").resolved_shapes["out"] == (3, 2, "?")
+
+    # Resume on k=1 after mid-run abort resolves width=2 without lost or corrupted state
+    abort_downstream["abort"] = False
+    res_rec = pipe_abort.map(
+        inputs,
+        run_folder=tmp_path / "abort",
+        storage="dict",
+        persist_memory=True,
+        error_handling="continue",
+        resume=True,
+        fixed_indices={"k": 1},
+        parallel=False,
+    )
+    assert res_rec["out"].output.shape == (2, None, 2, 2)
+    assert res_rec["out"].output[0, :, 1].tolist() == [[1, 11]]
+    assert res_rec["out"].output[1, :, 1].tolist() == [[2, 12], [3, 13]]
+    assert res_rec["abort_step"].output[1] == 2
+
+
+@pytest.mark.parametrize("return_results", [True, False])
+@pytest.mark.parametrize("mode", ["seq", "thread", "process"])
+def test_r3_finding2_mixed_producer_drift_preserves_regular_storage_and_cleans_staging(
+    tmp_path: Path,
+    return_results: bool,
+    mode: str,
+) -> None:
+    """Repair resume with drifted ragged lengths leaves regular count storage untouched."""
+    import shutil
+
+    mode_file = tmp_path / "mode.txt"
+    mode_file.write_text("initial", encoding="utf-8")
+    run_folder = tmp_path / "run"
+
+    pipeline = Pipeline([_r3_mixed_producer_with_drift])
+    inputs = {"x": [1, 2], "mode_file": str(mode_file)}
+
+    # Run 1: persist valid chunks + count=[101, 202]
+    pipeline.map(
+        inputs,
+        run_folder=run_folder,
+        storage="file_array",
+        return_results=return_results,
+        parallel=False,
+    )
+    orig_chunks, orig_count = load_outputs("chunks", "count", run_folder=run_folder)
+    assert orig_chunks.to_list() == [[10], [20, 21]]
+    assert orig_count.tolist() == [101, 202]
+
+    # Delete ONLY ragged storage to force a repair resume while count remains persisted
+    shutil.rmtree(run_folder / "outputs" / "chunks")
+    mode_file.write_text("drift", encoding="utf-8")
+
+    if mode == "seq":
+        with pytest.raises(ValueError, match="does not match persisted layout"):
+            pipeline.map(
+                inputs,
+                run_folder=run_folder,
+                storage="file_array",
+                resume=True,
+                return_results=return_results,
+                parallel=False,
+            )
+    else:
+        executor_cls = ThreadPoolExecutor if mode == "thread" else ProcessPoolExecutor
+        with (
+            executor_cls(max_workers=2) as executor,
+            pytest.raises(ValueError, match="does not match persisted layout"),
+        ):
+            pipeline.map(
+                inputs,
+                run_folder=run_folder,
+                storage="file_array",
+                resume=True,
+                return_results=return_results,
+                parallel=True,
+                executor=executor,
+            )
+
+    # Regular storage MUST be completely untouched (original [101, 202], never [901, 902])
+    persisted_count = load_outputs("count", run_folder=run_folder)
+    assert persisted_count.tolist() == [101, 202]
+    # Staging directory MUST be cleaned up on validation failure
+    assert not (run_folder / "_ragged_staging").exists()
+
+
+def test_r3_finding2_mixed_producer_crash_recovery_reuses_staged_bundle(tmp_path: Path) -> None:
+    """Crash recovery & pre-staged atomic bundle reuse for mixed ragged+regular producer."""
+    # Part 1: Natural crash during parent 1 (regular output must NOT be written yet)
+    fail_flag = {"fail": True}
+    calls: list[int] = []
+
+    @pipefunc(output_name=("chunks", "count"), mapspec="x[i] -> chunks[i, j*], count[i]")
+    def split_and_count(x: int) -> tuple[list[int], int]:
+        calls.append(x)
+        if x == 1 and fail_flag["fail"]:
+            msg = "crash on parent 1"
+            raise RuntimeError(msg)
+        return [x * 10 + j for j in range(x + 1)], (x + 1) * 100
+
+    run1_dir = tmp_path / "crash_run"
+    pipeline = Pipeline([split_and_count])
+    with pytest.raises(RuntimeError, match="crash on parent 1"):
+        pipeline.map(
+            {"x": [0, 1]},
+            run_folder=run1_dir,
+            storage="file_array",
+            return_results=False,
+            parallel=False,
+        )
+
+    # Parent 0 was staged atomically; regular storage has NO files written yet!
+    staging_dir = ragged_staging_dir(run1_dir, ("chunks", "count"))
+    assert (staging_dir / "0.cloudpickle").is_file()
+    count_dir = run1_dir / "outputs" / "count"
+    assert not count_dir.exists() or not any(count_dir.rglob("*.cloudpickle"))
+
+    fail_flag["fail"] = False
+    pipeline.map(
+        {"x": [0, 1]},
+        run_folder=run1_dir,
+        storage="file_array",
+        return_results=False,
+        resume=True,
+        parallel=False,
+    )
+    assert calls == [0, 1, 1]  # Parent 0 was NOT recomputed
+    chunks, count = load_outputs("chunks", "count", run_folder=run1_dir)
+    assert chunks.to_list() == [[0], [10, 11]]
+    assert count.tolist() == [100, 200]
+    assert not (run1_dir / "_ragged_staging").exists()
+
+    # Part 2: Direct stage_producer_parent pre-staging with count absent from regular storage
+    calls2: list[int] = []
+
+    @pipefunc(output_name=("chunks", "count"), mapspec="x[i] -> chunks[i, j*], count[i]")
+    def produce2(x: int) -> tuple[list[int], int]:
+        calls2.append(x)
+        return [x * 5, x * 5 + 1], x * 10
+
+    run2_dir = tmp_path / "prestaged_run"
+    pipeline2 = Pipeline([produce2])
+    RunInfo.create(
+        run2_dir,
+        pipeline2,
+        {"x": [0, 2]},
+        storage="file_array",
+        resume=False,
+    )
+    staging_dir2 = ragged_staging_dir(run2_dir, ("chunks", "count"))
+    stage_producer_parent(
+        staging_dir2,
+        0,
+        {"chunks": ([100, 101], False)},
+        {"count": 777},
+    )
+    assert not (run2_dir / "outputs" / "count").exists()
+
+    pipeline2.map(
+        {"x": [0, 2]},
+        run_folder=run2_dir,
+        storage="file_array",
+        return_results=False,
+        resume=True,
+        parallel=False,
+    )
+    assert calls2 == [2]  # Parent 0 was NOT recomputed
+    chunks2, count2 = load_outputs("chunks", "count", run_folder=run2_dir)
+    assert chunks2.to_list() == [[100, 101], [10, 11]]
+    assert count2.tolist() == [777, 20]
+    assert not (run2_dir / "_ragged_staging").exists()
+
+
+def _assert_slice_matches_reference(actual: Any, expected: Any, *, masked: bool) -> None:
+    if isinstance(expected, np.ma.core.MaskedConstant):
+        assert actual is np.ma.masked
+        return
+    if not isinstance(expected, np.ndarray):
+        assert not isinstance(actual, np.ndarray)
+        assert actual == expected
+        return
+    assert isinstance(actual, np.ndarray)
+    assert isinstance(actual, np.ma.MaskedArray) is masked
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    if masked:
+        assert np.array_equal(np.ma.getmaskarray(actual), np.ma.getmaskarray(expected))
+        valid = ~np.ma.getmaskarray(expected)
+        assert actual.data[valid].tolist() == expected.data[valid].tolist()
+    else:
+        assert actual.tolist() == expected.tolist()
+
+
+def test_r3_finding3_read_unresolved_ragged_slice_matches_flat_reference() -> None:
+    """read_unresolved_ragged_slice matches read_ragged_storage_flat(...)[key] across all modes."""
+    err_a = ErrorSnapshot(lambda: None, ValueError("a"), (), {})
+    err_b = ErrorSnapshot(lambda: None, ValueError("b"), (), {})
+    err_c = ErrorSnapshot(lambda: None, ValueError("c"), (), {})
+
+    cases: list[tuple[DictArray, dict[int, Any] | None, list[tuple[Any, ...]]]] = [
+        # 1. Standard 1D ext + 1D unresolved int
+        (
+            DictArray(None, shape=(6,), internal_shape=("?",), shape_mask=(True, False)),
+            {0: err_a, 3: err_b, 5: err_c},
+            [
+                (0, 0),
+                (1, 0),
+                (-1, 0),
+                (3, slice(None)),
+                (2, slice(None)),
+                (slice(1, 5), slice(None)),
+                (slice(5, 0, -2), 0),
+                (slice(2, 2), slice(None)),
+                (np.array([5, 1, 3, 0, 5], dtype=np.intp), slice(None)),
+                (np.array([-1, 0], dtype=np.intp), 0),
+                (np.array([], dtype=np.intp), slice(None)),
+                (np.array(3, dtype=np.intp), 0),
+                (np.array(2, dtype=np.intp), 0),
+                (3,),
+                (),
+            ],
+        ),
+        # 2. Multi-dim ext + unresolved int
+        (
+            DictArray(None, shape=(4, 3), internal_shape=("?",), shape_mask=(True, True, False)),
+            {0: err_a, 5: err_b, 11: err_c},
+            [
+                (0, 0, 0),
+                (1, 2, 0),
+                (1, 1, 0),
+                (-1, -1, slice(None)),
+                (1, slice(None), slice(None)),
+                (slice(None), 2, 0),
+                (slice(0, 3, 2), slice(2, 0, -1), slice(None)),
+                (np.array([0, 3, 1], dtype=np.intp), 2, slice(None)),
+                (np.array([0, 3], dtype=np.intp), slice(None), 0),
+                (np.array([[0, 1], [3, 2]], dtype=np.intp), np.array([0, 2], dtype=np.intp), 0),
+                (slice(None), np.array([2, 0], dtype=np.intp), slice(None)),
+            ],
+        ),
+        # 3. Interleaved shape_mask: (int?, ext0, int2, ext1)
+        (
+            DictArray(
+                None,
+                shape=(3, 2),
+                internal_shape=("?", 2),
+                shape_mask=(False, True, False, True),
+            ),
+            {1: err_a, 4: err_b},
+            [
+                (0, 0, 1, 1),
+                (0, 0, 0, 0),
+                (slice(None), 2, slice(None), 0),
+                (0, slice(None), slice(None), 1),
+                (slice(None), slice(0, 2), 1, slice(None)),
+                (slice(None), np.array([2, 0, 2], dtype=np.intp), slice(None), 0),
+                (0, np.array([0, 2], dtype=np.intp), slice(None), np.array([1, 0], dtype=np.intp)),
+                (np.array([0, 0], dtype=np.intp), slice(1, 3), slice(None), 0),
+            ],
+        ),
+        # 4. Empty ephemeral_errors (view_int '?' -> 0)
+        (
+            DictArray(None, shape=(4,), internal_shape=("?",), shape_mask=(True, False)),
+            None,
+            [
+                (0, slice(None)),
+                (slice(1, 3), slice(None)),
+                (np.array([0, 2], dtype=np.intp), slice(None)),
+                (np.array([], dtype=np.intp), slice(None)),
+            ],
+        ),
+        # 5. Unresolved external dim '?' -> 0
+        (
+            DictArray(None, shape=("?",), internal_shape=("?",), shape_mask=(True, False)),
+            {0: err_a},
+            [
+                (slice(None), slice(None)),
+                (np.array([], dtype=np.intp), slice(None)),
+            ],
+        ),
+    ]
+
+    for storage, errs, keys in cases:
+        for masked in (True, False):
+            ref_flat = read_ragged_storage_flat(storage, ephemeral_errors=errs, masked=masked)
+            for key in keys:
+                expected = ref_flat[key]
+                actual = read_unresolved_ragged_slice(
+                    storage,
+                    key,
+                    ephemeral_errors=errs,
+                    masked=masked,
+                )
+                _assert_slice_matches_reference(actual, expected, masked=masked)
+
+    # Out-of-bounds IndexError parity
+    s_oob = DictArray(None, shape=(3,), internal_shape=("?",), shape_mask=(True, False))
+    for bad_key in [(3, 0), (-4, 0), (0, 1), (0, 0, 0), (np.array([3], dtype=np.intp), 0)]:
+        with pytest.raises(IndexError):
+            read_unresolved_ragged_slice(s_oob, bad_key, ephemeral_errors={0: err_a}, masked=True)
+
+
+@pytest.mark.parametrize("return_results", [True, False])
+def test_r3_finding3_all_error_chain_is_linear_no_quadratic_flat_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    return_results: bool,
+) -> None:
+    """All-error '?' chain v[i, j*, :] -> w[i, j*] with N>=1000 does 0 flat reads during selection."""
+    import pipefunc.map._ragged_io as ragged_io
+    import pipefunc.map._run_ragged as run_ragged
+
+    n_parents = 16
+    per_parent = 64  # N = 1024 elements total
+    chunks_in = RaggedArray.from_lists(
+        [[p * per_parent + j for j in range(per_parent)] for p in range(n_parents)],
+    )
+    assert chunks_in.total == 1024
+
+    @pipefunc(output_name="v", mapspec="chunks[i, j*] -> v[i, j*, p]", internal_shape="?")
+    def produce_v(chunks: int) -> np.ndarray:
+        msg = f"fail v for {chunks}"
+        raise ValueError(msg)
+
+    @pipefunc(output_name="w", mapspec="v[i, j*, :] -> w[i, j*]")
+    def consume_w(v: np.ndarray) -> int:
+        return int(np.sum(v))
+
+    @pipefunc(output_name="r", mapspec="v[i, :, :] -> r[i]")
+    def reduce_r(v: np.ndarray) -> int:
+        return int(np.sum(v))
+
+    calls = {"count": 0}
+    orig_flat = ragged_io.read_ragged_storage_flat
+
+    def spy_flat(*args: Any, **kwargs: Any) -> np.ndarray:
+        calls["count"] += 1
+        return orig_flat(*args, **kwargs)
+
+    monkeypatch.setattr(ragged_io, "read_ragged_storage_flat", spy_flat)
+    monkeypatch.setattr(run_ragged, "read_ragged_storage_flat", spy_flat)
+
+    pipeline = Pipeline([produce_v, consume_w, reduce_r])
+    res = pipeline.map(
+        {"chunks": chunks_in},
+        run_folder=tmp_path,
+        storage="file_array",
+        error_handling="continue",
+        return_results=return_results,
+        parallel=False,
+    )
+
+    # Zero flat reads during element selection or reduction!
+    # When return_results=True, read_ragged_storage_array calls it once for v's returned view.
+    expected_calls = 1 if return_results else 0
+    assert calls["count"] == expected_calls
+
+    if return_results:
+        w_out = res["w"].output
+        r_out = res["r"].output
+    else:
+        w_out, r_out = load_outputs("w", "r", run_folder=tmp_path)
+
+    assert isinstance(w_out, RaggedArray)
+    assert w_out.total == 1024
+    assert all(isinstance(x, PropagatedErrorSnapshot) for x in w_out.flat_data)
+    assert len(r_out) == n_parents
+    assert all(isinstance(x, PropagatedErrorSnapshot) for x in r_out)

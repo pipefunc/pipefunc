@@ -20,10 +20,7 @@ from ._adaptive_scheduler_slurm_executor import is_slurm_executor
 from ._mapspec import MapSpec, RaggedArrayMeta, analyze_ragged_mapspecs
 from ._ragged import RaggedLayout
 from ._ragged_io import (
-    delete_pending_ragged_errors,
-    load_all_pending_ragged_errors,
     load_ragged_offsets,
-    save_pending_ragged_errors,
     save_ragged_offsets,
 )
 from ._result import DirectValue
@@ -77,7 +74,12 @@ class RunInfo:
     error_handling: Literal["raise", "continue"] = "raise"
     pipefunc_version: str = __version__
     ragged_layouts: dict[str, RaggedLayout] = field(default_factory=dict)
-    pending_ragged_errors: dict[str, dict[int, Any]] = field(default_factory=dict)
+    _ephemeral_ragged_errors: dict[str, dict[int, Any]] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if self.run_folder is None:
@@ -156,11 +158,8 @@ class RunInfo:
             shapes, masks = computed_shapes
         resolved_shapes = shapes.copy()
         ragged_layouts = dict(root_layouts)
-        pending_ragged_errors = (
+        if old_run_info is not None:
             _merge_resumed_ragged_state(old_run_info, resolved_shapes, ragged_layouts)
-            if old_run_info is not None
-            else {}
-        )
         run_info = cls(
             inputs=inputs,
             defaults=defaults,
@@ -174,7 +173,6 @@ class RunInfo:
             storage=storage,
             error_handling=error_handling,
             ragged_layouts=ragged_layouts,
-            pending_ragged_errors=pending_ragged_errors,
         )
         run_info.__dict__["ragged_meta"] = ragged_meta
         return run_info
@@ -265,13 +263,10 @@ class RunInfo:
         path.parent.mkdir(parents=True, exist_ok=True)
         if self.ragged_layouts:
             save_ragged_offsets(self.ragged_layouts, _ragged_offsets_path(self.run_folder))
-        for name, errs in self.pending_ragged_errors.items():
-            if errs:
-                save_pending_ragged_errors(self.run_folder, name, errs)
         data: dict[str, Any] = {
             f.name: getattr(self, f.name)
             for f in fields(self)
-            if f.name not in {"inputs", "defaults", "ragged_layouts", "pending_ragged_errors"}
+            if f.init and f.name not in {"inputs", "defaults", "ragged_layouts"}
         }
         # Here .relative_to to lstrip(run_folder) prefix for both input_paths and defaults_path
         # We used to *not* do this in versions <=0.86.0, see _legacy_fix
@@ -319,12 +314,6 @@ class RunInfo:
             }
         else:
             data["ragged_layouts"] = {}
-        raw_pending = load_all_pending_ragged_errors(run_folder_abs)
-        data["pending_ragged_errors"] = {
-            name: errs
-            for name, errs in raw_pending.items()
-            if not shape_is_resolved(data["resolved_shapes"].get(name, ()))
-        }
         data["run_folder"] = run_folder_abs
         data["inputs"] = {k: load(v) for k, v in data.pop("input_paths").items()}
         data["defaults"] = load(run_folder_abs / data.pop("defaults_path"))
@@ -359,25 +348,6 @@ class RunInfo:
             has_updated = True
         if has_updated and dump:
             self.dump()
-
-    def update_pending_ragged_errors(
-        self,
-        output_name: str,
-        new_errors: Mapping[int, Any],
-    ) -> None:
-        """Merge and atomically persist pending unresolved-shape errors for ``output_name``."""
-        if not new_errors:
-            return
-        bucket = self.pending_ragged_errors.setdefault(output_name, {})
-        bucket.update(new_errors)
-        if self.run_folder is not None:
-            save_pending_ragged_errors(self.run_folder, output_name, bucket)
-
-    def clear_pending_ragged_errors(self, output_name: str) -> None:
-        """Clear in-memory and persisted pending unresolved-shape errors for ``output_name``."""
-        self.pending_ragged_errors.pop(output_name, None)
-        if self.run_folder is not None:
-            delete_pending_ragged_errors(self.run_folder, output_name)
 
     def resolve_downstream_shapes(
         self,
@@ -834,17 +804,12 @@ def _merge_resumed_ragged_state(
     old_run_info: RunInfo,
     resolved_shapes: dict[OUTPUT_TYPE, ShapeTuple],
     ragged_layouts: dict[str, RaggedLayout],
-) -> dict[str, dict[int, Any]]:
+) -> None:
     for name, layout in old_run_info.ragged_layouts.items():
         ragged_layouts.setdefault(name, layout)
     for shape_key, old_shape in old_run_info.resolved_shapes.items():
         if shape_key in resolved_shapes and not shape_is_resolved(resolved_shapes[shape_key]):
             resolved_shapes[shape_key] = old_shape
-    return {
-        name: dict(errs)
-        for name, errs in old_run_info.pending_ragged_errors.items()
-        if errs and not shape_is_resolved(resolved_shapes.get(name, ()))
-    }
 
 
 def _compare_to_previous_run_info(

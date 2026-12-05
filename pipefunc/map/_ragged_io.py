@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
 _OFFSET_ARCHIVE_PREFIX = "ragged__"
-_PENDING_ERRORS_DIR = "_ragged_pending_errors"
 
 
 def save_ragged_offsets(layouts: dict[str, RaggedLayout], path: Path) -> None:
@@ -74,73 +73,67 @@ def ragged_staging_dir(run_folder: Path, output_names: Sequence[str]) -> Path:
     return run_folder / "_ragged_staging" / f"{output_names[0]}_{digest}"
 
 
-def _staging_file(staging_dir: Path, output_name: str, parent_idx: int) -> Path:
-    return staging_dir / output_name / f"{parent_idx}.cloudpickle"
+def staged_parent_file(staging_dir: Path, parent_idx: int) -> Path:
+    """Return the atomic staging bundle path for producer ``parent_idx``."""
+    return staging_dir / f"{parent_idx}.cloudpickle"
 
 
-def stage_ragged_row(
+def stage_producer_parent(
     staging_dir: Path,
-    output_name: str,
     parent_idx: int,
-    items: list[Any],
+    ragged_rows: dict[str, tuple[list[Any], bool]],
+    raw_regular: dict[str, Any],
 ) -> None:
-    """Atomically write a producer parent's ragged row to disk staging."""
-    final_path = _staging_file(staging_dir, output_name, parent_idx)
-    _atomic_dump(items, final_path, prefix=f".{parent_idx}.")
+    """Atomically write all ragged and regular outputs for ``parent_idx`` to staging."""
+    final_path = staged_parent_file(staging_dir, parent_idx)
+    _atomic_dump((ragged_rows, raw_regular), final_path, prefix=f".{parent_idx}.")
 
 
-def load_staged_ragged_row(
+def load_staged_producer_parent(
     staging_dir: Path,
-    output_name: str,
     parent_idx: int,
-) -> list[Any]:
-    """Load a producer parent's ragged row from disk staging."""
-    return load(_staging_file(staging_dir, output_name, parent_idx))
+) -> tuple[dict[str, tuple[list[Any], bool]], dict[str, Any]]:
+    """Load all staged ragged and regular outputs for ``parent_idx``."""
+    return load(staged_parent_file(staging_dir, parent_idx))
 
 
-def _pending_errors_file(run_folder: Path, output_name: str) -> Path:
-    return run_folder / _PENDING_ERRORS_DIR / f"{output_name}.cloudpickle"
+def _is_int_index(k: Any) -> bool:
+    return isinstance(k, int | np.integer) and not isinstance(k, bool)
 
 
-def save_pending_ragged_errors(
-    run_folder: Path,
-    output_name: str,
-    errors: Mapping[int, Any],
-) -> None:
-    """Atomically persist pending unresolved-shape error snapshots for ``output_name``."""
-    if not errors:
-        delete_pending_ragged_errors(run_folder, output_name)
-        return
-    final_path = _pending_errors_file(run_folder, output_name)
-    _atomic_dump(dict(errors), final_path, prefix=f".{output_name}.")
+def _normalize_int_index(idx: int | np.integer, dim: int) -> int:
+    norm = int(idx)
+    if norm < 0:
+        norm += dim
+    if norm < 0 or norm >= dim:
+        msg = f"index {idx} is out of bounds for axis with size {dim}"
+        raise IndexError(msg)
+    return norm
 
 
-def delete_pending_ragged_errors(run_folder: Path, output_name: str) -> None:
-    """Remove persisted pending unresolved-shape error snapshots for ``output_name``."""
-    path = _pending_errors_file(run_folder, output_name)
-    with contextlib.suppress(FileNotFoundError):
-        path.unlink()
-    with contextlib.suppress(OSError):
-        path.parent.rmdir()
+def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        strides[i] = strides[i + 1] * shape[i + 1]
+    return tuple(strides)
 
 
-def load_all_pending_ragged_errors(run_folder: Path) -> dict[str, dict[int, Any]]:
-    """Load all persisted pending unresolved-shape error snapshots under ``run_folder``."""
-    pending_dir = run_folder / _PENDING_ERRORS_DIR
-    if not pending_dir.is_dir():
-        return {}
-    result: dict[str, dict[int, Any]] = {}
-    for path in sorted(pending_dir.glob("*.cloudpickle")):
-        loaded = load(path)
-        if isinstance(loaded, dict) and loaded:
-            result[path.stem] = {int(k): v for k, v in loaded.items()}
-    return result
+def _unresolved_view_shapes(
+    storage: StorageBase,
+    ephemeral_errors: Mapping[int, Any] | None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    view_ext: tuple[int, ...] = tuple(0 if d == "?" else d for d in storage.shape)
+    int_fill = 1 if ephemeral_errors else 0
+    view_int: tuple[int, ...] = tuple(int_fill if d == "?" else d for d in storage.internal_shape)
+    return view_ext, view_int
 
 
 def read_ragged_storage_flat(
     storage: StorageBase,
     *,
-    pending_errors: Mapping[int, Any] | None = None,
+    ephemeral_errors: Mapping[int, Any] | None = None,
     masked: bool = True,
 ) -> np.ndarray:
     """Read a ragged ``StorageBase`` into its flat NumPy array view.
@@ -149,31 +142,32 @@ def read_ragged_storage_flat(
     ``storage.to_array()``.
 
     When ``storage`` has unresolved dynamic dimensions (``"?"``):
-    - If ``pending_errors`` is empty or None (no work selected / empty broadcast),
+    - ``ephemeral_errors`` holds strictly in-memory error snapshots produced
+      earlier in the active run (never persisted to disk).
+    - If ``ephemeral_errors`` is empty or None (e.g., no work selected, empty
+      broadcast, or reloading an unresolved all-error output from disk),
       replaces ``"?"`` with ``0`` and returns an empty array (masked when
       ``masked=True``) without mutating ``storage``.
-    - If ``pending_errors`` is non-empty (all-error selection with unknown true
-      internal width), replaces unresolved internal ``"?"`` dimensions with ``1``
-      strictly for this returned view without mutating ``storage``, populates the
-      pending error snapshots at their external indices, and leaves all other
-      positions masked (when ``masked=True``) or ``None`` (when ``masked=False``).
+    - If ``ephemeral_errors`` is non-empty (all-error selection during an
+      active run with unknown true internal width), replaces unresolved
+      internal ``"?"`` dimensions with ``1`` strictly for this returned view
+      without mutating ``storage``, populates the ephemeral error snapshots at
+      their external indices, and leaves all other positions masked (when
+      ``masked=True``) or ``None`` (when ``masked=False``).
     """
     if storage.full_shape_is_resolved():
         return storage.to_array()
 
-    has_pending = bool(pending_errors)
-    view_ext: tuple[int, ...] = tuple(0 if d == "?" else d for d in storage.shape)
-    int_fill = 1 if has_pending else 0
-    view_int: tuple[int, ...] = tuple(int_fill if d == "?" else d for d in storage.internal_shape)
+    view_ext, view_int = _unresolved_view_shapes(storage, ephemeral_errors)
     view_shape: tuple[int, ...] = select_by_mask(storage.shape_mask, view_ext, view_int)
 
     data: np.ndarray = np.empty(view_shape, dtype=object)
     mask: np.ndarray | None = np.ones(view_shape, dtype=bool) if masked else None
 
-    if has_pending and pending_errors is not None and prod(view_shape) > 0:
+    if ephemeral_errors and prod(view_shape) > 0:
         assert shape_is_resolved(storage.shape)
         int_slices = (slice(None),) * len(view_int)
-        for ext_flat_idx, err in pending_errors.items():
+        for ext_flat_idx, err in ephemeral_errors.items():
             ext_key = _shape_to_key(view_ext, ext_flat_idx)
             full_key = select_by_mask(storage.shape_mask, ext_key, int_slices)
             data[full_key] = err
@@ -186,17 +180,203 @@ def read_ragged_storage_flat(
     return data
 
 
+def _read_unresolved_scalar_ext(
+    ext_key: tuple[int | np.integer, ...],
+    int_key: tuple[int | np.integer | slice, ...],
+    view_ext: tuple[int, ...],
+    view_int: tuple[int, ...],
+    *,
+    ephemeral_errors: Mapping[int, Any] | None,
+    masked: bool,
+) -> Any:
+    norm_ext = tuple(_normalize_int_index(k, d) for k, d in zip(ext_key, view_ext))
+    out_int_shape: list[int] = []
+    for k, d in zip(int_key, view_int):
+        if _is_int_index(k):
+            _normalize_int_index(k, d)  # type: ignore[arg-type]
+        else:
+            assert isinstance(k, slice)
+            out_int_shape.append(len(range(*k.indices(d))))
+
+    ext_flat_idx = int(np.ravel_multi_index(norm_ext, view_ext)) if view_ext else 0
+    has_err = ephemeral_errors is not None and ext_flat_idx in ephemeral_errors
+
+    if not out_int_shape:
+        if has_err:
+            assert ephemeral_errors is not None
+            return ephemeral_errors[ext_flat_idx]
+        return np.ma.masked if masked else None
+
+    out_shape = tuple(out_int_shape)
+    data: np.ndarray = np.empty(out_shape, dtype=object)
+    if has_err:
+        assert ephemeral_errors is not None
+        data.fill(ephemeral_errors[ext_flat_idx])
+    if masked:
+        mask: np.ndarray = (
+            np.zeros(out_shape, dtype=bool) if has_err else np.ones(out_shape, dtype=bool)
+        )
+        return np.ma.MaskedArray(data, mask=mask, dtype=object)
+    return data
+
+
+def _build_compressed_ext_grid(
+    padded_key: tuple[int | np.integer | slice | npt.NDArray[np.intp], ...],
+    shape_mask: tuple[bool, ...],
+    view_shape: tuple[int, ...],
+    view_ext: tuple[int, ...],
+    out_shape: tuple[int, ...],
+) -> npt.NDArray[np.intp]:
+    ext_strides = iter(_row_major_strides(view_ext))
+    comp_shape: list[int] = []
+    comp_key: list[int | slice | npt.NDArray[np.intp]] = []
+    ext_axis_vals: list[tuple[int, npt.NDArray[np.intp]]] = []
+
+    for ax, (k, is_ext, dim) in enumerate(zip(padded_key, shape_mask, view_shape)):
+        stride = next(ext_strides) if is_ext else None
+        if isinstance(k, slice):
+            rng = range(*k.indices(dim))
+            comp_shape.append(len(rng))
+            comp_key.append(slice(None))
+            if stride is not None:
+                ext_axis_vals.append(
+                    (ax, np.arange(rng.start, rng.stop, rng.step, dtype=np.intp) * stride),
+                )
+        elif _is_int_index(k):
+            norm = int(k) + dim if int(k) < 0 else int(k)
+            comp_shape.append(1)
+            comp_key.append(0)
+            if stride is not None:
+                ext_axis_vals.append((ax, np.array([norm * stride], dtype=np.intp)))
+        elif isinstance(k, np.ndarray) and np.issubdtype(k.dtype, np.integer):
+            idx = np.asarray(k, dtype=np.intp)
+            idx = np.where(idx < 0, idx + dim, idx)
+            comp_shape.append(idx.size)
+            comp_key.append(np.arange(idx.size, dtype=np.intp).reshape(idx.shape))
+            if stride is not None:
+                ext_axis_vals.append((ax, idx.ravel() * stride))
+        else:
+            msg = f"Unsupported index type {type(k).__name__} in read_unresolved_ragged_slice."
+            raise TypeError(msg)
+
+    comp_shape_t = tuple(comp_shape)
+    comp_key_t = tuple(comp_key)
+    ext_grid: npt.NDArray[np.intp] = np.zeros(out_shape, dtype=np.intp)
+    for ax, vals in ext_axis_vals:
+        rshape = (1,) * ax + (len(vals),) + (1,) * (len(comp_shape_t) - ax - 1)
+        ext_grid = ext_grid + np.broadcast_to(vals.reshape(rshape), comp_shape_t)[comp_key_t]
+    return ext_grid
+
+
+def _read_unresolved_general_slice(
+    padded_key: tuple[int | np.integer | slice | npt.NDArray[np.intp], ...],
+    shape_mask: tuple[bool, ...],
+    view_shape: tuple[int, ...],
+    view_ext: tuple[int, ...],
+    *,
+    ephemeral_errors: Mapping[int, Any] | None,
+    masked: bool,
+) -> Any:
+    probe = np.broadcast_to(np.int8(0), view_shape)[padded_key]
+    out_shape = probe.shape if isinstance(probe, np.ndarray) else ()
+    if not ephemeral_errors or (out_shape and prod(out_shape) == 0):
+        if not out_shape:
+            return np.ma.masked if masked else None
+        data: np.ndarray = np.empty(out_shape, dtype=object)
+        return (
+            np.ma.MaskedArray(data, mask=np.ones(out_shape, dtype=bool), dtype=object)
+            if masked
+            else data
+        )
+
+    ext_grid = _build_compressed_ext_grid(padded_key, shape_mask, view_shape, view_ext, out_shape)
+    if not out_shape:
+        ext_idx = int(np.asarray(ext_grid).item())
+        if ext_idx in ephemeral_errors:
+            return ephemeral_errors[ext_idx]
+        return np.ma.masked if masked else None
+
+    data = np.empty(out_shape, dtype=object)
+    mask: np.ndarray | None = np.ones(out_shape, dtype=bool) if masked else None
+    for out_idx, ext_flat_idx in np.ndenumerate(ext_grid):
+        idx_int = int(ext_flat_idx)
+        if idx_int in ephemeral_errors:
+            data[out_idx] = ephemeral_errors[idx_int]
+            if mask is not None:
+                mask[out_idx] = False
+    if masked:
+        assert mask is not None
+        return np.ma.MaskedArray(data, mask=mask, dtype=object)
+    return data
+
+
+def read_unresolved_ragged_slice(
+    storage: StorageBase,
+    key: tuple[int | slice | npt.NDArray[np.intp], ...],
+    *,
+    ephemeral_errors: Mapping[int, Any] | None = None,
+    masked: bool = True,
+) -> Any:
+    """Read only the slice or element ``key`` from an unresolved ragged ``StorageBase``.
+
+    Produces the same result as
+    ``read_ragged_storage_flat(storage, ephemeral_errors=ephemeral_errors, masked=masked)[key]``
+    in O(1) when all external axes in ``key`` are integer indices, and in
+    O(slice size) otherwise, without allocating the full flat view.
+    """
+    if storage.full_shape_is_resolved():
+        return storage.to_array()[key]
+
+    shape_mask = storage.shape_mask
+    ndim = len(shape_mask)
+    if len(key) > ndim:
+        msg = (
+            f"too many indices for array: array is {ndim}-dimensional, but {len(key)} were indexed"
+        )
+        raise IndexError(msg)
+
+    view_ext, view_int = _unresolved_view_shapes(storage, ephemeral_errors)
+    padded_key: tuple[int | slice | npt.NDArray[np.intp], ...] = (
+        *key,
+        *(slice(None),) * (ndim - len(key)),
+    )
+    ext_key = tuple(k for k, m in zip(padded_key, shape_mask) if m)
+    int_key = tuple(k for k, m in zip(padded_key, shape_mask) if not m)
+
+    if all(_is_int_index(k) for k in ext_key) and not any(
+        isinstance(k, np.ndarray) for k in int_key
+    ):
+        return _read_unresolved_scalar_ext(
+            ext_key,  # type: ignore[arg-type]
+            int_key,  # type: ignore[arg-type]
+            view_ext,
+            view_int,
+            ephemeral_errors=ephemeral_errors,
+            masked=masked,
+        )
+
+    view_shape: tuple[int, ...] = select_by_mask(shape_mask, view_ext, view_int)
+    return _read_unresolved_general_slice(
+        padded_key,
+        shape_mask,
+        view_shape,
+        view_ext,
+        ephemeral_errors=ephemeral_errors,
+        masked=masked,
+    )
+
+
 def read_ragged_storage_array(
     storage: StorageBase,
     layout: RaggedLayout,
     *,
     logical_axes: tuple[str, ...] | None = None,
     extra_axes: tuple[str, ...] | None = None,
-    pending_errors: Mapping[int, Any] | None = None,
+    ephemeral_errors: Mapping[int, Any] | None = None,
     masked: bool = True,
 ) -> RaggedArray:
     """Read a ragged ``StorageBase`` and wrap it as a ``RaggedArray``."""
-    flat = read_ragged_storage_flat(storage, pending_errors=pending_errors, masked=masked)
+    flat = read_ragged_storage_flat(storage, ephemeral_errors=ephemeral_errors, masked=masked)
     return RaggedArray(
         flat,
         layout,

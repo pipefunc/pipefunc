@@ -238,6 +238,22 @@ where **every** row is empty (`total == 0`).
   {class}`~pipefunc.exceptions.PropagatedErrorSnapshot` for failed parents
   while continuing to evaluate valid parents—including legitimate empty rows
   `[]`—without confusing errors with empty data.
+- **All-error ragged consumers with dynamic `internal_shape="?"`**: if every
+  selected call of a ragged consumer with dynamic `internal_shape="?"` fails
+  under `error_handling="continue"`, its true internal width is not yet known.
+  `pipefunc` keeps the `"?"` dimension unresolved on disk and writes no slots
+  to storage so a subsequent `resume=True` on a succeeding slice can discover
+  the true width without guessing. Within the active run, live results (when
+  `return_results=True`) and downstream consumers, reducers, and non-mapspec
+  steps still see the errors immediately and propagate
+  {class}`~pipefunc.exceptions.PropagatedErrorSnapshot`. Reloading an
+  unresolved all-error output from disk with {func}`~pipefunc.map.load_outputs`
+  or {func}`~pipefunc.map.load_all_outputs` returns an empty masked
+  {class}`~pipefunc.RaggedArray` (and `status_from_run_folder()` reports the
+  output as pending / `0%`). Because downstream
+  {class}`~pipefunc.exceptions.PropagatedErrorSnapshot` entries may already have
+  been persisted during the earlier failing run, retrying an earlier all-error
+  slice after fixing the failure requires a fresh run (`resume=False`).
 
 ## Storage, Persistence, and `resume=True`
 

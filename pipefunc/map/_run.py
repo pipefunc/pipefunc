@@ -49,7 +49,7 @@ from ._adaptive_scheduler_slurm_executor import (
 from ._load import _load_from_store, maybe_load_data
 from ._mapspec import MapSpec, _shape_to_key
 from ._prepare import prepare_run
-from ._ragged import _RaggedLength, _RaggedRowResult, _RaggedStoredArray
+from ._ragged import _RaggedLength, _RaggedParentResult, _RaggedStoredArray
 from ._result import DirectValue, Result, ResultDict
 from ._run_info import _handle_cleanup_deprecation
 from ._shapes import external_shape_from_mask, internal_shape_from_mask, shape_is_resolved
@@ -730,13 +730,13 @@ def _func_kwargs(func: PipeFunc, run_info: RunInfo, store: dict[str, StoreType])
                     and (func.mapspec is None or p not in func.mapspec.input_names)
                 ):
                     meta = run_info.ragged_meta[p]
-                    pending = run_info.pending_ragged_errors.get(p)
+                    ephemeral = run_info._ephemeral_ragged_errors.get(p)
                     val = _RaggedStoredArray(
                         storage=val,
                         layout=run_info.ragged_layouts[p],
                         logical_axes=meta.logical_axes,
                         extra_axes=meta.extra_axes,
-                        pending_errors=dict(pending) if pending else None,
+                        ephemeral_errors=dict(ephemeral) if ephemeral else None,
                     )
                 kwargs[p] = val
         elif p in run_info.defaults and p not in run_info.all_output_names:
@@ -1093,11 +1093,10 @@ def _call_user(
 def _entry_contains_error(entry: Any) -> bool:
     if isinstance(entry, (ErrorSnapshot, PropagatedErrorSnapshot, ErrorStub)):
         return True
-    if isinstance(entry, (_RaggedLength, _RaggedRowResult)):
+    if isinstance(entry, (_RaggedLength, _RaggedParentResult)):
         return entry.is_error
     return any(
         isinstance(value, (ErrorSnapshot, PropagatedErrorSnapshot, ErrorStub))
-        or (isinstance(value, (_RaggedLength, _RaggedRowResult)) and value.is_error)
         for value in at_least_tuple(entry)
     )
 
@@ -1335,7 +1334,7 @@ def _default_process_pool_executor() -> ProcessPoolExecutor:
 
 @dataclass
 class _MapSpecArgs:
-    process_index: functools.partial[tuple[Any, ...]]
+    process_index: functools.partial[Any]
     existing: list[int]
     missing: list[int]
     result_arrays: list[np.ndarray] | None

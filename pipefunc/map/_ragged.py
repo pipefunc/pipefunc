@@ -862,19 +862,20 @@ class _RaggedLength:
 
 
 @dataclass(frozen=True, slots=True)
-class _RaggedRowResult:
-    """Direct row container returned by ragged producer workers when not disk-staged."""
+class _RaggedParentResult:
+    """Direct per-parent container returned by ragged producer workers when not disk-staged."""
 
-    items: list[Any]
+    ragged_rows: dict[str, tuple[list[Any], bool]]
+    raw_regular: dict[str, Any]
     is_error: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _RaggedStoredArray:
-    """Picklable reference to a stored ragged array for lazy loading in non-mapspec steps."""
+    """Transient picklable reference to a stored ragged array for non-mapspec steps."""
 
     storage: StorageBase
     layout: RaggedLayout
     logical_axes: tuple[str, ...]
     extra_axes: tuple[str, ...]
-    pending_errors: dict[int, Any] | None = None
+    ephemeral_errors: dict[int, Any] | None = None

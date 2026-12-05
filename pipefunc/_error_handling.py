@@ -58,7 +58,7 @@ def _extract_object_array(value: Any) -> np.ndarray | np.ma.MaskedArray | None:
         if isinstance(value, _RaggedStoredArray):
             return read_ragged_storage_flat(
                 storage,
-                pending_errors=value.pending_errors,
+                ephemeral_errors=value.ephemeral_errors,
                 masked=True,
             )
         return storage.to_array() if storage.full_shape_is_resolved() else None

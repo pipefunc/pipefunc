@@ -65,7 +65,6 @@ def _load_output_from_store(
             run_info.ragged_layouts[output_name],
             logical_axes=meta.logical_axes if meta is not None else None,
             extra_axes=meta.extra_axes if meta is not None else None,
-            pending_errors=run_info.pending_ragged_errors.get(output_name),
             masked=True,
         )
     val = maybe_load_data(raw)
@@ -184,7 +183,7 @@ def maybe_load_data(x: Any) -> Any:
             x.layout,
             logical_axes=x.logical_axes,
             extra_axes=x.extra_axes,
-            pending_errors=x.pending_errors,
+            ephemeral_errors=x.ephemeral_errors,
             masked=True,
         )
     if isinstance(x, StorageBase):
