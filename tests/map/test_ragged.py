@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import sys
+import threading
 import types
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -37,6 +38,8 @@ from pipefunc.map._mapspec import _mapspec_axes_positional, analyze_ragged_mapsp
 from pipefunc.map._ragged import RaggedLayout, validate_ragged_row
 from pipefunc.map._run import _run_iteration_and_process
 from pipefunc.map._run_ragged import (
+    _UNHASHABLE_PICKER,
+    _output_picker_key,
     _RaggedSelectionPlan,
     _run_ragged_consumer_iteration,
     _run_ragged_producer_iteration,
@@ -1091,6 +1094,97 @@ def test_producer_cache_isolated_across_pipeline_replace() -> None:
     assert seen_types == [dict, dict]
 
 
+def test_producer_cache_picker_body_change_and_unpicklable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DiskCache invalidates when module-level picker body changes; unpicklable bypasses cache."""
+    # (a) Module-level picker with same (module, qualname) but edited body invalidates DiskCache
+    mod = types.ModuleType("_test_ragged_picker_body_mod")
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    exec("def pick(r, _n):\n    return [v + 1 for v in r]\n", mod.__dict__)  # noqa: S102
+    pick_v1 = mod.pick
+    v1_pickled = cloudpickle.dumps(pick_v1)
+    v1_key = _output_picker_key(pick_v1)
+
+    calls = 0
+    cache_dir = tmp_path / "picker_disk_cache"
+
+    def _make_prod(picker: Any) -> Any:
+        @pipefunc(
+            output_name="chunks",
+            mapspec="x[i] -> chunks[i, j*]",
+            cache=True,
+            output_picker=picker,
+        )
+        def make_rows(x: int) -> list[int]:
+            nonlocal calls
+            calls += 1
+            return list(range(x))
+
+        return make_rows
+
+    p1 = Pipeline([_make_prod(pick_v1)], cache_type="disk", cache_kwargs={"cache_dir": cache_dir})
+    res1 = _map_dict(p1, {"x": [2]})
+    assert calls == 1
+    assert res1["chunks"].output.to_list() == [[1, 2]]
+
+    exec("def pick(r, _n):\n    return [v + 100 for v in r]\n", mod.__dict__)  # noqa: S102
+    pick_v2 = mod.pick
+    assert cloudpickle.dumps(pick_v2) == v1_pickled
+    assert _output_picker_key(pick_v2) != v1_key
+
+    p2 = Pipeline([_make_prod(pick_v2)], cache_type="disk", cache_kwargs={"cache_dir": cache_dir})
+    res2 = _map_dict(p2, {"x": [2]})
+    assert calls == 2
+    assert res2["chunks"].output.to_list() == [[100, 101]]
+
+    # Repeated run with updated picker hits DiskCache cleanly
+    res2_again = _map_dict(p2, {"x": [2]})
+    assert calls == 2
+    assert res2_again["chunks"].output.to_list() == [[100, 101]]
+
+    # (b) Unpicklable picker cleanly bypasses cache without crashing or returning stale hits
+    class _LockPicker:
+        def __init__(self, offset: int) -> None:
+            self.lock = threading.Lock()
+            self.offset = offset
+
+        def __call__(self, r: Any, _n: str) -> Any:
+            with self.lock:
+                return [v + self.offset for v in r]
+
+    picker_a = _LockPicker(10)
+    picker_b = _LockPicker(20)
+    assert _output_picker_key(picker_a) is _UNHASHABLE_PICKER
+
+    lock_calls = 0
+
+    @pipefunc(
+        output_name="chunks",
+        mapspec="x[i] -> chunks[i, j*]",
+        cache=True,
+        output_picker=picker_a,
+    )
+    def make_locked(x: int) -> list[int]:
+        nonlocal lock_calls
+        lock_calls += 1
+        return list(range(x))
+
+    p_lock = Pipeline(
+        [make_locked],
+        cache_type="disk",
+        cache_kwargs={"cache_dir": tmp_path / "lock_cache"},
+    )
+    assert _map_dict(p_lock, {"x": [2]})["chunks"].output.to_list() == [[10, 11]]
+    assert _map_dict(p_lock, {"x": [2]})["chunks"].output.to_list() == [[10, 11]]
+    assert lock_calls == 2
+
+    p_lock.replace(make_locked.copy(output_picker=picker_b))
+    assert _map_dict(p_lock, {"x": [2]})["chunks"].output.to_list() == [[20, 21]]
+    assert lock_calls == 3
+
+
 @pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
 def test_producer_cache_with_draining_iterator_and_output_picker(cache_type: str) -> None:
     """Draining iterator inside dict + output_picker returns full rows on cache hit without mutation leak."""
@@ -1425,6 +1519,29 @@ def test_leading_slice_mapspec_axes_and_fixed_indices() -> None:
     assert fixed_res["out"].output[0].tolist() == [63, 66]
 
 
+@pytest.mark.skipif(not has_adaptive, reason="adaptive not installed")
+def test_adaptive_maybe_iterate_axes_leading_slice() -> None:
+    """_maybe_iterate_axes uses positional axes for leading slices like x[:, j] -> y[j]."""
+    from pipefunc.map.adaptive import _maybe_iterate_axes
+
+    @pipefunc(output_name="y", mapspec="x[:, j] -> y[j]")
+    def col_sum(x: np.ndarray) -> int:
+        return int(np.sum(x))
+
+    pipeline = Pipeline([col_sum])
+    x = np.arange(6).reshape(2, 3)
+    got = list(
+        _maybe_iterate_axes(
+            pipeline,
+            {"x": x},
+            None,
+            split_independent_axes=True,
+            internal_shapes=None,
+        ),
+    )
+    assert got == [{"j": 0}, {"j": 1}, {"j": 2}]
+
+
 def test_nested_pipefunc_preserves_ragged_axes() -> None:
     """NestedPipeFunc._combine_mapspecs preserves `*` ragged markers and executes end-to-end."""
 
@@ -1654,6 +1771,131 @@ def test_pydantic_model_ragged_runtime_broadcast_and_dos_guard() -> None:
             bad_payload["dtype"] = dtype
         with pytest.raises(pydantic.ValidationError):
             ModelBcast.model_validate_json(json.dumps({"v": bad_payload}))
+
+
+def test_pydantic_model_ragged_dtype_allocation_safety() -> None:
+    """Pydantic ragged deserialization rejects void/subarray/structured dtypes and bounds U/S widths."""
+    pydantic = pytest.importorskip("pydantic")
+
+    @pipefunc(output_name="b", mapspec="a[i, j*] -> b[i, j*]")
+    def identity(a: Any) -> Any:
+        return a
+
+    Model = Pipeline([identity]).pydantic_model()  # noqa: N806
+
+    def _payload(
+        *,
+        values: list[Any],
+        values_shape: list[int],
+        offsets: list[int],
+        dtype: str,
+    ) -> dict[str, Any]:
+        return {
+            "a": {
+                "values": values,
+                "values_shape": values_shape,
+                "offsets": offsets,
+                "parent_shape": [1],
+                "parent_axes": ["i"],
+                "ragged_axis": "j",
+                "logical_axes": ["i", "j"],
+                "extra_axes": [],
+                "dtype": dtype,
+            },
+        }
+
+    # Reject subarray, void, and structured dtypes before allocating arrays
+    for bad_dtype in ("(10000,10000)f8", "V1000000", "f8,i4", "[('x', 'f8')]"):
+        with pytest.raises(pydantic.ValidationError):
+            Model.model_validate_json(
+                json.dumps(_payload(values=[1], values_shape=[1], offsets=[0, 1], dtype=bad_dtype)),
+            )
+
+    # Huge caller-controlled <U width derives minimal width from actual values (both non-empty & empty)
+    rt_str: Any = Model.model_validate_json(
+        json.dumps(_payload(values=["a"], values_shape=[1], offsets=[0, 1], dtype="<U100000000")),
+    )
+    assert isinstance(rt_str.a, RaggedArray)
+    assert rt_str.a.flat_data.dtype.kind == "U"
+    assert rt_str.a.flat_data.dtype.itemsize <= 4
+    assert rt_str.a.flat_data.tolist() == ["a"]
+
+    rt_str_empty: Any = Model.model_validate_json(
+        json.dumps(_payload(values=[], values_shape=[0], offsets=[0, 0], dtype="<U100000000")),
+    )
+    assert isinstance(rt_str_empty.a, RaggedArray)
+    assert rt_str_empty.a.flat_data.dtype.kind == "U"
+    assert rt_str_empty.a.flat_data.dtype.itemsize <= 4
+    assert rt_str_empty.a.flat_data.shape == (0,)
+
+    # Same safety for huge caller-controlled |S width
+    rt_bytes: Any = Model.model_validate_json(
+        json.dumps(_payload(values=["a"], values_shape=[1], offsets=[0, 1], dtype="|S100000000")),
+    )
+    assert isinstance(rt_bytes.a, RaggedArray)
+    assert rt_bytes.a.flat_data.dtype.kind == "S"
+    assert rt_bytes.a.flat_data.dtype.itemsize == 1
+    assert rt_bytes.a.flat_data.tolist() == [b"a"]
+
+    rt_bytes_empty: Any = Model.model_validate_json(
+        json.dumps(_payload(values=[], values_shape=[0], offsets=[0, 0], dtype="|S100000000")),
+    )
+    assert isinstance(rt_bytes_empty.a, RaggedArray)
+    assert rt_bytes_empty.a.flat_data.dtype.kind == "S"
+    assert rt_bytes_empty.a.flat_data.dtype.itemsize == 1
+    assert rt_bytes_empty.a.flat_data.shape == (0,)
+
+
+def test_pydantic_model_ragged_computed_parents_roundtrip() -> None:
+    """Partial-run RaggedArray preserves computed_parents across JSON roundtrip and downstream join."""
+    pydantic = pytest.importorskip("pydantic")
+
+    # Produce a partial-run RaggedArray via fixed_indices={"i": 0} on a 2-parent input
+    prod_a = Pipeline([_range_from_x])
+    partial_a = prod_a.map({"x": [2, 3]}, fixed_indices={"i": 0}, parallel=False)["a"].output
+    assert isinstance(partial_a, RaggedArray)
+    assert partial_a.layout.computed_parents == (0,)
+    assert partial_a.parent_shape == (2,)
+
+    full_b = RaggedArray.from_lists([[10, 20], [30, 40, 50]], parent_axes=("i",), ragged_axis="j")
+
+    @pipefunc(output_name="out", mapspec="a[i, j*], b[i, j*] -> out[i, j*]")
+    def add_pair(a: int, b: int) -> int:
+        return a + b
+
+    downstream = Pipeline([add_pair])
+    Model = downstream.pydantic_model()  # noqa: N806
+    dumped = Model(a=partial_a, b=full_b).model_dump_json()
+    rt: Any = Model.model_validate_json(dumped)
+    assert isinstance(rt.a, RaggedArray)
+    assert rt.a.layout.computed_parents == (0,)
+    assert rt.a == partial_a
+
+    # Joins cleanly with full sibling RaggedArray in downstream run
+    res_rt = downstream.map(rt, parallel=False)["out"].output
+    res_direct = downstream.map({"a": partial_a, "b": full_b}, parallel=False)["out"].output
+    assert res_rt == res_direct
+    assert res_rt.layout.computed_parents == (0,)
+    assert res_rt[0].tolist() == [11, 22]
+
+    # Reject out-of-bounds, duplicate, or unsorted computed_parents before allocation
+    for bad_cp in ([2], [-1], [0, 0], [1, 0]):
+        bad_payload = {
+            "a": {
+                "values": [],
+                "values_shape": [10**9],
+                "offsets": [0, 10**9, 10**9],
+                "parent_shape": [2],
+                "parent_axes": ["i"],
+                "ragged_axis": "j",
+                "logical_axes": ["i", "j"],
+                "extra_axes": [],
+                "computed_parents": bad_cp,
+            },
+            "b": [[1], [2]],
+        }
+        with pytest.raises(pydantic.ValidationError):
+            Model.model_validate_json(json.dumps(bad_payload))
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

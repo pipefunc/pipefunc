@@ -600,6 +600,52 @@ def test_xarray_scalar_isel_after_rename(
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
+def test_xarray_rename_ragged_dim_preserves_parent_alignment(
+    backend: Literal["pandas", "polars"],
+) -> None:
+    """Renaming a ragged dimension (e.g. i:j* -> obs) preserves parent alignment without Cartesian product."""
+
+    @pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")
+    def make_rows(x: int) -> list[int]:
+        return [10, 20] if x == 0 else [30]
+
+    @pipefunc(output_name="summary", mapspec="rows[i, :] -> summary[i]")
+    def count_rows(rows: np.ndarray) -> int:
+        return len(rows)
+
+    pipeline = Pipeline([make_rows, count_rows])
+    ds = _map_dict(pipeline, {"x": [0, 1]}).to_xarray()
+    ds_renamed = ds.rename({"i:j*": "obs"})
+    assert "obs" in ds_renamed.dims
+    assert "i:j*" not in ds_renamed.dims
+
+    frames = [_dataset_to_dataframe(ds_renamed, backend=backend)]
+    if backend == "pandas":
+        frames.append(xarray_dataset_to_dataframe(ds_renamed))
+
+    for df in frames:
+        assert len(df) == 3
+        assert not any(c.startswith("__pipefunc_pos_") for c in df.columns)
+        assert "obs" not in df.columns
+        assert list(
+            zip(_col(df, "x"), _col(df, "j"), _col(df, "rows"), _col(df, "summary")),
+        ) == [(0, 0, 10, 2), (0, 1, 20, 2), (1, 0, 30, 1)]
+
+    # Slicing along the renamed ragged dimension also keeps exact parent alignment
+    df_sliced = _dataset_to_dataframe(ds_renamed.isel(obs=[0, 2]), backend=backend)
+    assert len(df_sliced) == 2
+    assert not any(c.startswith("__pipefunc_pos_") for c in df_sliced.columns)
+    assert list(
+        zip(
+            _col(df_sliced, "x"),
+            _col(df_sliced, "j"),
+            _col(df_sliced, "rows"),
+            _col(df_sliced, "summary"),
+        ),
+    ) == [(0, 0, 10, 2), (1, 0, 30, 1)]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
 def test_leading_slice_ragged_xarray_and_dataframe(
     backend: Literal["pandas", "polars"],
 ) -> None:

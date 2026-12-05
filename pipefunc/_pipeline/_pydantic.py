@@ -198,7 +198,7 @@ def _validate_payload_shape_and_offsets(
     *,
     flat_ndim: int,
     parent_shape: tuple[int, ...],
-) -> tuple[tuple[int, ...], list[int], np.dtype[Any] | None]:
+) -> tuple[tuple[int, ...], list[int], np.dtype[Any] | None, tuple[int, ...] | None]:
     values_shape = tuple(payload.values_shape)
     if len(values_shape) != flat_ndim:
         msg = f"Expected `values_shape` of rank {flat_ndim}, got {values_shape}."
@@ -222,14 +222,28 @@ def _validate_payload_shape_and_offsets(
         msg = f"`offsets[-1]` ({raw_offsets[-1]}) must match `values_shape[0]` ({values_shape[0]})."
         raise ValueError(msg)
 
+    computed_parents: tuple[int, ...] | None = None
+    if payload.computed_parents is not None:
+        raw_computed = tuple(payload.computed_parents)
+        if any(isinstance(p, bool) or not (0 <= p < n_parents) for p in raw_computed):
+            msg = f"`computed_parents` entries must be integers in [0, {n_parents})."
+            raise ValueError(msg)
+        if any(b <= a for a, b in itertools.pairwise(raw_computed)):
+            msg = "`computed_parents` must be strictly increasing without duplicates."
+            raise ValueError(msg)
+        computed_parents = raw_computed
+
     dtype: np.dtype[Any] | None = None
     if payload.dtype is not None:
         try:
             dtype = np.dtype(payload.dtype)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:
             msg = f"Invalid `dtype` {payload.dtype!r}."
             raise ValueError(msg) from e
-    return values_shape, raw_offsets, dtype
+        if dtype.subdtype is not None or dtype.names is not None or dtype.kind == "V":
+            msg = f"Unsupported structured, subarray, or void `dtype` {payload.dtype!r}."
+            raise ValueError(msg)
+    return values_shape, raw_offsets, dtype, computed_parents
 
 
 def _ragged_array_from_payload(payload: Any, *, expected_ndim: int) -> RaggedArray:
@@ -239,7 +253,7 @@ def _ragged_array_from_payload(payload: Any, *, expected_ndim: int) -> RaggedArr
         payload,
         expected_ndim=expected_ndim,
     )
-    values_shape, raw_offsets, dtype = _validate_payload_shape_and_offsets(
+    values_shape, raw_offsets, dtype, computed_parents = _validate_payload_shape_and_offsets(
         payload,
         flat_ndim=1 + len(extra_axes),
         parent_shape=parent_shape,
@@ -257,12 +271,22 @@ def _ragged_array_from_payload(payload: Any, *, expected_ndim: int) -> RaggedArr
             require_bool=True,
         )
 
+    target_dtype: Any = (
+        str
+        if dtype is not None and dtype.kind == "U"
+        else bytes
+        if dtype is not None and dtype.kind == "S"
+        else dtype
+    )
     if dtype == np.dtype(object) or (dtype is None and is_heterogeneous):
         flat_data: np.ndarray = _pack_object_array(payload.values, values_shape)
     elif 0 in values_shape:
-        flat_data = np.empty(values_shape, dtype=dtype if dtype is not None else float)
+        flat_data = np.empty(
+            values_shape,
+            dtype=target_dtype if target_dtype is not None else float,
+        )
     else:
-        flat_data = np.asarray(payload.values, dtype=dtype)
+        flat_data = np.asarray(payload.values, dtype=target_dtype)
         if flat_data.shape != values_shape:
             msg = f"`values` shape {flat_data.shape} does not match `values_shape` {values_shape}."
             raise ValueError(msg)
@@ -279,6 +303,7 @@ def _ragged_array_from_payload(payload: Any, *, expected_ndim: int) -> RaggedArr
         parent_shape=parent_shape,
         ragged_axis=ragged_axis,
         offsets=np.asarray(raw_offsets, dtype=np.int64),
+        computed_parents=computed_parents,
     )
     return RaggedArray(
         flat_data,
@@ -313,11 +338,17 @@ def _ragged_type_annotation(
         extra_axes=(tuple[str, ...] | None, None),
         dtype=(str | None, None),
         mask=(Any | None, None),
+        computed_parents=(tuple[int, ...] | None, None),
     )
 
     def _serialize_ragged(x: Any) -> Any:
         if isinstance(x, RaggedArray):
-            if has_static_extra or x.extra_axes or isinstance(x.flat_data, np.ma.MaskedArray):
+            if (
+                has_static_extra
+                or x.extra_axes
+                or isinstance(x.flat_data, np.ma.MaskedArray)
+                or x.layout.computed_parents is not None
+            ):
                 if isinstance(x.flat_data, np.ma.MaskedArray):
                     values = np.ma.getdata(x.flat_data).tolist()
                     mask = np.ma.getmaskarray(x.flat_data).tolist()
@@ -335,6 +366,7 @@ def _ragged_type_annotation(
                     extra_axes=x.extra_axes,
                     dtype=str(x.flat_data.dtype),
                     mask=mask,
+                    computed_parents=x.layout.computed_parents,
                 )
             return x.to_list()
         return x

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -542,13 +542,18 @@ def _raw_ragged_domains(ds: xr.Dataset) -> dict[Any, Any]:
 
 
 def _get_ragged_domains(ds: xr.Dataset) -> dict[str, _RaggedDomain]:
-    raw = _raw_ragged_domains(ds)
-    return {
-        d: dom
-        for d, dom in raw.items()
-        if isinstance(dom, _RaggedDomain)
-        and (d in ds.dims or (bool(dom.pos_coord_name) and dom.pos_coord_name in ds.coords))
-    }
+    domains: dict[str, _RaggedDomain] = {}
+    for d, dom in _raw_ragged_domains(ds).items():
+        if not isinstance(dom, _RaggedDomain):
+            continue
+        live_dim = str(d)
+        if dom.pos_coord_name and dom.pos_coord_name in ds.coords:
+            pos_dims = ds.coords[dom.pos_coord_name].dims
+            if len(pos_dims) == 1:
+                live_dim = str(pos_dims[0])
+        if live_dim in ds.dims or (bool(dom.pos_coord_name) and dom.pos_coord_name in ds.coords):
+            domains[live_dim] = replace(dom, dim_name=live_dim) if live_dim != dom.dim_name else dom
+    return domains
 
 
 def _get_regular_pos_coords(ds: xr.Dataset) -> dict[str, tuple[str, int]]:

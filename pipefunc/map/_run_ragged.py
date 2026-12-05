@@ -15,7 +15,7 @@ import numpy as np
 
 from pipefunc._error_handling import ErrorInfo, create_propagated_error, scan_inputs_for_errors
 from pipefunc._utils import at_least_tuple, prod
-from pipefunc.cache import HybridCache, to_hashable
+from pipefunc.cache import HybridCache, compute_function_hash, to_hashable
 from pipefunc.helpers import FileValue
 
 from ._mapspec import ArraySpec, MapSpec, RaggedArrayMeta, _shape_to_key, array_shape
@@ -654,13 +654,18 @@ def _pick_and_validate_ragged_producer(
     return ragged_rows, raw_regular
 
 
+_UNHASHABLE_PICKER = object()
+
+
 def _output_picker_key(picker: Callable[[Any, str], Any] | None) -> Any:
     if picker is None:
         return None
     try:
-        return ("cloudpickle", hashlib.sha256(cloudpickle.dumps(picker)).hexdigest())
+        fn_hash = compute_function_hash(picker)
+        state_hash = hashlib.sha256(cloudpickle.dumps(picker)).hexdigest()
     except Exception:  # noqa: BLE001
-        return ("id", id(picker))
+        return _UNHASHABLE_PICKER
+    return (fn_hash, state_hash)
 
 
 def _copy_picked_ragged(
@@ -679,7 +684,8 @@ def _call_and_validate_ragged_producer(
     ctx: ErrorContext,
     error_handling: Literal["raise", "continue"],
 ) -> tuple[dict[str, tuple[list[Any], bool]], dict[str, Any]]:
-    if cache is None:
+    picker_key = _output_picker_key(func._output_picker) if cache is not None else None
+    if cache is None or picker_key is _UNHASHABLE_PICKER:
         raw_output = (
             create_propagated_error(ctx.error_info, func, selected_kwargs)
             if ctx.mode == "continue" and ctx.error_info
@@ -692,7 +698,7 @@ def _call_and_validate_ragged_producer(
         func._cache_id,
         func.output_name,
         tuple(sorted(ms.ragged_output_names)),
-        _output_picker_key(func._output_picker),
+        picker_key,
         error_handling,
         to_hashable(selected_kwargs),
     )
