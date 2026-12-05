@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 
 has_zarr = importlib.util.find_spec("zarr") is not None
 has_adaptive = importlib.util.find_spec("adaptive") is not None
+has_xarray = importlib.util.find_spec("xarray") is not None
+has_pandas = importlib.util.find_spec("pandas") is not None
 
 _ALL_STORAGES = [
     "dict",
@@ -397,8 +399,10 @@ def test_type_cast_heterogeneous_tuple_vs_homogeneous() -> None:
     assert np.issubdtype(casted["hom_var"].output.dtype, np.integer)
     assert np.issubdtype(casted["hom_fix"].output.dtype, np.integer)
     assert np.issubdtype(casted["lst"].output.dtype, np.floating)
-    assert res.to_xarray()["het"].to_numpy().tolist() == [1, 1.5, 2, 2.5]
-    assert res.to_dataframe()["het"].tolist() == [1, 1.5, 2, 2.5]
+    if has_xarray:
+        assert res.to_xarray()["het"].to_numpy().tolist() == [1, 1.5, 2, 2.5]
+    if has_xarray and has_pandas:
+        assert res.to_dataframe()["het"].tolist() == [1, 1.5, 2, 2.5]
 
 
 # ===========================================================================
@@ -1322,7 +1326,8 @@ def test_subpipeline_cut_and_parent_axis_order(tmp_path: Path) -> None:
     assert sub_fixed["summary"].output[2] == "c|d|e"
     resumed_summary = _map_disk(sub, {"chunks": orig_chunks}, tmp_path, resume=True)["summary"]
     assert resumed_summary.output.tolist() == ["a|b", "", "c|d|e"]
-    assert sub_res.to_xarray()["summary"].to_numpy().tolist() == ["a|b", "", "c|d|e"]
+    if has_xarray:
+        assert sub_res.to_xarray()["summary"].to_numpy().tolist() == ["a|b", "", "c|d|e"]
 
     # Consumer placing parent axis after ragged axis is rejected (MapSpec, Pipeline, RaggedArray)
     with pytest.raises(ValueError, match="must precede ragged axis"):
