@@ -14,7 +14,6 @@ import numpy as np
 
 from pipefunc._utils import at_least_tuple, dump, equal_dicts, first, load
 from pipefunc._version import __version__
-from pipefunc.exceptions import PropagatedErrorSnapshot
 from pipefunc.helpers import FileArray, FileValue
 
 from ._adaptive_scheduler_slurm_executor import is_slurm_executor
@@ -41,6 +40,8 @@ from ._shapes import (
     shape_is_resolved,
 )
 from ._storage_array._base import StorageBase, get_storage_class
+from ._storage_array._dict import DictArray
+from ._storage_array._file import FileArray as StorageFileArray
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -75,6 +76,7 @@ class RunInfo:
     error_handling: Literal["raise", "continue"] = "raise"
     pipefunc_version: str = __version__
     ragged_layouts: dict[str, RaggedLayout] = field(default_factory=dict)
+    ragged_dependents: dict[str, tuple[str, ...]] = field(default_factory=dict)
     _ephemeral_ragged_errors: dict[str, dict[int, Any]] = field(
         default_factory=dict,
         init=False,
@@ -159,8 +161,22 @@ class RunInfo:
             shapes, masks = computed_shapes
         resolved_shapes = shapes.copy()
         ragged_layouts = dict(root_layouts)
+        ragged_dependents: dict[str, tuple[str, ...]] = (
+            {
+                name: deps
+                for name in sorted(ragged_meta)
+                if (deps := _ragged_output_dependents(pipeline, name))
+            }
+            if ragged_meta
+            else {}
+        )
         if old_run_info is not None:
-            _merge_resumed_ragged_state(old_run_info, resolved_shapes, ragged_layouts)
+            _merge_resumed_ragged_state(
+                old_run_info,
+                resolved_shapes,
+                ragged_layouts,
+                ragged_dependents,
+            )
         run_info = cls(
             inputs=inputs,
             defaults=defaults,
@@ -174,6 +190,7 @@ class RunInfo:
             storage=storage,
             error_handling=error_handling,
             ragged_layouts=ragged_layouts,
+            ragged_dependents=ragged_dependents,
         )
         run_info.__dict__["ragged_meta"] = ragged_meta
         return run_info
@@ -267,7 +284,8 @@ class RunInfo:
         data: dict[str, Any] = {
             f.name: getattr(self, f.name)
             for f in fields(self)
-            if f.init and f.name not in {"inputs", "defaults", "ragged_layouts"}
+            if f.init
+            and f.name not in {"inputs", "defaults", "ragged_layouts", "ragged_dependents"}
         }
         # Here .relative_to to lstrip(run_folder) prefix for both input_paths and defaults_path
         # We used to *not* do this in versions <=0.86.0, see _legacy_fix
@@ -285,6 +303,10 @@ class RunInfo:
         data["ragged_layouts"] = {
             name: layout.to_metadata() for name, layout in self.ragged_layouts.items()
         }
+        if self.ragged_dependents:
+            data["ragged_dependents"] = {
+                k: list(v) for k, v in sorted(self.ragged_dependents.items())
+            }
         with path.open("w") as f:
             json.dump(data, f, indent=4)
 
@@ -315,6 +337,8 @@ class RunInfo:
             }
         else:
             data["ragged_layouts"] = {}
+        raw_deps = data.pop("ragged_dependents", {})
+        data["ragged_dependents"] = {k: tuple(v) for k, v in raw_deps.items()}
         data["run_folder"] = run_folder_abs
         data["inputs"] = {k: load(v) for k, v in data.pop("input_paths").items()}
         data["defaults"] = load(run_folder_abs / data.pop("defaults_path"))
@@ -801,14 +825,19 @@ def _validate_resume_ragged_layouts(
         _validate_persisted_resume_layout(name, old_layout, ragged_meta, logical_shapes)
 
 
-def _contains_propagated_error(val: Any) -> bool:
-    if isinstance(val, PropagatedErrorSnapshot):
-        return True
-    return (
-        isinstance(val, np.ndarray)
-        and val.dtype == object
-        and any(isinstance(item, PropagatedErrorSnapshot) for item in val.flat)
-    )
+def _ragged_output_dependents(pipeline: Pipeline, name: str) -> tuple[str, ...]:
+    if name not in pipeline.node_mapping:
+        return ()
+    node = pipeline.node_mapping[name]
+    dependents: set[str] = set()
+    for _, succ, edge_data in pipeline.graph.out_edges(node, data=True):
+        if name not in at_least_tuple(edge_data.get("arg", ())):
+            continue
+        dependents.update(at_least_tuple(succ.output_name))
+        for dep in pipeline.func_dependents(succ.output_name):
+            dependents.update(at_least_tuple(dep))
+    dependents.discard(name)
+    return tuple(sorted(dependents))
 
 
 def _build_mapspec_storage_specs(
@@ -834,62 +863,66 @@ def _build_mapspec_storage_specs(
     return specs
 
 
-def _persisted_output_has_propagated_error(
+def _persisted_output_has_data(
     old: RunInfo,
     name: str,
     mapspec_specs: Mapping[str, tuple[type[StorageBase], ShapeTuple, tuple[bool, ...]]],
 ) -> bool:
     assert old.run_folder is not None
-    if name in mapspec_specs:
-        storage_cls, shape, mask = mapspec_specs[name]
-        if not shape_is_resolved(shape):
-            return False
-        folder = _maybe_array_path(name, old.run_folder)
-        if folder is None or not folder.exists():
-            return False
-        arr = _init_array(name, shape, mask, storage_cls, old.run_folder)
-        return any(
-            not is_missing and _contains_propagated_error(arr.get_from_index(idx))
-            for idx, is_missing in enumerate(arr.mask_linear())
-        )
-    path = _output_path(name, old.run_folder)
-    if not path.is_file():
+    if name not in mapspec_specs:
+        return _output_path(name, old.run_folder).is_file()
+    storage_cls, shape, mask = mapspec_specs[name]
+    folder = _maybe_array_path(name, old.run_folder)
+    if folder is None or not folder.exists():
         return False
-    return _contains_propagated_error(load(path))
+    if issubclass(storage_cls, DictArray):
+        dict_path = folder / "dict_array.cloudpickle"
+        return dict_path.is_file() and bool(load(dict_path))
+    if not shape_is_resolved(shape):
+        return issubclass(storage_cls, StorageFileArray) and any(folder.iterdir())
+    arr = _init_array(name, shape, mask, storage_cls, old.run_folder)
+    return any(not is_missing for is_missing in arr.mask_linear())
 
 
-def _validate_resume_unresolved_ragged_dependents(pipeline: Pipeline, old: RunInfo) -> None:
+def _validate_resume_unresolved_ragged_dependents(
+    pipeline: Pipeline,
+    old: RunInfo,
+    ragged_meta: Mapping[str, RaggedArrayMeta] | None = None,
+) -> None:
+    if old.run_folder is None:
+        return
+    ragged_candidates = set(old.ragged_layouts) | set(ragged_meta or {})
     unresolved = [
         name
-        for name in old.ragged_layouts
+        for name in sorted(ragged_candidates)
         if name in old.resolved_shapes and not shape_is_resolved(old.resolved_shapes[name])
     ]
-    if not unresolved or old.run_folder is None:
+    if not unresolved:
         return
 
     mapspec_specs = _build_mapspec_storage_specs(old)
-    extra_old_outputs = old.all_output_names - pipeline.all_output_names
-    has_error_cache: dict[str, bool] = {}
+    has_data_cache: dict[str, bool] = {}
 
     for u in unresolved:
-        candidates: set[str] = set(extra_old_outputs)
-        if u in pipeline.node_mapping:
-            candidates.update(n for dep in pipeline.func_dependents(u) for n in at_least_tuple(dep))
+        candidates = set(old.ragged_dependents.get(u, ())) | set(
+            _ragged_output_dependents(pipeline, u),
+        )
         candidates.discard(u)
         for d in sorted(candidates):
-            if d not in has_error_cache:
-                has_error_cache[d] = _persisted_output_has_propagated_error(
+            if d not in has_data_cache:
+                has_data_cache[d] = _persisted_output_has_data(
                     old,
                     d,
                     mapspec_specs,
                 )
-            if has_error_cache[d]:
+            if has_data_cache[d]:
                 msg = (
-                    f"Cannot resume run: ragged output '{u}' has an unresolved dynamic shape "
-                    f"{old.resolved_shapes[u]} from a previous run, while downstream output '{d}' "
-                    "already persisted `PropagatedErrorSnapshot` entries. Resuming would retry "
-                    f"'{u}' without recomputing stale downstream errors; start a fresh run "
-                    "(`resume=False`) or use a new `run_folder`."
+                    f"Cannot resume run: ragged output {u!r} has an unresolved dynamic shape "
+                    f"{old.resolved_shapes[u]} from a previous run, while downstream output {d!r} "
+                    "already has persisted results. Resuming could resolve "
+                    f"{u!r} without recomputing stale downstream outputs derived from the "
+                    "unresolved shape; start a fresh run (`resume=False`) or use a new "
+                    "`run_folder`."
                 )
                 raise ValueError(msg)
 
@@ -898,12 +931,17 @@ def _merge_resumed_ragged_state(
     old_run_info: RunInfo,
     resolved_shapes: dict[OUTPUT_TYPE, ShapeTuple],
     ragged_layouts: dict[str, RaggedLayout],
+    ragged_dependents: dict[str, tuple[str, ...]],
 ) -> None:
     for name, layout in old_run_info.ragged_layouts.items():
         ragged_layouts.setdefault(name, layout)
     for shape_key, old_shape in old_run_info.resolved_shapes.items():
         if shape_key in resolved_shapes and not shape_is_resolved(resolved_shapes[shape_key]):
             resolved_shapes[shape_key] = old_shape
+    for name, old_deps in old_run_info.ragged_dependents.items():
+        merged = set(old_deps) | set(ragged_dependents.get(name, ()))
+        if merged:
+            ragged_dependents[name] = tuple(sorted(merged))
 
 
 def _compare_to_previous_run_info(
@@ -958,7 +996,7 @@ def _compare_to_previous_run_info(
             ragged_meta or {},
             logical_shapes,
         )
-    _validate_resume_unresolved_ragged_dependents(pipeline, old)
+    _validate_resume_unresolved_ragged_dependents(pipeline, old, ragged_meta)
 
     # Skip input/default validation if requested
     if resume_validation == "skip":

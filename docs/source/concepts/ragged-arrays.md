@@ -250,11 +250,13 @@ where **every** row is empty (`total == 0`).
   unresolved all-error output from disk with {func}`~pipefunc.map.load_outputs`
   or {func}`~pipefunc.map.load_all_outputs` returns an empty masked
   {class}`~pipefunc.RaggedArray` (and `status_from_run_folder()` reports the
-  output as pending / `0%`). If any downstream output already persisted
-  {class}`~pipefunc.exceptions.PropagatedErrorSnapshot` entries during that
-  earlier failing run, `resume=True` raises a `ValueError` rather than retrying
-  the unresolved output while leaving stale downstream errors on disk—start a
-  fresh run (`resume=False`) or use a new `run_folder`.
+  output as pending / `0%`). If any downstream output already persisted results
+  derived from an unresolved dynamic ragged output (whether
+  {class}`~pipefunc.exceptions.PropagatedErrorSnapshot` entries from a failing
+  slice or values computed from an empty-row placeholder slice), `resume=True`
+  raises a `ValueError` rather than resolving the upstream output while leaving
+  stale downstream results on disk—start a fresh run (`resume=False`) or use a
+  new `run_folder`.
 
 ## Storage, Persistence, and `resume=True`
 
@@ -275,8 +277,9 @@ When `run_folder` is provided, `pipefunc` stores CSR layout metadata in
 `run_info.json` and the `offsets` arrays in `ragged_offsets.npz`. Passing
 `resume=True` reloads existing ragged layouts, skips already-completed consumer
 elements, and raises a `ValueError` if a resumed run attempts to reuse stale
-disk data with a mismatched layout, mismatched row lengths, or expanded
-`fixed_indices` on an already-persisted partial ragged output.
+disk data with a mismatched layout, mismatched row lengths, expanded
+`fixed_indices` on an already-persisted partial ragged output, or persisted
+downstream results of an unresolved dynamic ragged output.
 
 ## `xarray` and DataFrame Export
 
