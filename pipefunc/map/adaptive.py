@@ -14,7 +14,7 @@ from adaptive import Learner1D, Learner2D, LearnerND, SequenceLearner, runner
 from pipefunc._utils import at_least_tuple, prod
 from pipefunc.map._shapes import shape_is_resolved
 
-from ._mapspec import MapSpec
+from ._mapspec import MapSpec, _mapspec_axes_positional
 from ._prepare import _reduced_axes, _validate_fixed_indices
 from ._run import (
     _func_kwargs,
@@ -249,6 +249,9 @@ def create_learners(
         ``split_independent_axes`` is ``False``, then the only key is ``None``.
 
     """
+    if any(ms.has_ragged for ms in pipeline.mapspecs(ordered=False)):
+        msg = "Ragged `MapSpec`s are not supported in `create_learners`."
+        raise NotImplementedError(msg)
     run_info = RunInfo.create(
         run_folder,
         pipeline,
@@ -560,7 +563,7 @@ def _identify_cross_product_axes(pipeline: Pipeline) -> tuple[str, ...]:
 def _iterate_axes(
     independent_axes: tuple[str, ...],
     inputs: dict[str, Any],
-    mapspec_axes: dict[str, tuple[str, ...]],
+    mapspec_axes: dict[str, tuple[str | None, ...]],
     shapes: dict[OUTPUT_TYPE, ShapeTuple],
 ) -> Generator[dict[str, Any], None, None]:
     shape: list[int | Literal["?"]] = []
@@ -594,7 +597,7 @@ def _maybe_iterate_axes(
         yield None
         return
     independent_axes = _identify_cross_product_axes(pipeline)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_positional(pipeline.mapspecs())
     shapes = map_shapes(pipeline, inputs, internal_shapes).shapes
     for _fixed_indices in _iterate_axes(independent_axes, inputs, axes, shapes):
         _validate_fixed_indices(_fixed_indices, inputs, pipeline)

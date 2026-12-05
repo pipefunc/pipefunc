@@ -8,10 +8,11 @@ from pipefunc._pipeline._pydantic import maybe_pydantic_model_to_dict
 from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_in_ipynb
 
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
-from ._mapspec import validate_consistent_axes
+from ._mapspec import _mapspec_axes_positional, validate_consistent_axes
 from ._progress import init_tracker
 from ._result import ResultDict
-from ._run_info import RunInfo
+from ._run_info import RunInfo, _construct_internal_shapes
+from ._shapes import analyze_pipeline_ragged_meta, normalize_ragged_inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from pipefunc._widgets.progress_rich import RichProgressTracker
     from pipefunc.map._types import UserShapeDict
 
+    from ._mapspec import RaggedArrayMeta
     from ._result import StoreType
 
 
@@ -75,8 +77,17 @@ def prepare_run(
     executor = _expand_output_name_in_executor(pipeline, executor)
     validate_slurm_executor(executor, in_async)
     _validate_complete_inputs(pipeline, inputs)
-    validate_consistent_axes(pipeline.mapspecs(ordered=False))
-    _validate_fixed_indices(fixed_indices, inputs, pipeline)
+    mapspecs = pipeline.mapspecs(ordered=False)
+    validate_consistent_axes(mapspecs)
+    resolved_internal_shapes = _construct_internal_shapes(internal_shapes, pipeline)
+    ragged_meta = analyze_pipeline_ragged_meta(
+        pipeline,
+        inputs,
+        resolved_internal_shapes,
+        mapspecs=mapspecs,
+    )
+    inputs, root_layouts = normalize_ragged_inputs(pipeline, inputs, ragged_meta=ragged_meta)
+    _validate_fixed_indices(fixed_indices, inputs, pipeline, ragged_meta=ragged_meta)
     chunksizes = _expand_output_name_in_chunksizes(pipeline, chunksizes)
     run_info = RunInfo.create(
         run_folder,
@@ -89,8 +100,10 @@ def prepare_run(
         cleanup=cleanup,
         resume=resume,
         resume_validation=resume_validation,
+        _ragged_meta=ragged_meta,
+        _root_layouts=root_layouts,
     )
-    outputs = ResultDict(_inputs_=inputs, _pipeline_=pipeline)
+    outputs = ResultDict(_inputs_=run_info.inputs, _pipeline_=pipeline)
     store = run_info.init_store()
     progress = _create_progress_tracker(
         store=store,
@@ -222,21 +235,57 @@ def _validate_complete_inputs(pipeline: Pipeline, inputs: dict[str, Any]) -> Non
         raise ValueError(msg)
 
 
+def _validate_fixed_ragged_axes(
+    fixed_indices: dict[str, int | slice],
+    inputs: dict[str, Any],
+    pipeline: Pipeline,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> dict[str, RaggedArrayMeta]:
+    if ragged_meta is None:
+        ragged_meta = analyze_pipeline_ragged_meta(pipeline, inputs)
+    if not ragged_meta:
+        return {}
+    ragged_axes = {m.ragged_axis for m in ragged_meta.values()}
+    if fixed_ragged := ragged_axes & set(fixed_indices):
+        fixed_str = ", ".join(sorted(fixed_ragged))
+        msg = f"Cannot fix ragged axis `{fixed_str}` in `fixed_indices`."
+        raise ValueError(msg)
+    return ragged_meta
+
+
+def _trim_trailing_none(axes: tuple[str | None, ...]) -> tuple[str | None, ...]:
+    end = len(axes)
+    while end > 0 and axes[end - 1] is None:
+        end -= 1
+    return axes[:end]
+
+
 def _validate_fixed_indices(
     fixed_indices: dict[str, int | slice] | None,
     inputs: dict[str, Any],
     pipeline: Pipeline,
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
 ) -> None:
     if fixed_indices is None:
         return
+    ragged_meta = _validate_fixed_ragged_axes(fixed_indices, inputs, pipeline, ragged_meta)
     extra = set(fixed_indices)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_positional(pipeline.mapspecs())
     for parameter, axes_ in axes.items():
-        for axis in axes_:
-            if axis in fixed_indices:
-                extra.discard(axis)
+        extra.difference_update(ax for ax in axes_ if ax is not None)
         if parameter in inputs:
-            key = tuple(fixed_indices.get(axis, slice(None)) for axis in axes_)
+            param_axes: tuple[str | None, ...] = (
+                ragged_meta[parameter].logical_axes
+                if parameter in ragged_meta
+                else _trim_trailing_none(axes_)
+            )
+            if not param_axes:
+                continue
+            key = tuple(
+                fixed_indices.get(axis, slice(None)) if axis is not None else slice(None)
+                for axis in param_axes
+            )
             if len(key) == 1:
                 key = key[0]  # type: ignore[assignment]
             try:
@@ -260,11 +309,11 @@ def _reduced_axes(pipeline: Pipeline) -> dict[str, set[str]]:
     # TODO: check the overlap between this an `independent_axes_in_mapspecs`.
     # It might be that this function could be used instead.
     reduced_axes: dict[str, set[str]] = defaultdict(set)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_positional(pipeline.mapspecs())
     for name in pipeline.mapspec_names:
         for func in pipeline.functions:
             if _is_parameter_reduced_by_function(func, name):
-                reduced_axes[name].update(axes[name])
+                reduced_axes[name].update(ax for ax in axes[name] if ax is not None)
             elif _is_parameter_partially_reduced_by_function(func, name):
                 _axes = _get_partially_reduced_axes(func, name, axes)
                 reduced_axes[name].update(_axes)
@@ -287,8 +336,10 @@ def _is_parameter_partially_reduced_by_function(func: PipeFunc, name: str) -> bo
 def _get_partially_reduced_axes(
     func: PipeFunc,
     name: str,
-    axes: dict[str, tuple[str, ...]],
+    axes: dict[str, tuple[str | None, ...]],
 ) -> tuple[str, ...]:
     assert func.mapspec is not None
     spec = next(spec for spec in func.mapspec.inputs if spec.name == name)
-    return tuple(ax for ax, spec_ax in zip(axes[name], spec.axes) if spec_ax is None)
+    return tuple(
+        ax for ax, spec_ax in zip(axes[name], spec.axes) if spec_ax is None and ax is not None
+    )

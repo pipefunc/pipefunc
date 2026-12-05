@@ -45,6 +45,28 @@ class ErrorInfo:
         )
 
 
+def _extract_object_array(value: Any) -> np.ndarray | np.ma.MaskedArray | None:
+    from pipefunc.map._ragged import RaggedArray, _RaggedStoredArray
+    from pipefunc.map._ragged_io import read_ragged_storage_flat
+    from pipefunc.map._storage_array._base import StorageBase
+
+    if isinstance(value, (_RaggedStoredArray, StorageBase)):
+        storage = value.storage if isinstance(value, _RaggedStoredArray) else value
+        dtype = getattr(storage, "dtype", None)
+        if dtype is not None and dtype is not object:
+            return None  # Numeric/bytes storages cannot hold ErrorSnapshot objects
+        if isinstance(value, _RaggedStoredArray):
+            return read_ragged_storage_flat(
+                storage,
+                ephemeral_errors=value.ephemeral_errors,
+                masked=True,
+            )
+        return storage.to_array() if storage.full_shape_is_resolved() else None
+    if isinstance(value, RaggedArray):
+        return value.flat_data if value.flat_data.dtype == object else None
+    return value if isinstance(value, np.ndarray) and value.dtype == object else None
+
+
 def scan_inputs_for_errors(kwargs: dict[str, Any]) -> dict[str, ErrorInfo]:
     """Check if any input contains ErrorSnapshot objects.
 
@@ -59,8 +81,6 @@ def scan_inputs_for_errors(kwargs: dict[str, Any]) -> dict[str, ErrorInfo]:
         Empty if no errors are found.
 
     """
-    from pipefunc.map._storage_array._base import StorageBase
-
     error_info = {}
     for param_name, value in kwargs.items():
         if isinstance(value, (ErrorSnapshot, PropagatedErrorSnapshot)):
@@ -68,15 +88,7 @@ def scan_inputs_for_errors(kwargs: dict[str, Any]) -> dict[str, ErrorInfo]:
             error_info[param_name] = ErrorInfo.from_full_error(value)
             continue
 
-        array: np.ndarray | np.ma.MaskedArray | None = None
-        if isinstance(value, StorageBase):
-            dtype = getattr(value, "dtype", None)
-            if dtype is not None and dtype is not object:
-                continue  # Numeric/bytes storages cannot hold ErrorSnapshot objects
-            array = value.to_array()
-        elif isinstance(value, np.ndarray) and value.dtype == object:
-            array = value
-
+        array = _extract_object_array(value)
         if array is not None:
             if array.dtype != object:
                 continue  # Skip cheap scan for non-object arrays

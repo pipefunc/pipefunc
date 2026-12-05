@@ -45,7 +45,7 @@ from pipefunc._utils import (
 from pipefunc.cache import compute_function_hash
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 from pipefunc.lazy import evaluate_lazy
-from pipefunc.map._mapspec import ArraySpec, MapSpec, mapspec_axes
+from pipefunc.map._mapspec import ArraySpec, MapSpec, _mapspec_axes_positional
 from pipefunc.map._run import _EVALUATED_RESOURCES
 from pipefunc.resources import Resources
 from pipefunc.typing import NoAnnotation, safe_get_type_hints
@@ -254,6 +254,16 @@ class PipeFunc(Generic[P, R]):
         self.print_error = print_error
         self.cache = cache
         self.mapspec = _maybe_mapspec(mapspec)
+        if (
+            self.mapspec is not None
+            and self.mapspec.is_ragged_producer
+            and internal_shape is not None
+        ):
+            msg = (
+                f"`internal_shape` cannot be specified for ragged producer `{self.mapspec}`."
+                " Ragged row lengths are determined dynamically from producer outputs."
+            )
+            raise ValueError(msg)
         self.internal_shape: int | Literal["?"] | ShapeTuple | None = internal_shape
         self.post_execution_hook = post_execution_hook
         self._output_picker: Callable[[Any, str], Any] | None = output_picker
@@ -1429,10 +1439,23 @@ class NestedPipeFunc(PipeFunc):
         if all(m is None for m in mapspecs):
             return None
         _validate_combinable_mapspecs(mapspecs)
-        axes = mapspec_axes(mapspecs)  # type: ignore[arg-type]
+        axes = _mapspec_axes_positional(mapspecs)  # type: ignore[arg-type]
+        ragged_axes: dict[str, set[str]] = defaultdict(set)
+        for m in mapspecs:
+            assert m is not None
+            for spec in (*m.inputs, *m.outputs):
+                if spec.ragged_axes:
+                    ragged_axes[spec.name].update(spec.ragged_axes)
         return MapSpec(
-            tuple(ArraySpec(n, axes[n]) for n in sorted(self.parameters) if n in axes),
-            tuple(ArraySpec(n, axes[n]) for n in sorted(at_least_tuple(self.output_name))),
+            tuple(
+                ArraySpec(n, axes[n], ragged_axes=frozenset(ragged_axes.get(n, ())))
+                for n in sorted(self.parameters)
+                if n in axes
+            ),
+            tuple(
+                ArraySpec(n, axes[n], ragged_axes=frozenset(ragged_axes.get(n, ())))
+                for n in sorted(at_least_tuple(self.output_name))
+            ),
             _is_generated=True,
         )
 
@@ -1609,6 +1632,12 @@ def _validate_combinable_mapspecs(mapspecs: list[MapSpec | None]) -> None:
             raise ValueError(msg)
         if m.output_indices != first.output_indices:
             msg = f"Cannot combine MapSpecs with different output mappings. Mapspec: `{m}`"
+            raise ValueError(msg)
+        if (
+            m.input_ragged_axes != first.input_ragged_axes
+            or m.output_ragged_axes != first.output_ragged_axes
+        ):
+            msg = f"Cannot combine MapSpecs with different ragged mappings. Mapspec: `{m}`"
             raise ValueError(msg)
 
 

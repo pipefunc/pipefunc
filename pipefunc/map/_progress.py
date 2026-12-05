@@ -153,13 +153,16 @@ def init_tracker(
     progress = {}
     for func in functions:
         name, *_ = at_least_tuple(func.output_name)  # if multiple, the have equal size
-        s = store[name]
-        if isinstance(s, StorageBase):
-            if shape_is_resolved(s.shape):  # noqa: SIM108
-                size = s.size
-            else:
-                size = None  # Defer size calculation until shape is resolved
+        if func.mapspec is not None and func.mapspec.is_ragged_producer:
+            size = None  # Defer until parent iteration count is resolved
         else:
-            size = 1
+            s = store[name]
+            if isinstance(s, StorageBase):
+                if shape_is_resolved(s.shape):  # noqa: SIM108
+                    size = s.size
+                else:
+                    size = None  # Defer size calculation until shape is resolved
+            else:
+                size = 1
         progress[func.output_name] = Status(n_total=size)
     return ProgressTracker(progress, None, in_async=in_async)

@@ -16,6 +16,8 @@ from pipefunc.typing import (
 )
 
 if TYPE_CHECKING:
+    from pipefunc.map._mapspec import RaggedArrayMeta
+
     from ._types import OUTPUT_TYPE
 
 
@@ -55,7 +57,11 @@ def validate_consistent_defaults(
                 raise ValueError(msg)
 
 
-def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
+def validate_consistent_type_annotations(
+    graph: nx.DiGraph,
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> None:
     """Check that the type annotations for shared arguments are consistent."""
     for node in graph.nodes:
         if not isinstance(node, PipeFunc):
@@ -70,19 +76,24 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                 if _mapspec_is_generated(node, dep):
                     # NOTE: We cannot check the type-hints for auto-generated MapSpecs
                     continue
-                if _mapspec_with_internal_shape(node, parameter_name):
+                if _is_whole_ragged_consumption(node, dep, parameter_name, ragged_meta):
+                    from pipefunc.map._ragged import RaggedArray
+
+                    output_type: object = RaggedArray
+                elif _mapspec_with_internal_shape(node, parameter_name):
                     # NOTE: We cannot verify the type hints because the output
                     # might be any iterable instead of an Array as returned by
                     # a map operation.
                     continue
-                output_type = output_types[parameter_name]
-                if (
-                    _axis_is_reduced(node, dep, parameter_name)
-                    and not is_object_array_type(output_type)
-                    and not isinstance(output_type, Unresolvable)
-                    and output_type is not NoAnnotation
-                ):
-                    output_type = Array[output_type]  # type: ignore[valid-type]
+                else:
+                    output_type = output_types[parameter_name]
+                    if (
+                        _axis_is_reduced(node, dep, parameter_name)
+                        and not is_object_array_type(output_type)
+                        and not isinstance(output_type, Unresolvable)
+                        and output_type is not NoAnnotation
+                    ):
+                        output_type = Array[output_type]  # type: ignore[valid-type]
                 if not is_type_compatible(output_type, input_type):
                     msg = (
                         f"Inconsistent type annotations for:"
@@ -149,3 +160,36 @@ def validate_unique_output_names(
             if name in at_least_tuple(other):
                 msg = f"The function with output name `{name!r}` already exists in the pipeline (`{func}`)."
                 raise ValueError(msg)
+
+
+def _is_whole_ragged_consumption(
+    f_out: PipeFunc,
+    f_in: PipeFunc,
+    parameter_name: str,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> bool:
+    if f_out.mapspec is None:
+        return False
+    is_ragged_output = any(s.name == parameter_name and s.has_ragged for s in f_out.mapspec.outputs)
+    if not is_ragged_output:
+        return False
+    if f_in.mapspec is None or parameter_name not in f_in.mapspec.input_names:
+        return True
+    in_spec = next(s for s in f_in.mapspec.inputs if s.name == parameter_name)
+    out_spec = next(s for s in f_out.mapspec.outputs if s.name == parameter_name)
+    r_ax = out_spec.ragged_axis
+    assert r_ax is not None
+    r_pos = out_spec.axes.index(r_ax)
+    if in_spec.axes[r_pos] is not None:
+        return False
+    meta = ragged_meta.get(parameter_name) if ragged_meta else None
+    parent_axes = (
+        meta.parent_axes
+        if meta is not None
+        else tuple(ax for ax in out_spec.axes[:r_pos] if ax is not None)
+    )
+    # Slicing both the ragged axis and at least one parent axis yields a RaggedArray
+    return any(
+        spec_ax is None and out_ax in parent_axes
+        for spec_ax, out_ax in zip(in_spec.axes, out_spec.axes)
+    )

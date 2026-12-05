@@ -49,6 +49,7 @@ from ._adaptive_scheduler_slurm_executor import (
 from ._load import _load_from_store, maybe_load_data
 from ._mapspec import MapSpec, _shape_to_key
 from ._prepare import prepare_run
+from ._ragged import _RaggedLength, _RaggedParentResult, _RaggedStoredArray
 from ._result import DirectValue, Result, ResultDict
 from ._run_info import _handle_cleanup_deprecation
 from ._shapes import external_shape_from_mask, internal_shape_from_mask, shape_is_resolved
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from ._progress import Status
     from ._result import StoreType
     from ._run_info import RunInfo
+    from ._run_ragged import _RaggedConsumerState, _RaggedProducerState
     from ._types import ShapeTuple, UserShapeDict
 
 
@@ -720,7 +722,23 @@ def _func_kwargs(func: PipeFunc, run_info: RunInfo, store: dict[str, StoreType])
             if (lazy_frame := _maybe_scan_parquet(func, p, store)) is not None:
                 kwargs[p] = lazy_frame
             else:
-                kwargs[p] = _load_from_store(p, store).value
+                val = _load_from_store(p, store).value
+                if (
+                    p in run_info.ragged_layouts
+                    and p in run_info.ragged_meta
+                    and isinstance(val, StorageBase)
+                    and (func.mapspec is None or p not in func.mapspec.input_names)
+                ):
+                    meta = run_info.ragged_meta[p]
+                    ephemeral = run_info._ephemeral_ragged_errors.get(p)
+                    val = _RaggedStoredArray(
+                        storage=val,
+                        layout=run_info.ragged_layouts[p],
+                        logical_axes=meta.logical_axes,
+                        extra_axes=meta.extra_axes,
+                        ephemeral_errors=dict(ephemeral) if ephemeral else None,
+                    )
+                kwargs[p] = val
         elif p in run_info.defaults and p not in run_info.all_output_names:
             kwargs[p] = run_info.defaults[p]
         else:  # pragma: no cover
@@ -1075,6 +1093,8 @@ def _call_user(
 def _entry_contains_error(entry: Any) -> bool:
     if isinstance(entry, (ErrorSnapshot, PropagatedErrorSnapshot, ErrorStub)):
         return True
+    if isinstance(entry, (_RaggedLength, _RaggedParentResult)):
+        return entry.is_error
     return any(
         isinstance(value, (ErrorSnapshot, PropagatedErrorSnapshot, ErrorStub))
         for value in at_least_tuple(entry)
@@ -1103,6 +1123,28 @@ def _select_kwargs_and_eval_resources_raise(
     return selected_kwargs
 
 
+def _build_selected_error_context(
+    func: PipeFunc,
+    selected_kwargs: dict[str, Any],
+    kwargs: dict[str, Any],
+    error_handling: Literal["raise", "continue"],
+    map_error_info: dict[str, ErrorInfo] | None,
+) -> ErrorContext:
+    if error_handling == "raise":
+        if callable(func.resources):  # type: ignore[has-type]
+            kw_for_resources = kwargs if func.resources_scope == "map" else selected_kwargs
+            selected_kwargs[_EVALUATED_RESOURCES] = func.resources(kw_for_resources)  # type: ignore[has-type]
+        return _CTX_RAISE
+    _res, error_infos = _prepare_execution_environment(
+        func,
+        selected_kwargs,
+        kwargs,
+        error_handling,
+        map_error_info,
+    )
+    return ErrorContext(mode=error_handling, error_info=error_infos.element)
+
+
 def _run_iteration_and_process(
     index: int,
     func: PipeFunc,
@@ -1116,8 +1158,18 @@ def _run_iteration_and_process(
     map_error_info: dict[str, ErrorInfo] | None = None,
     return_results: bool = True,
     force_dump: bool = False,
+    select_plan: Any = None,
 ) -> tuple[Any, ...]:
-    if error_handling == "raise":
+    if select_plan is not None:
+        selected_kwargs = select_plan.select(func, kwargs, index)
+        ctx = _build_selected_error_context(
+            func,
+            selected_kwargs,
+            kwargs,
+            error_handling,
+            map_error_info,
+        )
+    elif error_handling == "raise":
         # Hot-path for default raise mode: avoid continue-mode scaffolding.
         selected_kwargs = _select_kwargs_and_eval_resources_raise(
             func,
@@ -1314,12 +1366,13 @@ def _default_process_pool_executor() -> ProcessPoolExecutor:
 
 @dataclass
 class _MapSpecArgs:
-    process_index: functools.partial[tuple[Any, ...]]
+    process_index: functools.partial[Any]
     existing: list[int]
     missing: list[int]
     result_arrays: list[np.ndarray] | None
     mask: tuple[bool, ...]
     arrays: list[StorageBase]
+    ragged_state: _RaggedProducerState | _RaggedConsumerState | None = None
 
 
 def _prepare_submit_map_spec(
@@ -1333,6 +1386,22 @@ def _prepare_submit_map_spec(
     cache: _CacheBase | None = None,
 ) -> _MapSpecArgs:
     assert isinstance(func.mapspec, MapSpec)
+    if run_info.ragged_meta:
+        from ._run_ragged import _prepare_submit_ragged_step
+
+        if (
+            ragged_args := _prepare_submit_ragged_step(
+                func,
+                kwargs,
+                run_info,
+                store,
+                fixed_indices=fixed_indices,
+                status=status,
+                return_results=return_results,
+                cache=cache,
+            )
+        ) is not None:
+            return ragged_args
     shape = run_info.resolved_shapes[func.output_name]
     mask = run_info.shape_masks[func.output_name]
     arrays: list[StorageBase] = [store[name] for name in at_least_tuple(func.output_name)]  # type: ignore[misc]
@@ -1508,11 +1577,9 @@ def _scan_error_flags(
     indices: list[int],
 ) -> list[bool]:
     """Return booleans indicating whether each index has input errors."""
-    kw = process_index.keywords
-    func = kw["func"]
     flags: list[bool] = []
     for idx in indices:
-        selected = _select_kwargs(func, kw["kwargs"], kw["shape"], kw["shape_mask"], idx)
+        selected = _select_kwargs_for_process_index(process_index, idx)
         flags.append(bool(scan_inputs_for_errors(selected)))
     return flags
 
@@ -1902,6 +1969,7 @@ def _update_status_if_needed(
 ) -> None:
     if status is not None and status.n_total is None:
         status.n_total = len(missing) + len(existing)
+        status._notify_updated()
 
 
 def _executor_for_func(
@@ -1957,7 +2025,19 @@ def _output_from_mapspec_task(
     outputs_list: list[list[Any]],
     run_info: RunInfo,
     return_results: bool,
-) -> tuple[np.ndarray, ...] | None:
+) -> tuple[Any, ...] | None:
+    if args.ragged_state is not None:
+        from ._run_ragged import _output_from_ragged_task
+
+        return _output_from_ragged_task(
+            func,
+            store,
+            args,
+            args.ragged_state,
+            outputs_list=outputs_list,
+            run_info=run_info,
+            return_results=return_results,
+        )
     arrays: tuple[StorageBase, ...] = tuple(
         store[name]  # type: ignore[misc]
         for name in at_least_tuple(func.output_name)
@@ -2007,13 +2087,11 @@ def _raise_and_set_error_snapshot(
     kwargs: dict[str, Any],
     *,
     index: int | None = None,
-    run_info: RunInfo | None = None,
+    process_index: functools.partial[tuple[Any, ...]] | None = None,
 ) -> None:
     if index is not None:
-        assert run_info is not None, "run_info required when index is provided"
-        shape = run_info.resolved_shapes[func.output_name]
-        mask = run_info.shape_masks[func.output_name]
-        kwargs = _select_kwargs(func, kwargs, shape, mask, index)
+        assert process_index is not None, "process_index required when index is provided"
+        kwargs = _select_kwargs_for_process_index(process_index, index)
     handle_pipefunc_error(exc, func, kwargs)
 
 
@@ -2022,13 +2100,19 @@ def _result(
     func: PipeFunc,
     kwargs: dict[str, Any],
     index: int | None = None,
-    run_info: RunInfo | None = None,
+    process_index: functools.partial[tuple[Any, ...]] | None = None,
 ) -> Any:
     if isinstance(x, Future):
         try:
             return x.result()
         except Exception as e:
-            _raise_and_set_error_snapshot(e, func, kwargs, index=index, run_info=run_info)
+            _raise_and_set_error_snapshot(
+                e,
+                func,
+                kwargs,
+                index=index,
+                process_index=process_index,
+            )
             raise  # pragma: no cover
     return x
 
@@ -2039,12 +2123,18 @@ async def _result_async(
     func: PipeFunc,
     kwargs: dict[str, Any],
     index: int | None = None,
-    run_info: RunInfo | None = None,
+    process_index: functools.partial[tuple[Any, ...]] | None = None,
 ) -> Any:
     try:
         return await asyncio.wrap_future(task, loop=loop)
     except Exception as e:
-        _raise_and_set_error_snapshot(e, func, kwargs, index=index, run_info=run_info)
+        _raise_and_set_error_snapshot(
+            e,
+            func,
+            kwargs,
+            index=index,
+            process_index=process_index,
+        )
         raise  # pragma: no cover
 
 
@@ -2089,22 +2179,27 @@ def _process_task(
                     func,
                     kwargs,
                     representative_index,
-                    run_info,
+                    task.args.process_index,
                 ),
             )
-        # Flatten the list of chunked outputs
-        chained_outputs_list = list(itertools.chain(*chunk_outputs_list))
+        # Reorder chunked outputs back to task.args.missing order (Slurm error routing
+        # can execute local error indices ahead of executor indices).
+        ordered_outputs_list = _reorder_chunk_outputs(
+            task.chunk_tasks,
+            chunk_outputs_list,
+            task.args.missing,
+        )
         output = _output_from_mapspec_task(
             func,
             store,
             task.args,
-            chained_outputs_list,
+            ordered_outputs_list,
             run_info,
             return_results,
         )
     else:
         assert isinstance(task, _SingleTask)
-        r = _result(task.value, func, kwargs, run_info=run_info)
+        r = _result(task.value, func, kwargs)
         output = _dump_single_output(func, r, store, run_info)
 
     if return_results:
@@ -2153,7 +2248,7 @@ async def _process_task_async(
                     func,
                     kwargs,
                     representative_index,
-                    run_info,
+                    task.args.process_index,
                 )
             else:
                 outputs = _result(
@@ -2161,25 +2256,63 @@ async def _process_task_async(
                     func,
                     kwargs,
                     representative_index,
-                    run_info,
+                    task.args.process_index,
                 )
             chunk_outputs_list.append(outputs)
-        # Flatten the list of chunked outputs
-        chained_outputs_list = list(itertools.chain(*chunk_outputs_list))
+        # Reorder chunked outputs back to task.args.missing order (Slurm error routing
+        # can execute local error indices ahead of executor indices).
+        ordered_outputs_list = _reorder_chunk_outputs(
+            task.chunk_tasks,
+            chunk_outputs_list,
+            task.args.missing,
+        )
         output = _output_from_mapspec_task(
             func,
             store,
             task.args,
-            chained_outputs_list,
+            ordered_outputs_list,
             run_info,
             return_results,
         )
     else:
         assert isinstance(task, _SingleTask)
         assert isinstance(task.value, Future)
-        r = await _result_async(task.value, loop, func, kwargs, run_info=run_info)
+        r = await _result_async(task.value, loop, func, kwargs)
         output = _dump_single_output(func, r, store, run_info)
     if return_results:
         assert output is not None
         return _to_result_dict(func, kwargs, output, store)
     return None
+
+
+def _reorder_chunk_outputs(
+    chunk_tasks: Sequence[_ChunkTask],
+    chunk_outputs_list: Sequence[Sequence[Any]],
+    missing: Sequence[int],
+) -> list[Any]:
+    if not chunk_tasks:
+        return []
+    if sum(len(t.indices) for t in chunk_tasks) == len(missing) and all(
+        a == b
+        for a, b in zip(
+            itertools.chain.from_iterable(t.indices for t in chunk_tasks),
+            missing,
+        )
+    ):
+        return list(itertools.chain.from_iterable(chunk_outputs_list))
+    by_index: dict[int, Any] = {
+        idx: out
+        for chunk_task, chunk_outputs in zip(chunk_tasks, chunk_outputs_list)
+        for idx, out in zip(chunk_task.indices, chunk_outputs)
+    }
+    return [by_index[idx] for idx in missing]
+
+
+def _select_kwargs_for_process_index(
+    process_index: functools.partial[tuple[Any, ...]],
+    index: int,
+) -> dict[str, Any]:
+    kw = process_index.keywords
+    if (select_plan := kw.get("select_plan")) is not None:
+        return select_plan.select(kw["func"], kw["kwargs"], index)
+    return _select_kwargs(kw["func"], kw["kwargs"], kw["shape"], kw["shape_mask"], index)

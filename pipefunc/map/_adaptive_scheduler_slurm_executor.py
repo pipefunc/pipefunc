@@ -257,7 +257,11 @@ def _resources_from_process_index(
     process_index: functools.partial[tuple[Any, ...]],
     index: int,
 ) -> Resources | None:
-    from ._run import _EVALUATED_RESOURCES, _prepare_kwargs_for_execution
+    from ._run import (
+        _EVALUATED_RESOURCES,
+        _prepare_execution_environment,
+        _select_kwargs_for_process_index,
+    )
 
     # Import here to avoid circular imports
 
@@ -266,14 +270,13 @@ def _resources_from_process_index(
     # NOTE: We are executing this line below 2 times for each index.
     # This is not ideal, if it becomes a performance issue we can cache
     # the result.
-    selected, _error_infos = _prepare_kwargs_for_execution(
+    selected = _select_kwargs_for_process_index(process_index, index)
+    _prepare_execution_environment(
         kw["func"],
+        selected,
         kw["kwargs"],
-        kw["shape"],
-        kw["shape_mask"],
-        index,
         kw["error_handling"],
-        kw["map_error_info"],
+        kw.get("map_error_info"),
     )
     return selected.get(_EVALUATED_RESOURCES)  # missing with PropagatedErrorSnapshot
 

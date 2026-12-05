@@ -6,11 +6,12 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from pipefunc._utils import (
     at_least_tuple,
     load,
-    pandas_to_polars,
     requires,
 )
 from pipefunc.helpers import FileValue
 
+from ._ragged import _RaggedStoredArray
+from ._ragged_io import read_ragged_storage_array
 from ._result import DirectValue
 from ._run_info import RunInfo
 from ._storage_array._base import StorageBase
@@ -45,9 +46,26 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
     """
     run_info = RunInfo.load(run_folder)
     store = run_info.init_store()
-    outputs = [_load_from_store(output_name, store).value for output_name in output_names]
-    outputs = [maybe_load_data(o) for o in outputs]
+    outputs = [_load_output_from_store(name, run_info, store) for name in output_names]
     return outputs[0] if len(output_names) == 1 else outputs
+
+
+def _load_output_from_store(
+    output_name: str,
+    run_info: RunInfo,
+    store: dict[str, StoreType],
+) -> Any:
+    raw = _load_from_store(output_name, store).value
+    if output_name in run_info.ragged_layouts and isinstance(raw, StorageBase):
+        meta = run_info.ragged_meta.get(output_name)
+        return read_ragged_storage_array(
+            raw,
+            run_info.ragged_layouts[output_name],
+            logical_axes=meta.logical_axes if meta is not None else None,
+            extra_axes=meta.extra_axes if meta is not None else None,
+            masked=True,
+        )
+    return maybe_load_data(raw)
 
 
 def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
@@ -107,6 +125,7 @@ def load_xarray_dataset(
         run_folder=run_folder,
         output_names=output_names or None,  # type: ignore[arg-type]
         load_intermediate=load_intermediate,
+        _run_info=run_info,
     )
 
 
@@ -134,24 +153,27 @@ def load_dataframe(
         A DataFrame from the selected backend containing the outputs of the pipeline run.
 
     """
-    from .xarray import xarray_dataset_to_dataframe
+    from .xarray import _dataset_to_dataframe
 
     ds = load_xarray_dataset(
         *output_names,
         run_folder=run_folder,
         load_intermediate=load_intermediate,
     )
-    df = xarray_dataset_to_dataframe(ds)
-    if backend == "pandas":
-        return df
-    if backend == "polars":
-        return pandas_to_polars(df)
-    msg = f"Unknown backend '{backend}'. Expected 'pandas' or 'polars'."  # pragma: no cover
-    raise ValueError(msg)  # pragma: no cover
+    return _dataset_to_dataframe(ds, backend=backend)
 
 
 def maybe_load_data(x: Any) -> Any:
-    """Load data if it is a `FileValue` or `StorageBase`."""
+    """Load data if it is a `FileValue`, `StorageBase`, or `_RaggedStoredArray`."""
+    if isinstance(x, _RaggedStoredArray):
+        return read_ragged_storage_array(
+            x.storage,
+            x.layout,
+            logical_axes=x.logical_axes,
+            extra_axes=x.extra_axes,
+            ephemeral_errors=x.ephemeral_errors,
+            masked=True,
+        )
     if isinstance(x, StorageBase):
         return x.to_array()
     if isinstance(x, FileValue):
