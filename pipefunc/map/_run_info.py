@@ -14,6 +14,7 @@ import numpy as np
 
 from pipefunc._utils import at_least_tuple, dump, equal_dicts, first, load
 from pipefunc._version import __version__
+from pipefunc.exceptions import PropagatedErrorSnapshot
 from pipefunc.helpers import FileArray, FileValue
 
 from ._adaptive_scheduler_slurm_executor import is_slurm_executor
@@ -800,6 +801,99 @@ def _validate_resume_ragged_layouts(
         _validate_persisted_resume_layout(name, old_layout, ragged_meta, logical_shapes)
 
 
+def _contains_propagated_error(val: Any) -> bool:
+    if isinstance(val, PropagatedErrorSnapshot):
+        return True
+    return (
+        isinstance(val, np.ndarray)
+        and val.dtype == object
+        and any(isinstance(item, PropagatedErrorSnapshot) for item in val.flat)
+    )
+
+
+def _build_mapspec_storage_specs(
+    old: RunInfo,
+) -> dict[str, tuple[type[StorageBase], ShapeTuple, tuple[bool, ...]]]:
+    specs: dict[str, tuple[type[StorageBase], ShapeTuple, tuple[bool, ...]]] = {}
+    name_mapping = {at_least_tuple(name): name for name in old.shapes}
+    for mapspec in old.mapspecs:
+        output_name: OUTPUT_TYPE = name_mapping[mapspec.output_names]
+        if not mapspec.inputs:
+            continue
+        storage_cls = old.storage_class(output_name)
+        if mapspec.has_ragged and len(mapspec.output_names) > 1:
+            for name in mapspec.output_names:
+                shape = old.resolved_shapes.get(name, old.resolved_shapes[output_name])
+                mask = old.shape_masks.get(name, old.shape_masks[output_name])
+                specs[name] = (storage_cls, shape, mask)
+        else:
+            shape = old.resolved_shapes[output_name]
+            mask = old.shape_masks[output_name]
+            for name in mapspec.output_names:
+                specs[name] = (storage_cls, shape, mask)
+    return specs
+
+
+def _persisted_output_has_propagated_error(
+    old: RunInfo,
+    name: str,
+    mapspec_specs: Mapping[str, tuple[type[StorageBase], ShapeTuple, tuple[bool, ...]]],
+) -> bool:
+    assert old.run_folder is not None
+    if name in mapspec_specs:
+        storage_cls, shape, mask = mapspec_specs[name]
+        if not shape_is_resolved(shape):
+            return False
+        folder = _maybe_array_path(name, old.run_folder)
+        if folder is None or not folder.exists():
+            return False
+        arr = _init_array(name, shape, mask, storage_cls, old.run_folder)
+        return any(
+            not is_missing and _contains_propagated_error(arr.get_from_index(idx))
+            for idx, is_missing in enumerate(arr.mask_linear())
+        )
+    path = _output_path(name, old.run_folder)
+    if not path.is_file():
+        return False
+    return _contains_propagated_error(load(path))
+
+
+def _validate_resume_unresolved_ragged_dependents(pipeline: Pipeline, old: RunInfo) -> None:
+    unresolved = [
+        name
+        for name in old.ragged_layouts
+        if name in old.resolved_shapes and not shape_is_resolved(old.resolved_shapes[name])
+    ]
+    if not unresolved or old.run_folder is None:
+        return
+
+    mapspec_specs = _build_mapspec_storage_specs(old)
+    extra_old_outputs = old.all_output_names - pipeline.all_output_names
+    has_error_cache: dict[str, bool] = {}
+
+    for u in unresolved:
+        candidates: set[str] = set(extra_old_outputs)
+        if u in pipeline.node_mapping:
+            candidates.update(n for dep in pipeline.func_dependents(u) for n in at_least_tuple(dep))
+        candidates.discard(u)
+        for d in sorted(candidates):
+            if d not in has_error_cache:
+                has_error_cache[d] = _persisted_output_has_propagated_error(
+                    old,
+                    d,
+                    mapspec_specs,
+                )
+            if has_error_cache[d]:
+                msg = (
+                    f"Cannot resume run: ragged output '{u}' has an unresolved dynamic shape "
+                    f"{old.resolved_shapes[u]} from a previous run, while downstream output '{d}' "
+                    "already persisted `PropagatedErrorSnapshot` entries. Resuming would retry "
+                    f"'{u}' without recomputing stale downstream errors; start a fresh run "
+                    "(`resume=False`) or use a new `run_folder`."
+                )
+                raise ValueError(msg)
+
+
 def _merge_resumed_ragged_state(
     old_run_info: RunInfo,
     resolved_shapes: dict[OUTPUT_TYPE, ShapeTuple],
@@ -864,6 +958,7 @@ def _compare_to_previous_run_info(
             ragged_meta or {},
             logical_shapes,
         )
+    _validate_resume_unresolved_ragged_dependents(pipeline, old)
 
     # Skip input/default validation if requested
     if resume_validation == "skip":

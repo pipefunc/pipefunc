@@ -448,6 +448,8 @@ def _slice_single_parent_ragged(
         return err_val
     if isinstance(raw, RaggedArray):
         sliced = raw.flat_data[(slice(start, stop), *extra_keys)]
+    elif start == stop:
+        sliced = np.empty((0, *_empty_extra_shape(raw, extra_keys)), dtype=object)
     elif not raw.full_shape_is_resolved():
         sliced = read_unresolved_ragged_slice(
             raw,
@@ -455,8 +457,6 @@ def _slice_single_parent_ragged(
             ephemeral_errors=ephemeral_errors,
             masked=True,
         )
-    elif start == stop:
-        sliced = np.empty((0, *_empty_extra_shape(raw, extra_keys)), dtype=object)
     else:
         sliced = raw[(slice(start, stop), *extra_keys)]
     return transpose_to_logical_order(sliced, (in_meta.ragged_axis, *rem_extra), rem_logical)
@@ -477,15 +477,15 @@ def _slice_multi_parent_ragged(
         return raw[logical_key]
 
     new_layout, flat_sel = in_layout.slice_parents(parent_keys)
-    if not raw.full_shape_is_resolved():
-        sub_flat: np.ndarray = read_unresolved_ragged_slice(
+    if len(flat_sel) == 0:
+        sub_flat: np.ndarray = np.empty((0, *_empty_extra_shape(raw, extra_keys)), dtype=object)
+    elif not raw.full_shape_is_resolved():
+        sub_flat = read_unresolved_ragged_slice(
             raw,
             (flat_sel, *extra_keys),
             ephemeral_errors=ephemeral_errors,
             masked=True,
         )
-    elif len(flat_sel) == 0:
-        sub_flat = np.empty((0, *_empty_extra_shape(raw, extra_keys)), dtype=object)
     elif int(flat_sel[-1]) - int(flat_sel[0]) + 1 == len(flat_sel) and (
         len(flat_sel) == 1 or bool(np.all(np.diff(flat_sel) == 1))
     ):
@@ -1700,7 +1700,9 @@ def _prepare_submit_ragged_reducer(
     shape = run_info.resolved_shapes[func.output_name]
     mask = run_info.shape_masks[func.output_name]
     external_shape = external_shape_from_mask(shape, mask)
-    assert shape_is_resolved(external_shape)
+    if not shape_is_resolved(external_shape):
+        msg = f"Cannot resolve external shape {external_shape} for ragged reducer `{ms}`."
+        raise ValueError(msg)
     external_axes = tuple(ax for ax, m in zip(ms.output_indices, mask) if m)
 
     arrays: list[StorageBase] = [store[name] for name in at_least_tuple(func.output_name)]  # type: ignore[misc]

@@ -250,10 +250,11 @@ where **every** row is empty (`total == 0`).
   unresolved all-error output from disk with {func}`~pipefunc.map.load_outputs`
   or {func}`~pipefunc.map.load_all_outputs` returns an empty masked
   {class}`~pipefunc.RaggedArray` (and `status_from_run_folder()` reports the
-  output as pending / `0%`). Because downstream
-  {class}`~pipefunc.exceptions.PropagatedErrorSnapshot` entries may already have
-  been persisted during the earlier failing run, retrying an earlier all-error
-  slice after fixing the failure requires a fresh run (`resume=False`).
+  output as pending / `0%`). If any downstream output already persisted
+  {class}`~pipefunc.exceptions.PropagatedErrorSnapshot` entries during that
+  earlier failing run, `resume=True` raises a `ValueError` rather than retrying
+  the unresolved output while leaving stale downstream errors on disk—start a
+  fresh run (`resume=False`) or use a new `run_folder`.
 
 ## Storage, Persistence, and `resume=True`
 

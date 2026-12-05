@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
+    from ._types import ShapeTuple
+
 _OFFSET_ARCHIVE_PREFIX = "ragged__"
 
 
@@ -185,15 +187,17 @@ def _read_unresolved_scalar_ext(
     int_key: tuple[int | np.integer | slice, ...],
     view_ext: tuple[int, ...],
     view_int: tuple[int, ...],
+    raw_int: ShapeTuple,
     *,
     ephemeral_errors: Mapping[int, Any] | None,
     masked: bool,
 ) -> Any:
     norm_ext = tuple(_normalize_int_index(k, d) for k, d in zip(ext_key, view_ext))
     out_int_shape: list[int] = []
-    for k, d in zip(int_key, view_int):
+    for k, d, raw_d in zip(int_key, view_int, raw_int):
         if _is_int_index(k):
-            _normalize_int_index(k, d)  # type: ignore[arg-type]
+            if raw_d != "?":
+                _normalize_int_index(k, d)  # type: ignore[arg-type]
         else:
             assert isinstance(k, slice)
             out_int_shape.append(len(range(*k.indices(d))))
@@ -273,11 +277,25 @@ def _read_unresolved_general_slice(
     shape_mask: tuple[bool, ...],
     view_shape: tuple[int, ...],
     view_ext: tuple[int, ...],
+    raw_shape: ShapeTuple,
     *,
     ephemeral_errors: Mapping[int, Any] | None,
     masked: bool,
 ) -> Any:
-    probe = np.broadcast_to(np.int8(0), view_shape)[padded_key]
+    probe_shape_list = list(view_shape)
+    probe_key_list: list[int | np.integer | slice | npt.NDArray[np.intp]] = list(padded_key)
+    for ax, (k, is_ext, raw_d) in enumerate(zip(padded_key, shape_mask, raw_shape)):
+        if not is_ext and raw_d == "?":
+            if _is_int_index(k):
+                probe_key_list[ax] = 0
+                probe_shape_list[ax] = max(probe_shape_list[ax], 1)
+            elif isinstance(k, np.ndarray) and np.issubdtype(k.dtype, np.integer):
+                probe_key_list[ax] = np.zeros_like(k)
+                probe_shape_list[ax] = max(probe_shape_list[ax], 1)
+    probe_shape = tuple(probe_shape_list)
+    probe_key = tuple(probe_key_list)
+
+    probe = np.broadcast_to(np.int8(0), probe_shape)[probe_key]
     out_shape = probe.shape if isinstance(probe, np.ndarray) else ()
     if not ephemeral_errors or (out_shape and prod(out_shape) == 0):
         if not out_shape:
@@ -289,7 +307,7 @@ def _read_unresolved_general_slice(
             else data
         )
 
-    ext_grid = _build_compressed_ext_grid(padded_key, shape_mask, view_shape, view_ext, out_shape)
+    ext_grid = _build_compressed_ext_grid(probe_key, shape_mask, probe_shape, view_ext, out_shape)
     if not out_shape:
         ext_idx = int(np.asarray(ext_grid).item())
         if ext_idx in ephemeral_errors:
@@ -319,10 +337,17 @@ def read_unresolved_ragged_slice(
 ) -> Any:
     """Read only the slice or element ``key`` from an unresolved ragged ``StorageBase``.
 
-    Produces the same result as
-    ``read_ragged_storage_flat(storage, ephemeral_errors=ephemeral_errors, masked=masked)[key]``
-    in O(1) when all external axes in ``key`` are integer indices, and in
-    O(slice size) otherwise, without allocating the full flat view.
+    Matches ``read_ragged_storage_flat(storage, ephemeral_errors=ephemeral_errors, masked=masked)[key]``
+    for slice indices and known axes while avoiding placeholder bounds failures
+    on unresolved internal ``"?"`` dimensions: integer (or integer-array) indices
+    along an unresolved internal ``"?"`` axis are not bounds-checked against the
+    presentation-only placeholder width (``0`` or ``1``), since the true internal
+    extent is unknown; external axes and known integer internal axes still raise
+    ``IndexError`` when out of bounds.
+
+    Runs in O(1) when all external axes in ``key`` are integer indices (with no
+    ndarray internal indices), and in O(slice size) otherwise, without allocating
+    the full flat view.
     """
     if storage.full_shape_is_resolved():
         return storage.to_array()[key]
@@ -351,16 +376,19 @@ def read_unresolved_ragged_slice(
             int_key,  # type: ignore[arg-type]
             view_ext,
             view_int,
+            storage.internal_shape,
             ephemeral_errors=ephemeral_errors,
             masked=masked,
         )
 
     view_shape: tuple[int, ...] = select_by_mask(shape_mask, view_ext, view_int)
+    raw_shape: ShapeTuple = select_by_mask(shape_mask, storage.shape, storage.internal_shape)
     return _read_unresolved_general_slice(
         padded_key,
         shape_mask,
         view_shape,
         view_ext,
+        raw_shape,
         ephemeral_errors=ephemeral_errors,
         masked=masked,
     )
