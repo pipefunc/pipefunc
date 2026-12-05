@@ -725,10 +725,18 @@ class RaggedArray:
             int(self.layout.offsets[parent_flat + 1]),
         )
         if parent_flat in self.layout.error_parent_set:
-            return sub_flat[start]
+            err_val = sub_flat[start]
+            if isinstance(err_val, np.ndarray):
+                err_logical = tuple(ax for ax in rem_logical if ax != self.layout.ragged_axis)
+                if rem_extra != err_logical:
+                    return transpose_to_logical_order(err_val, rem_extra, err_logical)
+            return err_val
         row = sub_flat[start:stop]
         if isinstance(ragged_key, int):
-            return row[_normalize_index(ragged_key, stop - start, self.layout.ragged_axis)]
+            elem = row[_normalize_index(ragged_key, stop - start, self.layout.ragged_axis)]
+            if isinstance(elem, np.ndarray) and rem_extra != rem_logical:
+                return transpose_to_logical_order(elem, rem_extra, rem_logical)
+            return elem
         sliced = row[ragged_key]
         return transpose_to_logical_order(
             sliced,
@@ -758,10 +766,15 @@ class RaggedArray:
         """Convert to an ``awkward.Array`` (requires optional ``awkward`` package)."""
         requires("awkward", reason="RaggedArray.to_awkward")
         ak = importlib.import_module("awkward")
+        is_masked = isinstance(self.flat_data, np.ma.MaskedArray) and bool(
+            np.ma.is_masked(self.flat_data),
+        )
         if (
             not self.layout.error_parents
+            and not is_masked
             and len(self.layout.parent_shape) == 1
-            and self.logical_axes[:2] == (self.layout.parent_axes[0], self.layout.ragged_axis)
+            and self.logical_axes
+            == (self.layout.parent_axes[0], self.layout.ragged_axis, *self.extra_axes)
         ):
             data = (
                 np.ma.getdata(self.flat_data)

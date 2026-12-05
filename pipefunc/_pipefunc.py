@@ -1440,9 +1440,22 @@ class NestedPipeFunc(PipeFunc):
             return None
         _validate_combinable_mapspecs(mapspecs)
         axes = mapspec_axes(mapspecs)  # type: ignore[arg-type]
+        ragged_axes: dict[str, set[str]] = defaultdict(set)
+        for m in mapspecs:
+            assert m is not None
+            for spec in (*m.inputs, *m.outputs):
+                if spec.ragged_axes:
+                    ragged_axes[spec.name].update(spec.ragged_axes)
         return MapSpec(
-            tuple(ArraySpec(n, axes[n]) for n in sorted(self.parameters) if n in axes),
-            tuple(ArraySpec(n, axes[n]) for n in sorted(at_least_tuple(self.output_name))),
+            tuple(
+                ArraySpec(n, axes[n], ragged_axes=frozenset(ragged_axes.get(n, ())))
+                for n in sorted(self.parameters)
+                if n in axes
+            ),
+            tuple(
+                ArraySpec(n, axes[n], ragged_axes=frozenset(ragged_axes.get(n, ())))
+                for n in sorted(at_least_tuple(self.output_name))
+            ),
             _is_generated=True,
         )
 
@@ -1619,6 +1632,12 @@ def _validate_combinable_mapspecs(mapspecs: list[MapSpec | None]) -> None:
             raise ValueError(msg)
         if m.output_indices != first.output_indices:
             msg = f"Cannot combine MapSpecs with different output mappings. Mapspec: `{m}`"
+            raise ValueError(msg)
+        if (
+            m.input_ragged_axes != first.input_ragged_axes
+            or m.output_ragged_axes != first.output_ragged_axes
+        ):
+            msg = f"Cannot combine MapSpecs with different ragged mappings. Mapspec: `{m}`"
             raise ValueError(msg)
 
 

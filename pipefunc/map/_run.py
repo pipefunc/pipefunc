@@ -1001,6 +1001,7 @@ def _get_or_set_cache(
     cache: _CacheBase | None,
     ctx: ErrorContext,
     error_handling: Literal["raise", "continue"],
+    validate: Callable[[Any], None] | None = None,
 ) -> Any:
     """Compute with unified error guards and cache the result."""
     if cache is None:
@@ -1017,6 +1018,8 @@ def _get_or_set_cache(
         result = create_propagated_error(ctx.error_info, func, kwargs)
     else:
         result = _call_user(func, kwargs, ctx)
+    if validate is not None:
+        validate(result)
     if isinstance(cache, HybridCache):
         cache.put(cache_key, result, time.monotonic() - t)
     else:
@@ -1123,6 +1126,28 @@ def _select_kwargs_and_eval_resources_raise(
     return selected_kwargs
 
 
+def _build_selected_error_context(
+    func: PipeFunc,
+    selected_kwargs: dict[str, Any],
+    kwargs: dict[str, Any],
+    error_handling: Literal["raise", "continue"],
+    map_error_info: dict[str, ErrorInfo] | None,
+) -> ErrorContext:
+    if error_handling == "raise":
+        if callable(func.resources):  # type: ignore[has-type]
+            kw_for_resources = kwargs if func.resources_scope == "map" else selected_kwargs
+            selected_kwargs[_EVALUATED_RESOURCES] = func.resources(kw_for_resources)  # type: ignore[has-type]
+        return _CTX_RAISE
+    _res, error_infos = _prepare_execution_environment(
+        func,
+        selected_kwargs,
+        kwargs,
+        error_handling,
+        map_error_info,
+    )
+    return ErrorContext(mode=error_handling, error_info=error_infos.element)
+
+
 def _run_iteration_and_process(
     index: int,
     func: PipeFunc,
@@ -1136,8 +1161,18 @@ def _run_iteration_and_process(
     map_error_info: dict[str, ErrorInfo] | None = None,
     return_results: bool = True,
     force_dump: bool = False,
+    select_plan: Any = None,
 ) -> tuple[Any, ...]:
-    if error_handling == "raise":
+    if select_plan is not None:
+        selected_kwargs = select_plan.select(func, kwargs, index)
+        ctx = _build_selected_error_context(
+            func,
+            selected_kwargs,
+            kwargs,
+            error_handling,
+            map_error_info,
+        )
+    elif error_handling == "raise":
         # Hot-path for default raise mode: avoid continue-mode scaffolding.
         selected_kwargs = _select_kwargs_and_eval_resources_raise(
             func,
@@ -2161,13 +2196,18 @@ def _process_task(
                     task.args.process_index,
                 ),
             )
-        # Flatten the list of chunked outputs
-        chained_outputs_list = list(itertools.chain(*chunk_outputs_list))
+        # Reorder chunked outputs back to task.args.missing order (Slurm error routing
+        # can execute local error indices ahead of executor indices).
+        ordered_outputs_list = _reorder_chunk_outputs(
+            task.chunk_tasks,
+            chunk_outputs_list,
+            task.args.missing,
+        )
         output = _output_from_mapspec_task(
             func,
             store,
             task.args,
-            chained_outputs_list,
+            ordered_outputs_list,
             run_info,
             return_results,
         )
@@ -2235,13 +2275,18 @@ async def _process_task_async(
                     task.args.process_index,
                 )
             chunk_outputs_list.append(outputs)
-        # Flatten the list of chunked outputs
-        chained_outputs_list = list(itertools.chain(*chunk_outputs_list))
+        # Reorder chunked outputs back to task.args.missing order (Slurm error routing
+        # can execute local error indices ahead of executor indices).
+        ordered_outputs_list = _reorder_chunk_outputs(
+            task.chunk_tasks,
+            chunk_outputs_list,
+            task.args.missing,
+        )
         output = _output_from_mapspec_task(
             func,
             store,
             task.args,
-            chained_outputs_list,
+            ordered_outputs_list,
             run_info,
             return_results,
         )
@@ -2254,6 +2299,21 @@ async def _process_task_async(
         assert output is not None
         return _to_result_dict(func, kwargs, output, store)
     return None
+
+
+def _reorder_chunk_outputs(
+    chunk_tasks: Sequence[_ChunkTask],
+    chunk_outputs_list: Sequence[Sequence[Any]],
+    missing: Sequence[int],
+) -> list[Any]:
+    if not chunk_tasks:
+        return []
+    by_index: dict[int, Any] = {
+        idx: out
+        for chunk_task, chunk_outputs in zip(chunk_tasks, chunk_outputs_list)
+        for idx, out in zip(chunk_task.indices, chunk_outputs)
+    }
+    return [by_index[idx] for idx in missing]
 
 
 def _select_kwargs_for_process_index(

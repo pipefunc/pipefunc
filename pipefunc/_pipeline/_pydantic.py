@@ -43,7 +43,7 @@ def pipeline_to_pydantic(pipeline: Pipeline, model_name: str = "InputModel") -> 
     defaults = pipeline.defaults
     parameter_annotations = {}
     root_args = pipeline.root_args()
-    field_definitions = {}
+    field_definitions: dict[str, Any] = {}
     for p in root_args:
         for f in pipeline.functions:
             if p not in f.parameters:
@@ -102,6 +102,19 @@ def _maybe_ndarray_type_annotation_from_mapspec(
 
     ndim = len(array_spec.axes)
     list_type = _nested_list_type(ndim, type_annotation)
+    if array_spec.ragged_axes:
+        from pydantic.json_schema import SkipJsonSchema
+
+        from pipefunc.map._ragged import RaggedArray
+
+        return Annotated[
+            SkipJsonSchema[RaggedArray] | list_type,
+            PlainSerializer(
+                lambda x: x.to_list() if isinstance(x, RaggedArray) else x,
+                return_type=list_type,
+                when_used="json",
+            ),
+        ]
     return Annotated[
         list_type,
         AfterValidator(_nd_array_with_ndim(ndim)),
@@ -137,11 +150,15 @@ def _nd_array_with_ndim(ndim: int) -> Callable[[Any], np.ndarray]:
 
 
 def _select_array_spec(parameter_name: str, mapspecs: list[MapSpec]) -> ArraySpec | None:
+    first_match: ArraySpec | None = None
     for m in mapspecs:
         for spec in m.inputs:
             if spec.name == parameter_name:
-                return spec
-    return None
+                if spec.ragged_axes:
+                    return spec
+                if first_match is None:
+                    first_match = spec
+    return first_match
 
 
 def model_dump(model_instance: BaseModel) -> dict[str, Any]:

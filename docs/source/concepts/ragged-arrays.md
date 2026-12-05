@@ -183,8 +183,8 @@ ra[0]             # array([10, 20], dtype=object)
 ra[-1]            # array([30, 40, 50], dtype=object)
 ra[0, 1]          # 20
 ra[2, 1:]         # array([40, 50], dtype=object)
-ra[1:]            # RaggedArray([[ ], [30, 40, 50]])
-ra[:, :1]         # RaggedArray([[10], [], [30]])
+ra[1:]            # RaggedArray(shape=(2, None), total=3, lengths=[0, 3], dtype=object)
+ra[:, :1]         # RaggedArray(shape=(3, None), total=2, lengths=[1, 0, 1], dtype=object)
 
 # Iteration & conversions
 list(ra)          # list of 1D arrays per parent
@@ -343,8 +343,14 @@ The following patterns are explicitly rejected in V1 with a `ValueError`,
   the `*` marker (`chunks[i, j*] -> emb[i, j*]`) or reduce it with `:`
   (`chunks[i, :] -> summary[i]`); omitting `*` (`chunks[i, j]`) raises
   `ValueError`.
-- **No column slicing across a ragged axis** (`y[:, j*]` and `y[:, b, j*]` are
-  rejected).
+- **No ragged outputs from non-`mapspec` functions**: a function without a
+  `mapspec` cannot produce an array that is consumed with `j*` downstream;
+  ragged outputs require a producer `mapspec` with at least one regular parent
+  axis (for example `x[i] -> out[i, j*]`), or must be passed as a root pipeline
+  input.
+- **No column slicing across a ragged parent axis** (`y[:, j*]` is rejected,
+  and `y[:, b, j*]` is rejected when the sliced axis is a parent axis; slicing
+  a leading extra broadcast axis such as `resp[:, i, j*]` is supported).
 - **No `fixed_indices` on a ragged axis, and no expanding `fixed_indices` on
   `resume=True`**: `fixed_indices={"j": 0}` is rejected. Fixing regular parent
   axes or extra broadcast axes (`fixed_indices={"i": 1, "k": 0}` or

@@ -2,9 +2,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeGuard, TypeVar
 
+import numpy as np
+
 from pipefunc._utils import at_least_tuple
 
-from ._mapspec import MapSpec, RaggedArrayMeta, analyze_ragged_mapspecs, array_shape
+from ._mapspec import (
+    MapSpec,
+    RaggedArrayMeta,
+    _get_common_dim,
+    _get_output_dim,
+    analyze_ragged_mapspecs,
+    array_shape,
+)
 from ._ragged import RaggedArray, RaggedLayout, join_ragged_layouts
 
 if TYPE_CHECKING:
@@ -102,6 +111,10 @@ def normalize_ragged_inputs(
 
 
 def _coerce_root_ragged_input(value: Any, meta: RaggedArrayMeta) -> RaggedArray:
+    from pipefunc.helpers import FileValue
+
+    if isinstance(value, FileValue):
+        value = value.load()
     if isinstance(value, RaggedArray):
         if len(value.parent_shape) != len(meta.parent_axes):
             msg = (
@@ -122,14 +135,36 @@ def _coerce_root_ragged_input(value: Any, meta: RaggedArrayMeta) -> RaggedArray:
                 f" {meta.logical_axes.index(meta.ragged_axis)} for axes {meta.logical_axes}."
             )
             raise ValueError(msg)
+        val_parent_pos = tuple(value.logical_axes.index(ax) for ax in value.parent_axes)
+        meta_parent_pos = tuple(meta.logical_axes.index(ax) for ax in meta.parent_axes)
+        if val_parent_pos != meta_parent_pos:
+            msg = (
+                f"Ragged input '{meta.name}' has parent axis(es) at dimension(s)"
+                f" {val_parent_pos}, expected {meta_parent_pos} for axes {meta.logical_axes}."
+            )
+            raise ValueError(msg)
+        val_extra_pos = tuple(value.logical_axes.index(ax) for ax in value.extra_axes)
+        meta_extra_pos = tuple(meta.logical_axes.index(ax) for ax in meta.extra_axes)
+        flat_data = value.flat_data
+        if val_extra_pos != meta_extra_pos:
+            perm = [0, *(1 + val_extra_pos.index(p) for p in meta_extra_pos)]
+            flat_data = np.transpose(flat_data, perm)
         layout = value.layout.rebind_axes(meta.parent_axes, meta.ragged_axis)
         return RaggedArray(
-            value.flat_data,
+            flat_data,
             layout,
             logical_axes=meta.logical_axes,
             extra_axes=meta.extra_axes,
         )
     if meta.extra_axes:
+        r_pos = meta.logical_axes.index(meta.ragged_axis)
+        if any(meta.logical_axes.index(ax) < r_pos for ax in meta.extra_axes):
+            msg = (
+                f"Column slicing across ragged axis '{meta.ragged_axis}*' is not supported"
+                f" for plain nested sequence input '{meta.name}'; pass a `RaggedArray` with"
+                " explicit `extra_axes` if the sliced leading axis is a broadcast/extra axis."
+            )
+            raise ValueError(msg)
         msg = (
             f"Ragged input '{meta.name}' has extra axes {meta.extra_axes};"
             " pass a `RaggedArray` instance."
@@ -195,43 +230,10 @@ def resolve_axis_in_mapspec(
     logical_shapes: Mapping[str, ShapeTuple],
 ) -> int | Literal["?"]:
     """Resolve ``axis`` strictly across ``ms.inputs`` (MapSpec-scoped, matching ``main``)."""
-    relevant = [x for x in ms.inputs if axis in x.indices]
+    relevant = [x for x in ms.inputs if axis in x.indices and x.name in logical_shapes]
     if not relevant:
         return "?"
-    dims: list[int] = []
-    for spec in relevant:
-        sh = logical_shapes.get(spec.name)
-        if sh is None:
-            continue
-        dim = sh[spec.axes.index(axis)]
-        if isinstance(dim, int):
-            dims.append(dim)
-    if not dims:
-        return "?"
-    first, *rest = dims
-    if any(d != first for d in rest):
-        arrs = ", ".join(x.name for x in relevant)
-        msg = f"Dimension mismatch for arrays `{arrs}` along `{axis}` axis."
-        raise ValueError(msg)
-    return first
-
-
-def _output_internal_dim(
-    output_name: str,
-    internal: ShapeDict,
-    idx: int,
-) -> int | Literal["?"]:
-    if output_name not in internal:
-        return "?"
-    spec_shape = internal[output_name]
-    if idx >= len(spec_shape):
-        msg = f"Internal shape for '{output_name}' is too short."
-        raise ValueError(msg)
-    dim = spec_shape[idx]
-    if not (isinstance(dim, int) or dim == "?"):
-        msg = f"Internal shape for '{output_name}' must be a tuple of integers or '?'."
-        raise TypeError(msg)
-    return dim
+    return _get_common_dim(relevant, axis, logical_shapes)
 
 
 def _validate_mapspec_input_ranks(
@@ -317,7 +319,7 @@ def _resolve_consumer_step_shapes(
         parent_shape: ShapeTuple = tuple(ax_dims[ax] for ax in m.parent_axes)
         ext_dims: ShapeTuple = tuple(ax_dims[ax] for ax in m.extra_external_axes)
         int_dims: ShapeTuple = tuple(
-            _output_internal_dim(o.name, internal, i) for i in range(len(m.internal_axes))
+            _get_output_dim(o, internal, i) for i in range(len(m.internal_axes))
         )
         out_shape: ShapeTuple = (total_dim, *ext_dims, *int_dims)
         out_mask = (True,) * (1 + len(ext_dims)) + (False,) * len(int_dims)
@@ -337,22 +339,13 @@ def _resolve_regular_step_shapes(
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]],
     logical_shapes: dict[str, ShapeTuple],
 ) -> None:
-    ax_dims = {ax: resolve_axis_in_mapspec(ms, ax, logical_shapes) for ax in ms.input_indices}
+    in_shapes: ShapeDict = {p: logical_shapes[p] for p in ms.input_names if p in logical_shapes}
     for o in ms.outputs:
-        shape_list: list[int | Literal["?"]] = []
-        mask_list: list[bool] = []
-        int_idx = 0
-        for ax in o.indices:
-            if ax in ms.input_indices:
-                shape_list.append(ax_dims[ax])
-                mask_list.append(True)
-            else:
-                shape_list.append(_output_internal_dim(o.name, internal, int_idx))
-                mask_list.append(False)
-                int_idx += 1
-        reg_shape = tuple(shape_list)
+        spec_for_out = ms if len(ms.outputs) == 1 else MapSpec(ms.inputs, (o,))
+        out_internal: ShapeDict = {o.name: internal[o.name]} if o.name in internal else {}
+        reg_shape, reg_mask = spec_for_out.shape(in_shapes, out_internal)
         shapes[o.name] = reg_shape
-        masks[o.name] = tuple(mask_list)
+        masks[o.name] = reg_mask
         logical_shapes[o.name] = reg_shape
     primary = ms.outputs[0].name
     shapes[output_key] = shapes[primary]

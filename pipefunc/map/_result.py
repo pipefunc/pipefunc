@@ -194,10 +194,21 @@ def _target_cast_dtype(annotation: Any, output: Any) -> Any | None:
     if isinstance(output, RaggedArray):
         origin = get_origin(annotation)
         args = get_args(annotation)
+        if origin is tuple:
+            if args and args[1:] == (Ellipsis,) and _is_np_subdtype(args[0]):
+                return args[0]
+            if (
+                args
+                and Ellipsis not in args
+                and all(a == args[0] for a in args)
+                and _is_np_subdtype(args[0])
+            ):
+                return args[0]
+            return None
         if (
             isinstance(origin, type)
-            and issubclass(origin, (list, tuple, Sequence))
-            and args
+            and issubclass(origin, (list, Sequence))
+            and len(args) == 1
             and _is_np_subdtype(args[0])
         ):
             return args[0]

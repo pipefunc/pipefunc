@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
+import os
 import shutil
 import tempfile
 import warnings
-from dataclasses import dataclass, field, fields
+from dataclasses import InitVar, dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,9 +20,10 @@ from pipefunc.helpers import FileArray, FileValue
 
 from ._adaptive_scheduler_slurm_executor import is_slurm_executor
 from ._mapspec import MapSpec, RaggedArrayMeta, analyze_ragged_mapspecs
-from ._ragged import RaggedLayout
+from ._ragged import RaggedArray, RaggedLayout
 from ._ragged_io import (
     load_ragged_offsets,
+    ragged_staging_dir,
     save_ragged_offsets,
 )
 from ._result import DirectValue
@@ -32,14 +35,14 @@ from ._shapes import (
     has_ragged_activity,
     internal_shape_from_mask,
     logical_shape_for_ragged,
-    map_shapes,  # noqa: F401
+    map_shapes,
     map_shapes_with_logical,
     normalize_ragged_inputs,
     resolve_ragged_shapes,
     shape_and_mask_from_mapspec,
     shape_is_resolved,
 )
-from ._storage_array._base import StorageBase, get_storage_class
+from ._storage_array._base import StorageBase, get_storage_class, select_by_mask
 from ._storage_array._dict import DictArray
 from ._storage_array._file import FileArray as StorageFileArray
 
@@ -83,9 +86,10 @@ class RunInfo:
         repr=False,
         compare=False,
     )
+    _skip_dump: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
-        if self.run_folder is None:
+    def __post_init__(self, _skip_dump: bool) -> None:
+        if self.run_folder is None or _skip_dump:
             return
         self.dump()
         for input_name, value in self.inputs.items():
@@ -149,14 +153,23 @@ class RunInfo:
                     error_handling=error_handling,
                 )
         _check_inputs(pipeline, inputs)
-        _maybe_inputs_to_disk_for_slurm(pipeline, inputs, run_folder, executor)
+        _maybe_inputs_to_disk_for_slurm(
+            pipeline,
+            inputs,
+            run_folder,
+            executor,
+            ragged_meta=ragged_meta,
+        )
         if computed_shapes is None:
-            shapes, masks = map_shapes_with_logical(
-                pipeline,
-                inputs,
-                internal_shapes,
-                ragged_meta=ragged_meta,
-            )[0]
+            if not ragged_meta:
+                shapes, masks = map_shapes(pipeline, inputs, internal_shapes)
+            else:
+                shapes, masks = map_shapes_with_logical(
+                    pipeline,
+                    inputs,
+                    internal_shapes,
+                    ragged_meta=ragged_meta,
+                )[0]
         else:
             shapes, masks = computed_shapes
         resolved_shapes = shapes.copy()
@@ -210,25 +223,10 @@ class RunInfo:
         return get_storage_class(storage)
 
     def init_store(self) -> dict[str, StoreType]:
-        store: dict[str, StoreType] = {}
-        name_mapping = {at_least_tuple(name): name for name in self.shapes}
-        # Initialize StorageBase instances for each map spec output
-        for mapspec in self.mapspecs:
-            # `mapspec.output_names` is always tuple, even for single output
-            output_name: OUTPUT_TYPE = name_mapping[mapspec.output_names]
-            if mapspec.inputs:
-                storage_class = self.storage_class(output_name)
-                if mapspec.has_ragged and len(mapspec.output_names) > 1:
-                    for name in mapspec.output_names:
-                        shape = self.resolved_shapes.get(name, self.resolved_shapes[output_name])
-                        mask = self.shape_masks.get(name, self.shape_masks[output_name])
-                        store[name] = _init_array(name, shape, mask, storage_class, self.run_folder)
-                else:
-                    shape = self.resolved_shapes[output_name]
-                    mask = self.shape_masks[output_name]
-                    arrays = _init_arrays(output_name, shape, mask, storage_class, self.run_folder)
-                    store.update(zip(mapspec.output_names, arrays))
-
+        store: dict[str, StoreType] = {
+            name: _init_array(name, shape, mask, storage_cls, self.run_folder)
+            for name, (storage_cls, shape, mask) in _build_mapspec_storage_specs(self).items()
+        }
         # Set up paths or DirectValue for outputs not initialized as StorageBase
         for output_name in self.all_output_names:
             if output_name not in store:
@@ -259,11 +257,19 @@ class RunInfo:
 
     @functools.cached_property
     def ragged_meta(self) -> dict[str, RaggedArrayMeta]:
-        if not has_ragged_activity(self.mapspecs, self.inputs, self.defaults):
-            return {}
-        root_ragged = extract_root_ragged_inputs(
-            set(self.inputs) | set(self.defaults),
+        if not self.ragged_layouts and not has_ragged_activity(
+            self.mapspecs,
             self.inputs,
+            self.defaults,
+        ):
+            return {}
+        unwrapped_inputs = {
+            k: (v.load() if k in self.ragged_layouts and isinstance(v, FileValue) else v)
+            for k, v in self.inputs.items()
+        }
+        root_ragged = extract_root_ragged_inputs(
+            set(unwrapped_inputs) | set(self.defaults),
+            unwrapped_inputs,
             self.defaults,
         )
         return analyze_ragged_mapspecs(
@@ -300,15 +306,34 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
-        data["ragged_layouts"] = {
-            name: layout.to_metadata() for name, layout in self.ragged_layouts.items()
-        }
+        if self.ragged_layouts:
+            data["ragged_layouts"] = {
+                name: layout.to_metadata() for name, layout in self.ragged_layouts.items()
+            }
         if self.ragged_dependents:
             data["ragged_dependents"] = {
                 k: list(v) for k, v in sorted(self.ragged_dependents.items())
             }
-        with path.open("w") as f:
-            json.dump(data, f, indent=4)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=path.parent,
+                prefix=".run_info.",
+                suffix=".json.tmp",
+                delete=False,
+                encoding="utf-8",
+            ) as f:
+                tmp_path = Path(f.name)
+                json.dump(data, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            tmp_path.replace(path)
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            raise
 
     @classmethod
     def load(cls: type[RunInfo], run_folder: str | Path) -> RunInfo:
@@ -342,7 +367,7 @@ class RunInfo:
         data["run_folder"] = run_folder_abs
         data["inputs"] = {k: load(v) for k, v in data.pop("input_paths").items()}
         data["defaults"] = load(run_folder_abs / data.pop("defaults_path"))
-        return cls(**data)
+        return cls(**data, _skip_dump=True)
 
     @staticmethod
     def path(run_folder: str | Path) -> Path:
@@ -442,7 +467,7 @@ class RunInfo:
                 # Output may have extra trailing dimensions beyond internal_shape
                 new_int = internal_shape_from_mask(shape, mask)
                 old_ext = external_shape_from_mask(self.resolved_shapes[output_name], mask)
-                rebuilt = _reconstruct_shape(mask, old_ext, new_int)
+                rebuilt = select_by_mask(mask, old_ext, new_int)
                 if self.resolved_shapes[output_name] != rebuilt:
                     self.resolved_shapes[output_name] = rebuilt
                     _update_shape_in_store(rebuilt, mask, store, output_name)
@@ -492,24 +517,6 @@ class RunInfo:
                     _update_shape_in_store(new_shape, self.shape_masks[key], store, key)
                 has_updated = True
         return has_updated
-
-
-def _reconstruct_shape(
-    mask: tuple[bool, ...],
-    external: ShapeTuple,
-    internal: ShapeTuple,
-) -> ShapeTuple:
-    ext_idx = 0
-    int_idx = 0
-    out: list[int | Literal["?"]] = []
-    for m in mask:
-        if m:
-            out.append(external[ext_idx])
-            ext_idx += 1
-        else:
-            out.append(internal[int_idx])
-            int_idx += 1
-    return tuple(out)
 
 
 def _normalize_ragged_defaults(
@@ -612,6 +619,7 @@ def _maybe_inputs_to_disk_for_slurm(
     inputs: dict[str, Any],
     run_folder: Path | None,
     executor: dict[OUTPUT_TYPE, Executor] | None,
+    ragged_meta: Mapping[str, RaggedArrayMeta] | None = None,
 ) -> None:
     """If `run_folder` is set, dump inputs to disk if large serialization required.
 
@@ -636,7 +644,10 @@ def _maybe_inputs_to_disk_for_slurm(
         input_path = _input_path(input_name, run_folder)
         path = input_path.with_suffix("")
         new_value: FileArray | FileValue
-        if input_name in pipeline.mapspec_names:
+        is_ragged_input = isinstance(value, RaggedArray) or (
+            ragged_meta is not None and input_name in ragged_meta
+        )
+        if input_name in pipeline.mapspec_names and not is_ragged_input:
             new_value = FileArray.from_data(value, path)
         else:
             new_value = FileValue.from_data(value, path)
@@ -654,9 +665,17 @@ def _update_shape_in_store(
         external_shape = external_shape_from_mask(shape, mask)
         internal_shape = internal_shape_from_mask(shape, mask)
         assert len(storage.shape) == len(external_shape)
-        storage.shape = external_shape
         if len(storage.internal_shape) == len(internal_shape):
-            storage.internal_shape = internal_shape
+            merged_internal: ShapeTuple = tuple(
+                old_d if new_d == "?" and isinstance(old_d, int) else new_d
+                for old_d, new_d in zip(storage.internal_shape, internal_shape)
+            )
+        else:
+            merged_internal = storage.internal_shape
+        if storage.shape == external_shape and storage.internal_shape == merged_internal:
+            return
+        storage.shape = external_shape
+        storage.internal_shape = merged_internal
         storage._is_resolved = False
         for attr in ("resolved_shape", "resolved_internal_shape", "full_shape", "strides"):
             storage.__dict__.pop(attr, None)
@@ -891,6 +910,11 @@ def _persisted_output_has_data(
     mapspec_specs: Mapping[str, tuple[type[StorageBase], ShapeTuple, tuple[bool, ...]]],
 ) -> bool:
     assert old.run_folder is not None
+    for ms in old.mapspecs:
+        if ms.is_ragged_producer and name in ms.output_names:
+            staging_dir = ragged_staging_dir(old.run_folder, ms.output_names)
+            if staging_dir.is_dir() and any(staging_dir.glob("*.cloudpickle")):
+                return True
     if name not in mapspec_specs:
         return _output_path(name, old.run_folder).is_file()
     storage_cls, shape, mask = mapspec_specs[name]
@@ -1111,11 +1135,10 @@ def _init_arrays(
     storage_class: type[StorageBase],
     run_folder: Path | None,
 ) -> list[StorageBase]:
-    external_shape = external_shape_from_mask(shape, mask)
-    internal_shape = internal_shape_from_mask(shape, mask)
-    output_names = at_least_tuple(output_name)
-    paths = [_maybe_array_path(name, run_folder) for name in output_names]
-    return [storage_class(path, external_shape, internal_shape, mask) for path in paths]
+    return [
+        _init_array(name, shape, mask, storage_class, run_folder)
+        for name in at_least_tuple(output_name)
+    ]
 
 
 def _maybe_array_path(output_name: str, run_folder: Path | None) -> Path | None:

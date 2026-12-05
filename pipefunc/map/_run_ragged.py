@@ -5,15 +5,14 @@ from __future__ import annotations
 import contextlib
 import functools
 import shutil
-import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from pipefunc._error_handling import ErrorInfo, create_propagated_error, scan_inputs_for_errors
+from pipefunc._error_handling import ErrorInfo, scan_inputs_for_errors
 from pipefunc._utils import at_least_tuple, prod
-from pipefunc.cache import HybridCache, to_hashable
+from pipefunc.helpers import FileValue
 
 from ._mapspec import ArraySpec, MapSpec, RaggedArrayMeta, _shape_to_key, array_shape
 from ._ragged import (
@@ -36,11 +35,9 @@ from ._ragged_io import (
     staged_parent_file,
 )
 from ._run import (
-    _CTX_RAISE,
-    _EVALUATED_RESOURCES,
     ErrorContext,
     ErrorStub,
-    _call_user,
+    _build_selected_error_context,
     _existing_and_missing_indices,
     _get_or_set_cache,
     _init_result_arrays,
@@ -51,9 +48,8 @@ from ._run import (
     _mask_fixed_axes,
     _maybe_set_internal_shape,
     _pick_output,
-    _prepare_execution_environment,
+    _run_iteration_and_process,
     _should_scan_map_error_info,
-    _update_array,
     _update_result_array,
     _update_status_if_needed,
 )
@@ -68,7 +64,7 @@ from ._shapes import (
 from ._storage_array._base import StorageBase
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
     import numpy.typing as npt
@@ -80,14 +76,6 @@ if TYPE_CHECKING:
     from ._result import StoreType
     from ._run_info import RunInfo
     from ._types import ShapeTuple
-
-
-@dataclass(frozen=True, slots=True)
-class _CachedRaggedOutputs:
-    """Replayable picked and validated outputs cached for a ragged producer iteration."""
-
-    ragged_rows: dict[str, tuple[list[Any], bool]]
-    raw_regular: dict[str, Any]
 
 
 @dataclass
@@ -120,6 +108,43 @@ class _RaggedSelectionPlan:
     out_layout: RaggedLayout | None = None
     extra_external_axes: tuple[str, ...] = ()
     in_ephemeral_errors: dict[str, dict[int, Any]] = field(default_factory=dict)
+    _cache: dict[tuple[str, str], Any] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_cache", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        object.__setattr__(self, "_cache", {})
+
+    def _get_cached_flat(self, name: str, raw: StorageBase) -> np.ndarray:
+        cache_key = ("flat", name)
+        if cache_key not in self._cache:
+            self._cache[cache_key] = (
+                raw.to_array()
+                if raw.full_shape_is_resolved()
+                else read_ragged_storage_flat(
+                    raw,
+                    ephemeral_errors=self.in_ephemeral_errors.get(name),
+                    masked=True,
+                )
+            )
+        return self._cache[cache_key]
+
+    def _unwrap_file_value(self, name: str, raw: Any) -> Any:
+        if not isinstance(raw, FileValue):
+            return raw
+        cache_key = ("file_value", name)
+        if cache_key not in self._cache:
+            self._cache[cache_key] = raw.load()
+        return self._cache[cache_key]
 
     def _axis_context(self, index: int) -> tuple[dict[str, int], tuple[int, int] | None]:
         if self.mode == "consumer":
@@ -149,8 +174,14 @@ class _RaggedSelectionPlan:
                 assert consumer_ctx is not None
                 assert self.out_layout is not None
                 parent_flat, local_j = consumer_ctx
+                raw = self._unwrap_file_value(k, v)
+                get_flat = (
+                    functools.partial(self._get_cached_flat, k, raw)
+                    if isinstance(raw, StorageBase)
+                    else None
+                )
                 selected[k] = _select_ragged_element_input(
-                    v,
+                    raw,
                     spec,
                     axis_idx,
                     parent_flat=parent_flat,
@@ -159,15 +190,23 @@ class _RaggedSelectionPlan:
                     in_layout=self.in_ragged_layouts[k],
                     in_meta=self.in_ragged_meta[k],
                     ephemeral_errors=self.in_ephemeral_errors.get(k),
+                    get_flat=get_flat,
                 )
             elif k in self.in_ragged_layouts:
+                raw = self._unwrap_file_value(k, v)
+                get_flat = (
+                    functools.partial(self._get_cached_flat, k, raw)
+                    if isinstance(raw, StorageBase)
+                    else None
+                )
                 selected[k] = _select_ragged_slice_input(
-                    v,
+                    raw,
                     spec,
                     axis_idx,
                     self.in_ragged_layouts[k],
                     self.in_ragged_meta[k],
                     ephemeral_errors=self.in_ephemeral_errors.get(k),
+                    get_flat=get_flat,
                 )
             else:
                 key: Any = tuple(
@@ -271,6 +310,35 @@ def _output_from_ragged_task(
 # ---------------------------------------------------------------------------
 
 
+def _logical_shape_for_input(
+    name: str,
+    kwargs: dict[str, Any],
+    run_info: RunInfo,
+) -> ShapeTuple:
+    sh = run_info.resolved_shapes.get(name)
+    if name in run_info.ragged_layouts and name in run_info.ragged_meta:
+        in_meta = run_info.ragged_meta[name]
+        in_layout = run_info.ragged_layouts[name]
+        if sh is not None and len(sh) == 1 + len(in_meta.extra_axes):
+            extra_dims: ShapeTuple = sh[1:]
+        else:
+            raw = kwargs[name]
+            if isinstance(raw, FileValue):
+                raw = raw.load()
+            if isinstance(raw, RaggedArray):
+                extra_dims = tuple(int(s) for s in raw.flat_data.shape[1:])
+            else:
+                assert isinstance(raw, StorageBase)
+                extra_dims = (*raw.shape[1:], *raw.internal_shape)
+        return logical_shape_for_ragged(in_meta, in_layout.parent_shape, extra_dims)
+    if sh is not None:
+        return sh
+    raw = kwargs[name]
+    if isinstance(raw, StorageBase):
+        return raw.full_shape if raw.full_shape_is_resolved() else (*raw.shape, *raw.internal_shape)
+    return array_shape(raw, name)
+
+
 def _mapspec_input_logical_shapes(
     ms: MapSpec,
     kwargs: dict[str, Any],
@@ -278,37 +346,8 @@ def _mapspec_input_logical_shapes(
 ) -> dict[str, ShapeTuple]:
     logical: dict[str, ShapeTuple] = {}
     for spec in ms.inputs:
-        name = spec.name
-        if name in logical:
-            continue
-        if name in run_info.ragged_layouts and name in run_info.ragged_meta:
-            in_meta = run_info.ragged_meta[name]
-            in_layout = run_info.ragged_layouts[name]
-            sh = run_info.resolved_shapes.get(name)
-            if sh is not None and len(sh) == 1 + len(in_meta.extra_axes):
-                extra_dims: ShapeTuple = sh[1:]
-            else:
-                raw = kwargs[name]
-                if isinstance(raw, RaggedArray):
-                    extra_dims = tuple(int(s) for s in raw.flat_data.shape[1:])
-                else:
-                    assert isinstance(raw, StorageBase)
-                    extra_dims = (*raw.shape[1:], *raw.internal_shape)
-            logical[name] = logical_shape_for_ragged(in_meta, in_layout.parent_shape, extra_dims)
-        else:
-            sh = run_info.resolved_shapes.get(name)
-            if sh is not None:
-                logical[name] = sh
-            else:
-                raw = kwargs[name]
-                if isinstance(raw, StorageBase):
-                    logical[name] = (
-                        raw.full_shape
-                        if raw.full_shape_is_resolved()
-                        else (*raw.shape, *raw.internal_shape)
-                    )
-                else:
-                    logical[name] = array_shape(raw, name)
+        if spec.name not in logical:
+            logical[spec.name] = _logical_shape_for_input(spec.name, kwargs, run_info)
     return logical
 
 
@@ -377,6 +416,7 @@ def _select_ragged_element_input(
     in_layout: RaggedLayout,
     in_meta: RaggedArrayMeta,
     ephemeral_errors: Mapping[int, Any] | None = None,
+    get_flat: Callable[[], np.ndarray] | None = None,
 ) -> Any:
     if parent_flat in out_layout.error_parent_set:
         if parent_flat not in in_layout.error_parent_set:
@@ -400,6 +440,7 @@ def _select_ragged_element_input(
             flat_key,
             ephemeral_errors=ephemeral_errors,
             masked=True,
+            flat=get_flat() if get_flat is not None else None,
         )
     else:
         val = raw[flat_key]
@@ -424,6 +465,7 @@ def _slice_single_parent_ragged(
     rem_extra: tuple[str, ...],
     rem_logical: tuple[str, ...],
     ephemeral_errors: Mapping[int, Any] | None = None,
+    get_flat: Callable[[], np.ndarray] | None = None,
 ) -> Any:
     parent_flat = int(np.ravel_multi_index(parent_keys, in_layout.parent_shape))
     start = int(in_layout.offsets[parent_flat])
@@ -438,6 +480,7 @@ def _slice_single_parent_ragged(
                 err_key,
                 ephemeral_errors=ephemeral_errors,
                 masked=True,
+                flat=get_flat() if get_flat is not None else None,
             )
         else:
             err_val = raw[err_key]
@@ -456,6 +499,7 @@ def _slice_single_parent_ragged(
             (slice(start, stop), *extra_keys),
             ephemeral_errors=ephemeral_errors,
             masked=True,
+            flat=get_flat() if get_flat is not None else None,
         )
     else:
         sliced = raw[(slice(start, stop), *extra_keys)]
@@ -472,6 +516,7 @@ def _slice_multi_parent_ragged(
     rem_extra: tuple[str, ...],
     rem_logical: tuple[str, ...],
     ephemeral_errors: Mapping[int, Any] | None = None,
+    get_flat: Callable[[], np.ndarray] | None = None,
 ) -> RaggedArray:
     if isinstance(raw, RaggedArray):
         return raw[logical_key]
@@ -485,13 +530,15 @@ def _slice_multi_parent_ragged(
             (flat_sel, *extra_keys),
             ephemeral_errors=ephemeral_errors,
             masked=True,
+            flat=get_flat() if get_flat is not None else None,
         )
     elif int(flat_sel[-1]) - int(flat_sel[0]) + 1 == len(flat_sel) and (
         len(flat_sel) == 1 or bool(np.all(np.diff(flat_sel) == 1))
     ):
         sub_flat = raw[(slice(int(flat_sel[0]), int(flat_sel[-1]) + 1), *extra_keys)]
     else:
-        sub_flat = raw.to_array()[(flat_sel, *extra_keys)]
+        flat_arr = get_flat() if get_flat is not None else raw.to_array()
+        sub_flat = flat_arr[(flat_sel, *extra_keys)]
     return RaggedArray(
         sub_flat,
         new_layout,
@@ -508,6 +555,7 @@ def _select_ragged_slice_input(
     in_meta: RaggedArrayMeta,
     *,
     ephemeral_errors: Mapping[int, Any] | None = None,
+    get_flat: Callable[[], np.ndarray] | None = None,
 ) -> Any:
     logical_key: tuple[int | slice, ...] = tuple(
         axis_idx[ax] if ax is not None else slice(None) for ax in spec.axes
@@ -530,6 +578,7 @@ def _select_ragged_slice_input(
             rem_extra=split.rem_extra,
             rem_logical=split.rem_logical,
             ephemeral_errors=ephemeral_errors,
+            get_flat=get_flat,
         )
     return _slice_multi_parent_ragged(
         raw,
@@ -540,29 +589,8 @@ def _select_ragged_slice_input(
         rem_extra=split.rem_extra,
         rem_logical=split.rem_logical,
         ephemeral_errors=ephemeral_errors,
+        get_flat=get_flat,
     )
-
-
-def _build_ragged_error_context(
-    func: PipeFunc,
-    selected_kwargs: dict[str, Any],
-    kwargs: dict[str, Any],
-    error_handling: Literal["raise", "continue"],
-    map_error_info: dict[str, ErrorInfo] | None,
-) -> ErrorContext:
-    if error_handling == "raise":
-        if callable(func.resources):  # type: ignore[has-type]
-            kw_for_resources = kwargs if func.resources_scope == "map" else selected_kwargs
-            selected_kwargs[_EVALUATED_RESOURCES] = func.resources(kw_for_resources)  # type: ignore[has-type]
-        return _CTX_RAISE
-    _res, error_infos = _prepare_execution_environment(
-        func,
-        selected_kwargs,
-        kwargs,
-        error_handling,
-        map_error_info,
-    )
-    return ErrorContext(mode=error_handling, error_info=error_infos.element)
 
 
 # ---------------------------------------------------------------------------
@@ -595,38 +623,16 @@ def _validate_multi_ragged_rows(
         raise ValueError(msg)
 
 
-def _call_and_validate_ragged_producer(
+def _pick_and_validate_ragged_producer(
     func: PipeFunc,
     ms: MapSpec,
-    selected_kwargs: dict[str, Any],
-    *,
-    cache: _CacheBase | None,
-    ctx: ErrorContext,
+    output: Any,
     error_handling: Literal["raise", "continue"],
 ) -> tuple[dict[str, tuple[list[Any], bool]], dict[str, Any]]:
-    cache_key = (
-        None
-        if cache is None
-        else (func._cache_id, "ragged_producer", error_handling, to_hashable(selected_kwargs))
-    )
-    if cache is not None and cache_key in cache:
-        cached = cache.get(cache_key)
-        assert isinstance(cached, _CachedRaggedOutputs)
-        ragged_rows = {
-            name: (list(items), is_err) for name, (items, is_err) in cached.ragged_rows.items()
-        }
-        return ragged_rows, dict(cached.raw_regular)
-
-    t_start = time.monotonic() if isinstance(cache, HybridCache) else 0.0
-    output = (
-        create_propagated_error(ctx.error_info, func, selected_kwargs)
-        if ctx.mode == "continue" and ctx.error_info
-        else _call_user(func, selected_kwargs, ctx)
-    )
     output_names = at_least_tuple(func.output_name)
     ragged_set = set(ms.ragged_output_names)
     picked = _pick_output(func, output, error_handling)
-    ragged_rows = {}
+    ragged_rows: dict[str, tuple[list[Any], bool]] = {}
     raw_regular: dict[str, Any] = {}
     for name, val in zip(output_names, picked):
         if name in ragged_set:
@@ -638,18 +644,34 @@ def _call_and_validate_ragged_producer(
             raw_regular[name] = val
 
     _validate_multi_ragged_rows(func, ms, ragged_rows)
-    if cache is not None:
-        cached_val = _CachedRaggedOutputs(
-            ragged_rows={
-                name: (list(items), is_err) for name, (items, is_err) in ragged_rows.items()
-            },
-            raw_regular=dict(raw_regular),
-        )
-        if isinstance(cache, HybridCache):
-            cache.put(cache_key, cached_val, time.monotonic() - t_start)
-        else:
-            cache.put(cache_key, cached_val)
     return ragged_rows, raw_regular
+
+
+def _call_and_validate_ragged_producer(
+    func: PipeFunc,
+    ms: MapSpec,
+    selected_kwargs: dict[str, Any],
+    *,
+    cache: _CacheBase | None,
+    ctx: ErrorContext,
+    error_handling: Literal["raise", "continue"],
+) -> tuple[dict[str, tuple[list[Any], bool]], dict[str, Any]]:
+    validated: list[tuple[dict[str, tuple[list[Any], bool]], dict[str, Any]]] = []
+
+    def _validate(raw_output: Any) -> None:
+        validated.append(_pick_and_validate_ragged_producer(func, ms, raw_output, error_handling))
+
+    output = _get_or_set_cache(
+        func,
+        selected_kwargs,
+        cache,
+        ctx,
+        error_handling,
+        validate=_validate,
+    )
+    if validated:
+        return validated[0]
+    return _pick_and_validate_ragged_producer(func, ms, output, error_handling)
 
 
 def _run_ragged_producer_iteration(
@@ -666,7 +688,13 @@ def _run_ragged_producer_iteration(
     assert func.mapspec is not None
     ms = func.mapspec
     selected_kwargs = select_plan.select(func, kwargs, parent_idx)
-    ctx = _build_ragged_error_context(func, selected_kwargs, kwargs, error_handling, map_error_info)
+    ctx = _build_selected_error_context(
+        func,
+        selected_kwargs,
+        kwargs,
+        error_handling,
+        map_error_info,
+    )
     ragged_rows, raw_regular = _call_and_validate_ragged_producer(
         func,
         ms,
@@ -686,56 +714,46 @@ def _run_ragged_producer_iteration(
     )
 
 
-def _check_persisted_producer_coverage(
-    ms: MapSpec,
-    run_info: RunInfo,
-    active_parents: list[int],
-) -> None:
-    for name in ms.ragged_output_names:
-        if name not in run_info.ragged_layouts:
-            continue
-        persisted = run_info.ragged_layouts[name]
-        if not persisted.covers_parents(active_parents):
-            computed_set = set(persisted.computed_parents or ())
-            uncomputed = [p for p in active_parents if p not in computed_set]
-            msg = (
-                f"Cannot resume ragged output '{name}' with expanded `fixed_indices`:"
-                f" previously computed parent indices {persisted.computed_parents},"
-                f" but this run requests uncomputed parent index(es) {uncomputed}."
-                " Re-run with `resume=False` or use a fresh `run_folder`."
-            )
-            raise ValueError(msg)
-
-
-def _validate_recomputed_producer_layout_pre(
+def _validate_persisted_producer_pre(
     ms: MapSpec,
     run_info: RunInfo,
     active_parents: list[int],
     parent_shape: tuple[int, ...],
+    *,
+    check_recompute: bool,
 ) -> None:
-    """Fail fast before recomputing a producer if narrowed ``fixed_indices`` would shift CSR offsets."""
+    """Fail fast on resume if ``fixed_indices`` expands coverage or would shift persisted offsets."""
     active_set = set(active_parents)
     for name in ms.ragged_output_names:
-        prior_layout = run_info.ragged_layouts.get(name)
-        if prior_layout is None:
+        prior = run_info.ragged_layouts.get(name)
+        if prior is None:
             continue
-        if prior_layout.parent_shape != parent_shape:
+        if not prior.covers_parents(active_parents):
+            computed_set = set(prior.computed_parents or ())
+            uncomputed = [p for p in active_parents if p not in computed_set]
+            msg = (
+                f"Cannot resume ragged output '{name}' with expanded `fixed_indices`:"
+                f" previously computed parent indices {prior.computed_parents},"
+                f" but this run requests uncomputed parent index(es) {uncomputed}."
+                " Re-run with `resume=False` or use a fresh `run_folder`."
+            )
+            raise ValueError(msg)
+        if not check_recompute:
+            continue
+        if prior.parent_shape != parent_shape:
             msg = (
                 f"Cannot resume ragged producer output '{name}': parent shape"
                 f" {parent_shape} does not match persisted parent shape"
-                f" {prior_layout.parent_shape}."
+                f" {prior.parent_shape}."
             )
             raise ValueError(msg)
         prior_computed = (
-            range(prior_layout.n_parents)
-            if prior_layout.computed_parents is None
-            else prior_layout.computed_parents
+            range(prior.n_parents) if prior.computed_parents is None else prior.computed_parents
         )
         dropped_nonzero = [
             p
             for p in prior_computed
-            if p not in active_set
-            and int(prior_layout.offsets[p + 1] - prior_layout.offsets[p]) > 0
+            if p not in active_set and int(prior.offsets[p + 1] - prior.offsets[p]) > 0
         ]
         if dropped_nonzero:
             msg = (
@@ -816,8 +834,6 @@ def _prepare_submit_ragged_producer(
         select[key] = True
         active_parents = [int(p) for p in np.flatnonzero(select.ravel())]
 
-    _check_persisted_producer_coverage(ms, run_info, active_parents)
-
     output_names = at_least_tuple(func.output_name)
     arrays: list[StorageBase] = [store[name] for name in output_names]  # type: ignore[misc]
 
@@ -836,8 +852,13 @@ def _prepare_submit_ragged_producer(
         )
         already_complete = layouts_ok and regular_ok
 
-    if not already_complete:
-        _validate_recomputed_producer_layout_pre(ms, run_info, active_parents, parent_shape)
+    _validate_persisted_producer_pre(
+        ms,
+        run_info,
+        active_parents,
+        parent_shape,
+        check_recompute=not already_complete,
+    )
 
     staging_dir = (
         ragged_staging_dir(run_info.run_folder, output_names)
@@ -1112,6 +1133,8 @@ def _output_from_ragged_producer_task(
     ragged_set = set(ms.ragged_output_names)
 
     if state.already_complete:
+        if run_info.run_folder is not None:
+            _cleanup_staging_dir(ragged_staging_dir(run_info.run_folder, output_names))
         layout = run_info.ragged_layouts[ms._primary_output.name]
         run_info.register_ragged_layout(ms.ragged_output_names, layout, store, dump=False)
         if not return_results:
@@ -1172,6 +1195,7 @@ def _dump_ragged_consumer_error_with_internal_shape(
     output_key: tuple[int, ...],
     index: int,
     in_post_process: bool,
+    defer_dump: bool = False,
 ) -> tuple[bool, bool]:
     if not array.full_shape_is_resolved():
         return False, False
@@ -1179,7 +1203,7 @@ def _dump_ragged_consumer_error_with_internal_shape(
     should_dump = (
         array.dump_in_subprocess
         if not in_post_process
-        else (not array.dump_in_subprocess or not array.has_index(index))
+        else (defer_dump or not array.dump_in_subprocess or not array.has_index(index))
     )
     if should_dump:
         array.dump(output_key, dump_val)
@@ -1219,6 +1243,7 @@ def _update_array_ragged_consumer(
                 output_key=output_key,
                 index=index,
                 in_post_process=in_post_process,
+                defer_dump=defer_dump,
             )
             any_dumped |= dumped
             all_dumped &= ok
@@ -1247,7 +1272,13 @@ def _run_ragged_consumer_iteration(
     defer_dump: bool = False,
 ) -> tuple[Any, ...]:
     selected_kwargs = select_plan.select(func, kwargs, index)
-    ctx = _build_ragged_error_context(func, selected_kwargs, kwargs, error_handling, map_error_info)
+    ctx = _build_selected_error_context(
+        func,
+        selected_kwargs,
+        kwargs,
+        error_handling,
+        map_error_info,
+    )
     output = _get_or_set_cache(func, selected_kwargs, cache, ctx, error_handling)
     outputs = _pick_output(func, output, error_handling)
     has_dumped = _update_array_ragged_consumer(
@@ -1650,40 +1681,6 @@ def _output_from_ragged_consumer_task(
 # ---------------------------------------------------------------------------
 
 
-def _run_ragged_reducer_iteration(
-    index: int,
-    *,
-    func: PipeFunc,
-    kwargs: dict[str, Any],
-    select_plan: _RaggedSelectionPlan,
-    shape: ShapeTuple,
-    shape_mask: tuple[bool, ...],
-    arrays: Sequence[StorageBase],
-    cache: _CacheBase | None = None,
-    error_handling: Literal["raise", "continue"] = "raise",
-    map_error_info: dict[str, ErrorInfo] | None = None,
-    return_results: bool = True,
-    force_dump: bool = False,
-) -> tuple[Any, ...]:
-    selected_kwargs = select_plan.select(func, kwargs, index)
-    ctx = _build_ragged_error_context(func, selected_kwargs, kwargs, error_handling, map_error_info)
-    output = _get_or_set_cache(func, selected_kwargs, cache, ctx, error_handling)
-    outputs = _pick_output(func, output, error_handling)
-    has_dumped = _update_array(
-        func,
-        arrays,
-        shape,
-        shape_mask,
-        index,
-        outputs,
-        in_post_process=False,
-        force_dump=force_dump,
-    )
-    if has_dumped and not return_results:
-        return _InternalShape.from_outputs(outputs)
-    return outputs
-
-
 def _prepare_submit_ragged_reducer(
     func: PipeFunc,
     kwargs: dict[str, Any],
@@ -1723,10 +1720,9 @@ def _prepare_submit_ragged_reducer(
         in_ephemeral_errors=in_ephemeral,
     )
     process_index = functools.partial(
-        _run_ragged_reducer_iteration,
+        _run_iteration_and_process,
         func=func,
         kwargs=kwargs,
-        select_plan=select_plan,
         shape=shape,
         shape_mask=mask,
         arrays=arrays,
@@ -1734,6 +1730,7 @@ def _prepare_submit_ragged_reducer(
         error_handling=run_info.error_handling,
         map_error_info=map_error_info,
         return_results=return_results,
+        select_plan=select_plan,
     )
     fixed_mask = _mask_fixed_axes(fixed_indices, ms, shape, mask)
     existing, missing = _existing_and_missing_indices(arrays, fixed_mask)  # type: ignore[arg-type]

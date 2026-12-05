@@ -9,36 +9,67 @@ if TYPE_CHECKING:
     from pipefunc._pipefunc import PipeFunc
 
 
-def _axes_from_dims(p: str, dims: dict[str, int], axis: str) -> tuple[str | None, ...]:
-    n = dims.get(p, 1) - 1
-    return n * (None,) + (axis,)
+def _axes_from_dims(
+    p: str,
+    dims: dict[str, int],
+    axis: str,
+    *,
+    insert_at: int | None = None,
+) -> tuple[str | None, ...]:
+    rank = dims.get(p, 1)
+    if insert_at is None:
+        return (rank - 1) * (None,) + (axis,)
+    return insert_at * (None,) + (axis,) + max(0, rank - 1 - insert_at) * (None,)
 
 
-def add_mapspec_axis(p: str, dims: dict[str, int], axis: str, functions: list[PipeFunc]) -> None:
+def _find_ragged_insert_pos(p: str, functions: list[PipeFunc]) -> int | None:
+    for f in functions:
+        if f.mapspec is None:
+            continue
+        for s in f.mapspec.inputs:
+            if s.name == p and s.has_ragged:
+                assert s.ragged_axis is not None
+                return s.axes.index(s.ragged_axis)
+    return None
+
+
+def add_mapspec_axis(
+    p: str,
+    dims: dict[str, int],
+    axis: str,
+    functions: list[PipeFunc],
+    *,
+    insert_at: int | None = None,
+) -> None:
     # Modify the MapSpec of functions that depend on `p` to include the new axis
     if "," in axis:
         # If the axis is a comma-separated list of axes, add each axis separately.
         for _axis in axis.split(","):
             _axis = _axis.strip()
-            add_mapspec_axis(p, dims, _axis, functions)
+            add_mapspec_axis(p, dims, _axis, functions, insert_at=insert_at)
         return
+
+    if insert_at is None:
+        insert_at = _find_ragged_insert_pos(p, functions)
 
     for f in functions:
         if p not in f.parameters or p in f._bound:
             continue
         if f.mapspec is None:
-            axes = _axes_from_dims(p, dims, axis)
+            axes = _axes_from_dims(p, dims, axis, insert_at=insert_at)
             input_specs = [ArraySpec(p, axes)]
             output_specs = [ArraySpec(name, (axis,)) for name in at_least_tuple(f.output_name)]
         else:
             existing_inputs = set(f.mapspec.input_names)
             if p in existing_inputs:
                 input_specs = [
-                    s.add_axes(axis) if s.name == p and axis not in s.axes else s
+                    s.add_axes(axis, insert_at=insert_at)
+                    if s.name == p and axis not in s.axes
+                    else s
                     for s in f.mapspec.inputs
                 ]
             else:
-                axes = _axes_from_dims(p, dims, axis)
+                axes = _axes_from_dims(p, dims, axis, insert_at=insert_at)
                 input_specs = [*f.mapspec.inputs, ArraySpec(p, axes)]
             output_specs = [
                 s.add_axes(axis) if axis not in s.axes else s for s in f.mapspec.outputs
@@ -46,7 +77,8 @@ def add_mapspec_axis(p: str, dims: dict[str, int], axis: str, functions: list[Pi
         f.mapspec = MapSpec(tuple(input_specs), tuple(output_specs), _is_generated=True)
         for o in output_specs:
             dims[o.name] = len(o.axes)
-            add_mapspec_axis(o.name, dims, axis, functions)
+            o_insert_at = o.axes.index(axis) if o.has_ragged and axis in o.axes else None
+            add_mapspec_axis(o.name, dims, axis, functions, insert_at=o_insert_at)
 
 
 def find_non_root_axes(

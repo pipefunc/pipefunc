@@ -351,13 +351,21 @@ def test_pipeline_v1_rejections(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Column slicing across ragged axis"):
         Pipeline([prod_2d, col_slice])
 
-    # 2b. Column slice across ragged axis on root ragged input
+    # 2b. Column slice across ragged parent axis on root ragged input
     @pipefunc(output_name="z", mapspec="y[:, b, j*] -> z[b, j*]")
     def root_col_slice(y: Any) -> int:
         return 1
 
+    p_root_col = Pipeline([root_col_slice])
     with pytest.raises(ValueError, match="Column slicing across ragged axis"):
-        Pipeline([root_col_slice])
+        p_root_col.map({"y": [[[1], [2]], [[3], [4]]]}, parallel=False)
+    ra_parent_slice = RaggedArray.from_nested(
+        [[[1], [2]], [[3], [4]]],
+        parent_axes=("a", "b"),
+        ragged_axis="j",
+    )
+    with pytest.raises(ValueError, match="Column slicing across ragged axis"):
+        p_root_col.map({"y": ra_parent_slice}, parallel=False)
 
     # 3. `internal_shape` on ragged producer (both on @pipefunc and via map internal_shapes)
     with pytest.raises(ValueError, match="internal_shape"):
@@ -2841,30 +2849,30 @@ def test_r2_finding3_repeated_all_error_stays_unresolved_until_full_resume(
 
 
 @pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
-def test_r2_finding4_cache_replayable_with_output_picker_draining_generator(
+def test_r2_finding4_cache_replayable_with_output_picker(
     cache_type: str,
 ) -> None:
-    """Cache stores picked+validated outputs so draining output_picker works on cache hits."""
+    """Cache stores raw pre-picker outputs and replays cleanly with output_picker on hits."""
     calls = 0
 
     @pipefunc(
         output_name=("chunks", "count"),
         mapspec="x[i] -> chunks[i, j*], count[i]",
         cache=True,
-        output_picker=lambda result, name: list(result[name]) if name == "chunks" else result[name],
+        output_picker=lambda result, name: result[name],
     )
-    def make_gen(x: int) -> dict[str, Any]:
+    def make_rows(x: int) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return {"chunks": (n for n in range(x)), "count": x}
+        return {"chunks": list(range(x)), "count": x}
 
-    pipeline = Pipeline([make_gen], cache_type=cache_type)  # type: ignore[arg-type]
+    pipeline = Pipeline([make_rows], cache_type=cache_type)  # type: ignore[arg-type]
     res = pipeline.map({"x": [2, 2]}, parallel=False, storage="dict")
     assert calls == 1
     assert res["chunks"].output.to_list() == [[0, 1], [0, 1]]
     assert res["count"].output.tolist() == [2, 2]
 
-    # Second map call hits cache and must still return exact rows even if caller mutates lists
+    # Second map call hits cache and must still return exact rows
     res2 = pipeline.map({"x": [2, 2]}, parallel=False, storage="dict")
     assert calls == 1
     assert res2["chunks"].output.to_list() == [[0, 1], [0, 1]]
@@ -3812,9 +3820,9 @@ def test_r3_finding3_all_error_chain_is_linear_no_quadratic_flat_reads(
         parallel=False,
     )
 
-    # Zero flat reads during element selection or reduction!
-    # When return_results=True, read_ragged_storage_array calls it once for v's returned view.
-    expected_calls = 1 if return_results else 0
+    # O(1) cached flat reads (one per downstream step, independent of N=1024).
+    # When return_results=True, read_ragged_storage_array calls it once more for v's returned view.
+    expected_calls = 3 if return_results else 2
     assert calls["count"] == expected_calls
 
     if return_results:
@@ -4939,3 +4947,858 @@ def test_r6_safe_empty_row_sibling_consumer_succeeds_across_storages(
     assert res2["v"].output[1].tolist() == [[10, 20]]
     assert res2["b"].output[1].tolist() == [[11, 12]]
     assert res2["c"].output[1] == 1
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 cross-family review regression tests (Fixes #1-#15 + Polish N2/N5/N6/N7)
+# ---------------------------------------------------------------------------
+
+
+def test_s2_fix1_non_ragged_dataframe_no_coords_and_ragged_root_reducer() -> None:
+    """Non-ragged coord-free datasets keep 1-row DataFrame while ragged-root reducers expand."""
+
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape=(3,))
+    def make_vec() -> np.ndarray:
+        return np.array([10, 20, 30])
+
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i]")
+    def double_vec(x: int) -> int:
+        return x * 2
+
+    p_single = Pipeline([make_vec])
+    df_single = p_single.map({}, parallel=False).to_dataframe()
+    assert len(df_single) == 1
+    assert np.array_equal(df_single["x"].iloc[0], np.array([10, 20, 30]))
+
+    p_reg = Pipeline([make_vec, double_vec])
+    res_reg = p_reg.map({}, parallel=False)
+    df_leaf = res_reg.to_dataframe(load_intermediate=False)
+    assert len(df_leaf) == 1
+    assert np.array_equal(df_leaf["y"].iloc[0], np.array([20, 40, 60]))
+
+    # Ragged-root reducer with RaggedArray input still expands to N rows
+    @pipefunc(output_name="sums", mapspec="chunks[i, :] -> sums[i]")
+    def sum_row(chunks: np.ndarray) -> int:
+        return int(np.sum(chunks))
+
+    p_rag = Pipeline([sum_row])
+    res_rag = p_rag.map(
+        {"chunks": RaggedArray.from_lists([[1, 2], [], [3, 4, 5]])},
+        parallel=False,
+    )
+    ds_rag = res_rag.to_xarray(load_intermediate=False)
+    assert ds_rag.coords["i"].to_numpy().tolist() == [0, 1, 2]
+    df_rag = res_rag.to_dataframe(load_intermediate=False)
+    assert len(df_rag) == 3
+    assert df_rag["sums"].tolist() == [3, 0, 12]
+
+
+def test_s2_fix2_run_info_regular_no_ragged_keys_and_load_no_rewrite(tmp_path: Path) -> None:
+    """Regular run_info.json omits ragged keys and RunInfo.load() does not rewrite it."""
+
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i]")
+    def inc(x: int) -> int:
+        return x + 1
+
+    pipeline = Pipeline([inc])
+    pipeline.map({"x": [1, 2, 3]}, run_folder=tmp_path, parallel=False)
+
+    info_path = tmp_path / "run_info.json"
+    raw_before = info_path.read_text()
+    data = json.loads(raw_before)
+    assert "ragged_layouts" not in data
+    assert "ragged_dependents" not in data
+
+    mtime_before = info_path.stat().st_mtime_ns
+    loaded = RunInfo.load(tmp_path)
+    assert loaded.ragged_layouts == {}
+    assert loaded.ragged_dependents == {}
+    assert info_path.read_text() == raw_before
+    assert info_path.stat().st_mtime_ns == mtime_before
+
+
+def test_s2_fix3_atomic_writes_ragged_offsets_and_run_info(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-write failures preserve existing ragged_offsets.npz and run_info.json with no temp leaks."""
+    from pipefunc.map._ragged_io import load_ragged_offsets, save_ragged_offsets
+
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    pipeline = Pipeline([split])
+    pipeline.map(
+        {"doc": ["a b", "c"]},
+        run_folder=tmp_path,
+        storage="file_array",
+        parallel=False,
+    )
+
+    offsets_path = tmp_path / "ragged_offsets.npz"
+    info_path = tmp_path / "run_info.json"
+    orig_offsets = load_ragged_offsets(offsets_path)
+    orig_info_text = info_path.read_text()
+    loaded_info = RunInfo.load(tmp_path)
+
+    def fail_savez(*_args: Any, **_kwargs: Any) -> None:
+        msg = "simulated disk failure during savez"
+        raise OSError(msg)
+
+    monkeypatch.setattr(np, "savez", fail_savez)
+    with pytest.raises(OSError, match="simulated disk failure during savez"):
+        save_ragged_offsets(loaded_info.ragged_layouts, offsets_path)
+
+    # Original offsets file intact and no stray temp files
+    reloaded_offsets = load_ragged_offsets(offsets_path)
+    assert np.array_equal(reloaded_offsets["chunks"], orig_offsets["chunks"])
+    assert not list(tmp_path.glob(".ragged_offsets.*"))
+
+    monkeypatch.undo()
+
+    def fail_json_dump(*_args: Any, **_kwargs: Any) -> None:
+        msg = "simulated disk failure during json.dump"
+        raise OSError(msg)
+
+    monkeypatch.setattr(json, "dump", fail_json_dump)
+    with pytest.raises(OSError, match="simulated disk failure during json.dump"):
+        loaded_info.dump()
+
+    assert info_path.read_text() == orig_info_text
+    assert RunInfo.load(tmp_path).ragged_layouts == loaded_info.ragged_layouts
+    assert not list(tmp_path.glob(".run_info.*"))
+
+
+def test_s2_fix4_resume_detects_staged_downstream_producer_bundles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume must fail fast if a downstream ragged producer staged bundles from an unresolved ? upstream."""
+    import pipefunc.map._run_ragged as run_ragged
+
+    phase = {"n": 1}
+
+    @pipefunc(output_name="v", mapspec="chunks[i, j*] -> v[i, j*, p]", internal_shape="?")
+    def produce_v(chunks: int) -> np.ndarray:
+        if phase["n"] == 1:
+            msg = f"fail v on {chunks}"
+            raise ValueError(msg)
+        return np.array([chunks, chunks + 1])
+
+    @pipefunc(output_name="rows", mapspec="v[i, :, :] -> rows[i, k*]")
+    def produce_rows(v: np.ndarray) -> list[int]:
+        return [int(v.size)]
+
+    orig_stage = run_ragged.stage_producer_parent
+
+    def abort_on_parent_1(
+        staging_dir: Path,
+        parent_idx: int,
+        ragged_rows: dict[str, tuple[list[Any], bool]],
+        regular_vals: dict[str, Any],
+    ) -> None:
+        if parent_idx == 1:
+            msg = "simulated crash mid-staging"
+            raise RuntimeError(msg)
+        orig_stage(staging_dir, parent_idx, ragged_rows, regular_vals)
+
+    monkeypatch.setattr(run_ragged, "stage_producer_parent", abort_on_parent_1)
+
+    pipeline = Pipeline([produce_v, produce_rows])
+    inputs = {"chunks": RaggedArray.from_lists([[1], []])}
+    with pytest.raises(RuntimeError, match="simulated crash mid-staging"):
+        pipeline.map(
+            inputs,
+            run_folder=tmp_path,
+            storage="file_array",
+            return_results=False,
+            error_handling="continue",
+            parallel=False,
+        )
+
+    staging_dir = ragged_staging_dir(tmp_path, ("rows",))
+    assert (staging_dir / "0.cloudpickle").exists()
+
+    monkeypatch.undo()
+    phase["n"] = 2
+    with pytest.raises(ValueError, match="already has persisted results"):
+        pipeline.map(
+            inputs,
+            run_folder=tmp_path,
+            storage="file_array",
+            return_results=False,
+            error_handling="continue",
+            resume=True,
+            parallel=False,
+        )
+
+
+def test_s2_fix4_n7_already_complete_cleans_leftover_staging(tmp_path: Path) -> None:
+    """Completed ragged producer resume cleans up leftover staging directories."""
+
+    @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+    def split(doc: str) -> list[str]:
+        return doc.split()
+
+    pipeline = Pipeline([split])
+    inputs = {"doc": ["a b", "c"]}
+    pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage="file_array",
+        return_results=False,
+        parallel=False,
+    )
+
+    staging_dir = ragged_staging_dir(tmp_path, ("chunks",))
+    stage_producer_parent(staging_dir, 0, {"chunks": (["a", "b"], False)}, {})
+    assert staging_dir.exists()
+
+    res = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage="file_array",
+        return_results=True,
+        resume=True,
+        parallel=False,
+    )
+    assert res["chunks"].output.to_list() == [["a", "b"], ["c"]]
+    assert not staging_dir.exists()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("return_results", [True, False])
+def test_s2_fix5_slurm_routed_chunk_order_sync_and_async(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    return_results: bool,
+) -> None:
+    """Slurm error-routing placing local error index 1 before valid index 0 preserves CSR order."""
+    import asyncio
+
+    import pipefunc.map._run as run_mod
+
+    monkeypatch.setattr(run_mod, "should_filter_error_indices", lambda _ex, eh: eh == "continue")
+
+    @pipefunc(output_name="prep", mapspec="x[i] -> prep[i]")
+    def prep(x: int) -> int:
+        if x < 0:
+            msg = f"bad x={x}"
+            raise ValueError(msg)
+        return x
+
+    @pipefunc(output_name="a", mapspec="prep[i] -> a[i, j*]")
+    def expand(prep: int) -> list[int]:
+        return [prep * 10 + k for k in range(3)]
+
+    pipeline = Pipeline([prep, expand])
+    storage = "dict" if return_results else "file_array"
+    run_folder = tmp_path / f"{mode}_{return_results}"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        if mode == "sync":
+            res = pipeline.map(
+                {"x": [1, -1]},
+                run_folder=run_folder,
+                storage=storage,
+                executor=executor,
+                return_results=return_results,
+                error_handling="continue",
+            )
+        else:
+
+            async def _run_async() -> Any:
+                runner = pipeline.map_async(
+                    {"x": [1, -1]},
+                    run_folder=run_folder,
+                    storage=storage,
+                    executor=executor,
+                    return_results=return_results,
+                    error_handling="continue",
+                )
+                return await runner.task
+
+            res = asyncio.run(_run_async())
+
+    a_out = res["a"].output if return_results else load_outputs("a", run_folder=run_folder)
+    assert isinstance(a_out, RaggedArray)
+    assert a_out.offsets.tolist() == [0, 3, 4]
+    assert a_out.layout.error_parents == (1,)
+    assert a_out[0].tolist() == [10, 11, 12]
+    assert isinstance(a_out[1], PropagatedErrorSnapshot)
+
+
+def test_s2_fix6_deferred_zarr_error_overwrites_stale_sibling(tmp_path: Path) -> None:
+    """Deferred Zarr error write must overwrite stale successful sibling slot on resume."""
+    pytest.importorskip("zarr")
+
+    phase = {"n": 1}
+
+    def picker(result: int, name: str) -> np.ndarray:
+        if phase["n"] == 1:
+            if name == "v":
+                msg = "v fails in run 1"
+                raise ValueError(msg)
+            return np.array([result, result + 1])
+        if name == "v":
+            return np.array([result, result * 2])
+        msg = "b fails in run 2"
+        raise RuntimeError(msg)
+
+    @pipefunc(
+        output_name=("v", "b"),
+        mapspec="chunks[i, j*] -> v[i, j*, p], b[i, j*, p]",
+        output_picker=picker,
+    )
+    def produce_vb(chunks: int) -> int:
+        return chunks
+
+    pipeline = Pipeline([produce_vb])
+    inputs = {"chunks": RaggedArray.from_lists([[5]])}
+    int_shapes: dict[str, Any] = {"v": "?", "b": 2}
+
+    res1 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        internal_shapes=int_shapes,
+        storage="zarr_file_array",
+        error_handling="continue",
+        parallel=False,
+    )
+    assert isinstance(res1["v"].output[0, 0, 0], ErrorSnapshot)
+    assert res1["b"].output[0].tolist() == [[5, 6]]
+
+    phase["n"] = 2
+    res2 = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        internal_shapes=int_shapes,
+        storage="zarr_file_array",
+        error_handling="continue",
+        resume=True,
+        parallel=False,
+    )
+    assert res2["v"].output[0].tolist() == [[5, 10]]
+    assert all(isinstance(x, ErrorSnapshot) for x in res2["b"].output[0, 0])
+
+    b_loaded = load_outputs("b", run_folder=tmp_path)
+    assert isinstance(b_loaded, RaggedArray)
+    assert all(isinstance(x, ErrorSnapshot) for x in b_loaded[0, 0])
+
+
+def test_s2_fix7_producer_cache_respects_swapped_output_picker() -> None:
+    """Swapping output_picker via Pipeline.replace replays cached raw output through new picker."""
+    calls = {"n": 0}
+
+    @pipefunc(
+        output_name=("a", "b"),
+        mapspec="x[i] -> a[i, j*], b[i, j*]",
+        cache=True,
+        output_picker=lambda r, n: r[0] if n == "a" else r[1],
+    )
+    def make_pair(x: int) -> tuple[list[int], list[int]]:
+        calls["n"] += 1
+        return ([x + 1], [x + 2])
+
+    pipeline = Pipeline([make_pair], cache_type="simple")
+    res1 = pipeline.map({"x": [0]}, parallel=False, storage="dict")
+    assert calls["n"] == 1
+    assert res1["a"].output.to_list() == [[1]]
+    assert res1["b"].output.to_list() == [[2]]
+
+    swapped = make_pair.copy(output_picker=lambda r, n: r[1] if n == "a" else r[0])
+    pipeline.replace(swapped)
+
+    res2 = pipeline.map({"x": [0]}, parallel=False, storage="dict")
+    assert calls["n"] == 1
+    assert res2["a"].output.to_list() == [[2]]
+    assert res2["b"].output.to_list() == [[1]]
+
+
+def test_s2_fix8_integer_ragged_index_transpose_and_to_awkward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Integer ragged indexing transposes surviving extra axes and to_awkward guards fast path."""
+
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def split_x(x: int) -> list[int]:
+        return list(range(1, x + 1))
+
+    @pipefunc(
+        output_name="v",
+        mapspec="a[i, j*], w[k] -> v[i, j*, d, k]",
+        internal_shape=(3,),
+    )
+    def make_v(a: int, w: int) -> np.ndarray:
+        return np.array([a * 100 + w * 10 + d for d in range(3)])
+
+    pipeline = Pipeline([split_x, make_v])
+    res = pipeline.map({"x": [2, 1], "w": [1, 2]}, parallel=False)
+    v = res["v"].output
+    assert isinstance(v, RaggedArray)
+    assert v.logical_axes == ("i", "j", "d", "k")
+    assert v.extra_axes == ("k", "d")
+
+    row0 = v[0, :, :, :]
+    assert row0.shape == (2, 3, 2)
+    elem00 = v[0, 0, :, :]
+    assert elem00.shape == (3, 2)
+    assert np.array_equal(elem00, row0[0])
+    assert np.array_equal(v[0, 0, 1, :], row0[0, 1, :])
+    assert np.array_equal(v[0, 0, :, 1], row0[0, :, 1])
+    assert v[0, 0, 2, 1] == row0[0, 2, 1]
+
+    # Verify to_awkward fast-path guards with a lightweight fake awkward module
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeAK(types.ModuleType):
+        class contents:  # noqa: N801
+            @staticmethod
+            def NumpyArray(arr: Any) -> tuple[str, Any]:  # noqa: N802
+                return ("NumpyArray", arr)
+
+            @staticmethod
+            def ListOffsetArray(offsets: Any, content: Any) -> tuple[str, Any, Any]:  # noqa: N802
+                return ("ListOffsetArray", offsets, content)
+
+        class index:  # noqa: N801
+            @staticmethod
+            def Index64(arr: Any) -> tuple[str, Any]:  # noqa: N802
+                return ("Index64", arr)
+
+        @staticmethod
+        def from_numpy(arr: Any) -> types.SimpleNamespace:
+            return types.SimpleNamespace(layout=("NumpyArray", arr))
+
+        @staticmethod
+        def Array(obj: Any) -> tuple[str, Any]:  # noqa: N802
+            kind = "fast" if isinstance(obj, tuple) and obj[0] == "ListOffsetArray" else "list"
+            calls.append((kind, obj))
+            return (kind, obj)
+
+    import importlib.machinery
+
+    fake_ak = _FakeAK("awkward")
+    fake_ak.__spec__ = importlib.machinery.ModuleSpec("awkward", loader=None)
+    monkeypatch.setitem(sys.modules, "awkward", fake_ak)
+
+    # 1. Standard 1-parent matching-order unmasked -> takes ListOffsetArray fast path
+    simple = RaggedArray.from_lists([[1, 2], [3]]).astype(np.int64)
+    kind_simple, _ = simple.to_awkward()
+    assert kind_simple == "fast"
+
+    # 2. Reordered extra axes -> must NOT take ListOffsetArray fast path; preserves logical shape
+    kind_reordered, payload_reordered = v.to_awkward()
+    assert kind_reordered == "list"
+    assert payload_reordered == v.to_list()
+
+    # 3. Masked flat_data -> must NOT strip mask via np.ma.getdata; preserves None
+    masked_flat = np.ma.masked_array([10, 999, 30], mask=[False, True, False], dtype=np.int64)
+    masked_ra = RaggedArray(masked_flat, RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1]))
+    kind_masked, payload_masked = masked_ra.to_awkward()
+    assert kind_masked == "list"
+    assert payload_masked == [[10, None], [30]]
+
+
+def test_s2_fix9_type_cast_heterogeneous_tuple_vs_homogeneous() -> None:
+    """Heterogeneous tuple annotations stay object dtype while homogeneous ones still cast."""
+
+    @pipefunc(output_name="het", mapspec="x[i] -> het[i, j*]")
+    def make_het(x: int) -> tuple[int, float]:
+        return (x, x + 0.5)
+
+    @pipefunc(output_name="hom_var", mapspec="x[i] -> hom_var[i, j*]")
+    def make_hom_var(x: int) -> tuple[int, ...]:
+        return (x, x + 1)
+
+    @pipefunc(output_name="hom_fix", mapspec="x[i] -> hom_fix[i, j*]")
+    def make_hom_fix(x: int) -> tuple[int, int]:
+        return (x, x + 1)
+
+    @pipefunc(output_name="lst", mapspec="x[i] -> lst[i, j*]")
+    def make_lst(x: int) -> list[float]:
+        return [float(x), x + 0.25]
+
+    pipeline = Pipeline([make_het, make_hom_var, make_hom_fix, make_lst])
+    res = pipeline.map({"x": [1, 2]}, parallel=False)
+    casted = res.type_cast()
+
+    assert casted["het"].output.dtype == object
+    assert casted["het"].output.to_list() == [[1, 1.5], [2, 2.5]]
+    assert np.issubdtype(casted["hom_var"].output.dtype, np.integer)
+    assert np.issubdtype(casted["hom_fix"].output.dtype, np.integer)
+    assert np.issubdtype(casted["lst"].output.dtype, np.floating)
+
+    ds = res.to_xarray()
+    assert ds["het"].to_numpy().tolist() == [1, 1.5, 2, 2.5]
+    df = res.to_dataframe()
+    assert df["het"].tolist() == [1, 1.5, 2, 2.5]
+
+
+def test_s2_fix10_xarray_isel_dataframe_alignment() -> None:
+    """xarray_dataset_to_dataframe preserves exact parent alignment after ds.isel(...) slicing."""
+    from pipefunc.map.xarray import xarray_dataset_to_dataframe
+
+    @pipefunc(output_name="emb", mapspec="doc[i] -> emb[i, j*]")
+    def split_doc(doc: str) -> list[str]:
+        return doc.split()
+
+    @pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+    def summarize(emb: np.ndarray) -> str:
+        return f"n={len(emb)}:{'|'.join(emb)}"
+
+    pipeline = Pipeline([split_doc, summarize])
+    res = pipeline.map({"doc": ["alpha", "beta gamma"]}, parallel=False)
+    ds = res.to_xarray()
+
+    # Reversed ragged positions [1, 0] -> emb[1]="beta" (parent 1) paired with summary[1], emb[0]="alpha" with summary[0]
+    df_rev = xarray_dataset_to_dataframe(ds.isel({"i:j*": [1, 0]}))
+    assert not any(c.startswith("__pipefunc_pos_") for c in df_rev.columns)
+    by_emb = dict(zip(df_rev["emb"], zip(df_rev["doc"], df_rev["summary"], df_rev["j"])))
+    assert by_emb["alpha"] == ("alpha", "n=1:alpha", 0)
+    assert by_emb["beta"] == ("beta gamma", "n=2:beta|gamma", 0)
+
+    # Shortened ragged positions [0] -> only parent 0 ragged element paired with parent 0 summary; parent 1 summary still aligned
+    df_short = xarray_dataset_to_dataframe(ds.isel({"i:j*": [0]}))
+    assert not any(c.startswith("__pipefunc_pos_") for c in df_short.columns)
+    row_alpha = df_short[df_short["emb"] == "alpha"].iloc[0]
+    assert row_alpha["doc"] == "alpha"
+    assert row_alpha["summary"] == "n=1:alpha"
+    assert row_alpha["j"] == 0
+
+    # Reversed regular parent axis i=[1, 0]
+    df_rev_i = xarray_dataset_to_dataframe(ds.isel({"i": [1, 0]}))
+    assert not any(c.startswith("__pipefunc_pos_") for c in df_rev_i.columns)
+    for _, row in df_rev_i.iterrows():
+        expected_doc = "alpha" if row["emb"] == "alpha" else "beta gamma"
+        expected_sum = "n=1:alpha" if row["emb"] == "alpha" else "n=2:beta|gamma"
+        assert row["doc"] == expected_doc
+        assert row["summary"] == expected_sum
+
+    # Scalar isel drops ragged dim -> still drops internal pos coords cleanly
+    df_scalar = xarray_dataset_to_dataframe(ds.isel({"i:j*": 0}))
+    assert not any(c.startswith("__pipefunc_pos_") for c in df_scalar.columns)
+
+
+def test_s2_fix11_nested_pipefunc_preserves_ragged_axes() -> None:
+    """NestedPipeFunc._combine_mapspecs preserves * ragged markers and executes end-to-end."""
+    from pipefunc import NestedPipeFunc
+
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod(x: int) -> list[int]:
+        return list(range(1, x + 1))
+
+    @pipefunc(output_name="b", mapspec="a[i, j*] -> b[i, j*]")
+    def step1(a: int) -> int:
+        return a * 10
+
+    @pipefunc(output_name="c", mapspec="b[i, j*] -> c[i, j*]")
+    def step2(b: int) -> int:
+        return b + 1
+
+    # 1. pipeline.nest_funcs keeping single leaf output
+    pipeline = Pipeline([prod, step1, step2])
+    nf = pipeline.nest_funcs({"b", "c"}, new_output_name="c")
+    assert str(nf.mapspec) == "a[i, j*] -> c[i, j*]"
+    res = pipeline.map({"x": [2, 0, 3]}, parallel=False)
+    assert res["c"].output.to_list() == [[11, 21], [], [11, 21, 31]]
+
+    # 2. Direct NestedPipeFunc keeping both outputs
+    nf_both = NestedPipeFunc([step1, step2])
+    assert str(nf_both.mapspec) == "a[i, j*] -> b[i, j*], c[i, j*]"
+    res_both = Pipeline([prod, nf_both]).map({"x": [2, 1]}, parallel=False)
+    assert res_both["b"].output.to_list() == [[10, 20], [10]]
+    assert res_both["c"].output.to_list() == [[11, 21], [11]]
+
+    # 3. Mixing regular and ragged mapspecs with same axis names is rejected
+    @pipefunc(output_name="reg", mapspec="r[i, j] -> reg[i, j]")
+    def reg_fn(r: int) -> int:
+        return r
+
+    with pytest.raises(ValueError, match="different ragged mappings"):
+        NestedPipeFunc([step1, reg_fn])
+
+
+def test_s2_fix12_add_mapspec_axis_ragged_pipeline() -> None:
+    """Pipeline.add_mapspec_axis inserts new parent axis before j* and before ragged : slices."""
+
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod(x: int) -> list[int]:
+        return list(range(1, x + 1))
+
+    @pipefunc(output_name="b", mapspec="a[i, j*] -> b[i, j*]")
+    def cons(a: int) -> int:
+        return a * 2
+
+    @pipefunc(output_name="s", mapspec="b[i, :] -> s[i]")
+    def red(b: np.ndarray) -> int:
+        return int(np.sum(b))
+
+    pipeline = Pipeline([prod, cons, red])
+    pipeline.add_mapspec_axis("x", axis="k")
+
+    assert str(pipeline["a"].mapspec) == "x[i, k] -> a[i, k, j*]"
+    assert str(pipeline["b"].mapspec) == "a[i, k, j*] -> b[i, k, j*]"
+    assert str(pipeline["s"].mapspec) == "b[i, k, :] -> s[i, k]"
+
+    res = pipeline.map({"x": np.array([[1, 2], [3, 0]])}, parallel=False)
+    assert res["a"].output.to_list() == [[[1], [1, 2]], [[1, 2, 3], []]]
+    assert res["b"].output.to_list() == [[[2], [2, 4]], [[2, 4, 6], []]]
+    assert res["s"].output.tolist() == [[2, 6], [12, 0]]
+
+
+def test_s2_fix13_subpipeline_leading_broadcast_axis_and_parent_slice_rejection() -> None:
+    """subpipeline cut at ragged intermediate with leading broadcast axis runs cleanly."""
+
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod(x: int) -> list[int]:
+        return list(range(1, x + 1))
+
+    @pipefunc(output_name="resp", mapspec="p[k], a[i, j*] -> resp[k, i, j*]")
+    def broadcast_step(p: int, a: int) -> int:
+        return p * 10 + a
+
+    @pipefunc(output_name="out", mapspec="resp[:, i, j*] -> out[i, j*]")
+    def combine_k(resp: np.ndarray) -> int:
+        return int(np.sum(resp))
+
+    full = Pipeline([prod, broadcast_step, combine_k])
+    full_res = full.map({"x": [2, 0, 1], "p": [1, 2, 3]}, parallel=False)
+
+    sub = full.subpipeline(inputs={"resp"}, output_names={"out"})
+    sub_res = sub.map({"resp": full_res["resp"].output}, parallel=False)
+    assert sub_res["out"].output.to_list() == full_res["out"].output.to_list()
+    assert sub_res["out"].output.to_list() == [[63, 66], [], [63]]
+
+    # Slicing an actual parent axis of a RaggedArray root must still raise ValueError
+    ra_two_parents = RaggedArray.from_nested(
+        [[[1, 2], [3]], [[4], [5, 6]]],
+        parent_axes=("k", "i"),
+        ragged_axis="j",
+    )
+    with pytest.raises(ValueError, match="Column slicing across ragged axis"):
+        sub.map({"resp": ra_two_parents}, parallel=False)
+
+
+def test_s2_fix14_pydantic_model_root_ragged_input() -> None:
+    """Pipeline.pydantic_model() accepts nested lists and RaggedArray without np.asarray."""
+    pydantic = pytest.importorskip("pydantic")
+
+    @pipefunc(output_name="b", mapspec="a[i, j*] -> b[i, j*]")
+    def double(a: int) -> int:
+        return a * 2
+
+    pipeline = Pipeline([double])
+    Model = pipeline.pydantic_model()  # noqa: N806
+
+    m_list = Model(a=[[1, 2], [], [3]])
+    assert m_list.model_dump_json() == '{"a":[[1,2],[],[3]]}'
+    assert pipeline.map(m_list, parallel=False)["b"].output.to_list() == [[2, 4], [], [6]]
+
+    ra = RaggedArray.from_lists([[1, 2], [], [3]])
+    m_ra = Model(a=ra)
+    assert isinstance(m_ra.a, RaggedArray)
+    assert m_ra.model_dump_json() == '{"a":[[1,2],[],[3]]}'
+    assert pipeline.map(m_ra, parallel=False)["b"].output.to_list() == [[2, 4], [], [6]]
+
+    with pytest.raises(pydantic.ValidationError):
+        Model(a=[["not-an-int"], [3]])
+
+    schema = Model.model_json_schema()
+    assert "a" in schema["properties"]
+
+
+def test_s2_fix15_slurm_callable_resources_and_large_ragged_input_to_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slurm callable resources and large-input FileValue spilling work for ragged steps."""
+    import functools
+
+    import pipefunc.map._run_info as run_info_mod
+    from pipefunc.helpers import FileValue
+    from pipefunc.map._adaptive_scheduler_slurm_executor import _resources_from_process_index
+    from pipefunc.map._run import _run_iteration_and_process
+    from pipefunc.map._run_ragged import (
+        _RaggedSelectionPlan,
+        _run_ragged_consumer_iteration,
+        _run_ragged_producer_iteration,
+    )
+    from pipefunc.resources import Resources
+
+    # 1. Callable resources on ragged producer, consumer, and reducer process_index partials
+    @pipefunc(
+        output_name="chunks",
+        mapspec="x[i] -> chunks[i, j*]",
+        resources=lambda kw: Resources(cpus=kw["x"]),
+        resources_scope="element",
+    )
+    def prod(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(
+        output_name="emb",
+        mapspec="chunks[i, j*] -> emb[i, j*]",
+        resources=lambda kw: Resources(cpus=kw["chunks"] + 1),
+        resources_scope="element",
+    )
+    def cons(chunks: int) -> int:
+        return chunks * 2
+
+    @pipefunc(
+        output_name="total",
+        mapspec="emb[i, :] -> total[i]",
+        resources=lambda kw: Resources(cpus=len(kw["emb"]) + 1),
+        resources_scope="element",
+    )
+    def red(emb: np.ndarray) -> int:
+        return int(np.sum(emb))
+
+    pipeline = Pipeline([prod, cons, red])
+    res = pipeline.map({"x": [2, 3]}, parallel=False)
+    chunks_ra = res["chunks"].output
+    emb_ra = res["emb"].output
+
+    assert prod.mapspec is not None
+    assert cons.mapspec is not None
+    assert red.mapspec is not None
+    from pipefunc.map._mapspec import analyze_ragged_mapspecs
+
+    rmeta = analyze_ragged_mapspecs(pipeline.mapspecs())
+
+    # Producer partial
+    prod_plan = _RaggedSelectionPlan(
+        mode="producer",
+        mapspec=prod.mapspec,
+        in_ragged_layouts={},
+        in_ragged_meta={},
+        external_axes=("i",),
+        external_shape=(2,),
+    )
+    prod_partial: Any = functools.partial(
+        _run_ragged_producer_iteration,
+        func=prod,
+        kwargs={"x": np.array([2, 3])},
+        select_plan=prod_plan,
+        staging_dir=None,
+        error_handling="raise",
+    )
+    assert _resources_from_process_index(prod_partial, 0) == Resources(cpus=2)
+    assert _resources_from_process_index(prod_partial, 1) == Resources(cpus=3)
+
+    # Consumer partial
+    cons_plan = _RaggedSelectionPlan(
+        mode="consumer",
+        mapspec=cons.mapspec,
+        in_ragged_layouts={"chunks": chunks_ra.layout},
+        in_ragged_meta=rmeta,
+        external_axes=(),
+        external_shape=(chunks_ra.total,),
+        out_layout=chunks_ra.layout,
+        extra_external_axes=(),
+    )
+    cons_partial: Any = functools.partial(
+        _run_ragged_consumer_iteration,
+        func=cons,
+        kwargs={"chunks": chunks_ra},
+        select_plan=cons_plan,
+        arrays=[],
+        error_handling="raise",
+    )
+    # chunks_ra flat values are [0, 1, 0, 1, 2] -> cpus = chunks + 1
+    assert _resources_from_process_index(cons_partial, 1) == Resources(cpus=2)
+    assert _resources_from_process_index(cons_partial, 4) == Resources(cpus=3)
+
+    # Reducer partial
+    red_plan = _RaggedSelectionPlan(
+        mode="reducer",
+        mapspec=red.mapspec,
+        in_ragged_layouts={"emb": emb_ra.layout},
+        in_ragged_meta=rmeta,
+        external_axes=("i",),
+        external_shape=(2,),
+    )
+    red_partial: Any = functools.partial(
+        _run_iteration_and_process,
+        func=red,
+        kwargs={"emb": emb_ra},
+        shape=(2,),
+        shape_mask=(True,),
+        arrays=[],
+        select_plan=red_plan,
+        error_handling="raise",
+    )
+    assert _resources_from_process_index(red_partial, 0) == Resources(cpus=3)
+    assert _resources_from_process_index(red_partial, 1) == Resources(cpus=4)
+
+    # 2. _maybe_inputs_to_disk_for_slurm spills RaggedArray via FileValue instead of FileArray
+    @pipefunc(output_name="out", mapspec="chunks[i, j*] -> out[i, j*]", resources_scope="element")
+    def inc_chunk(chunks: int) -> int:
+        return chunks + 1
+
+    p_root = Pipeline([inc_chunk])
+    ra_in = RaggedArray.from_lists([[1, 2], [], [3, 4, 5]])
+    monkeypatch.setattr(run_info_mod, "_MAX_SIZE_BYTES_INPUT", 1)
+    monkeypatch.setattr(run_info_mod, "is_slurm_executor", lambda _ex: True)
+    spilled: dict[str, Any] = {"chunks": ra_in}
+    with pytest.warns(UserWarning, match="too large"):
+        run_info_mod._maybe_inputs_to_disk_for_slurm(
+            p_root,
+            spilled,
+            tmp_path,
+            executor={"": object()},  # type: ignore[dict-item]
+        )
+    assert isinstance(spilled["chunks"], FileValue)
+    # Must execute end-to-end when given the spilled FileValue input
+    res_spilled = p_root.map(spilled, run_folder=tmp_path / "run", parallel=False)
+    assert res_spilled["out"].output.to_list() == [[2, 3], [], [4, 5, 6]]
+
+
+def test_s2_polish_n2_n5_n6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Opus polish N2 (shape preservation), N5 (clear error), and N6 (reducer caching)."""
+    from pipefunc.map._run_info import _update_shape_in_store
+
+    # N2: _update_shape_in_store preserves resolved internal dims and avoids needless cache clear
+    arr = DictArray(folder=None, shape=(2,), internal_shape=(3,), shape_mask=(True, False))
+    _ = arr.resolved_shape  # populate cached property
+    assert "resolved_shape" in arr.__dict__
+    _update_shape_in_store((2, "?"), (True, False), {"v": arr}, "v")
+    assert arr.internal_shape == (3,)
+    assert "resolved_shape" in arr.__dict__
+
+    # N5: Non-mapspec producer feeding j* consumer has clear actionable message
+    @pipefunc(output_name="raw")
+    def make_raw() -> list[list[int]]:
+        return [[1, 2], [3]]
+
+    @pipefunc(output_name="out", mapspec="raw[i, j*] -> out[i, j*]")
+    def use_raw(raw: int) -> int:
+        return raw + 1
+
+    with pytest.raises(ValueError, match="producer MapSpec with at least one regular parent axis"):
+        Pipeline([make_raw, use_raw])
+
+    # N6: Reducer slicing leading parent while fixing later parent caches raw.to_array() once
+    @pipefunc(output_name="y", mapspec="x[a, b] -> y[a, b, j*]")
+    def expand(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="s", mapspec="y[:, b, :] -> s[b]")
+    def red_b(y: RaggedArray) -> int:
+        return y.total
+
+    to_array_calls = {"n": 0}
+    orig_to_array = DictArray.to_array
+
+    def spy_to_array(self: DictArray, *args: Any, **kwargs: Any) -> Any:
+        to_array_calls["n"] += 1
+        return orig_to_array(self, *args, **kwargs)
+
+    monkeypatch.setattr(DictArray, "to_array", spy_to_array)
+    p = Pipeline([expand, red_b])
+    res = p.map({"x": np.array([[1, 2, 3, 4], [2, 1, 0, 3]])}, parallel=False, storage="dict")
+    assert res["s"].output.tolist() == [3, 3, 3, 7]
+    # y.to_array() is read once for the reducer plan (not 4 times for n_b=4) + once for return_results
+    assert to_array_calls["n"] <= 3

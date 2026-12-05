@@ -122,13 +122,20 @@ class ArraySpec:
             )
             raise ValueError(msg)
 
-    def add_axes(self, *axis: str | None) -> ArraySpec:
+    def add_axes(self, *axis: str | None, insert_at: int | None = None) -> ArraySpec:
         """Return a new ArraySpec with additional axes."""
         # check for no duplicate axes
         if any(ax in self.axes for ax in axis if ax is not None):
             msg = f"Duplicate axes are not allowed: {axis}"
             raise ValueError(msg)
-        return ArraySpec(self.name, self.axes + axis, self.ragged_axes)
+        if insert_at is None and self.ragged_axes:
+            assert self.ragged_axis is not None
+            insert_at = self.axes.index(self.ragged_axis)
+        if insert_at is None:
+            new_axes = self.axes + axis
+        else:
+            new_axes = (*self.axes[:insert_at], *axis, *self.axes[insert_at:])
+        return ArraySpec(self.name, new_axes, self.ragged_axes)
 
     def rename_axes(self, renames: dict[str, str]) -> ArraySpec:
         """Return a new ArraySpec with renamed axes.
@@ -399,13 +406,7 @@ class MapSpec:
     def add_axes(self, *axis: str | None) -> MapSpec:
         """Return a new MapSpec with additional axes."""
         inputs = tuple(x.add_axes(*axis) for x in self.inputs)
-        if self.is_ragged_producer:
-            outputs = tuple(
-                _insert_axes_before_ragged(o, axis) if o.has_ragged else o.add_axes(*axis)
-                for o in self.outputs
-            )
-        else:
-            outputs = tuple(x.add_axes(*axis) for x in self.outputs)
+        outputs = tuple(x.add_axes(*axis) for x in self.outputs)
         return MapSpec(inputs, outputs)
 
     def rename(self, renames: dict[str, str]) -> MapSpec:
@@ -451,15 +452,49 @@ def _shape_to_key(shape: tuple[int, ...], linear_index: int) -> tuple[int, ...]:
     )
 
 
-def _insert_axes_before_ragged(spec: ArraySpec, axis: tuple[str | None, ...]) -> ArraySpec:
-    if any(ax in spec.axes for ax in axis if ax is not None):
-        msg = f"Duplicate axes are not allowed: {axis}"
-        raise ValueError(msg)
-    r = spec.ragged_axis
-    assert r is not None
+def _check_ragged_preceded_by_parent(
+    spec: ArraySpec,
+    r: str,
+    mapspec: MapSpec | None = None,
+) -> int:
     r_pos = spec.axes.index(r)
-    new_axes = (*spec.axes[:r_pos], *axis, *spec.axes[r_pos:])
-    return ArraySpec(spec.name, new_axes, spec.ragged_axes)
+    if r_pos == 0:
+        ctx = f" of `{mapspec}`" if mapspec is not None else ""
+        msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{spec}`{ctx}."
+        raise ValueError(msg)
+    if not any(ax is not None for ax in spec.axes[:r_pos]):
+        msg = (
+            f"Column slicing across ragged axis '{r}*' or missing parent axis"
+            f" before '{r}*' is not supported in `{spec}`."
+        )
+        raise ValueError(msg)
+    return r_pos
+
+
+def _check_no_parent_after_ragged(
+    spec: ArraySpec,
+    parent_axes: tuple[str, ...],
+    r: str,
+    mapspec: MapSpec,
+) -> None:
+    r_pos = spec.indices.index(r)
+    after_r = tuple(p for p in parent_axes if p in spec.indices and spec.indices.index(p) > r_pos)
+    if after_r:
+        msg = (
+            f"Parent axis(es) {after_r} cannot appear after ragged axis '{r}*'"
+            f" in `{spec}` of `{mapspec}`."
+        )
+        raise ValueError(msg)
+
+
+def _check_no_column_slicing(spec: ArraySpec, meta_entry: RaggedArrayMeta) -> None:
+    for p_ax in meta_entry.parent_axes:
+        if spec.axes[meta_entry.logical_axes.index(p_ax)] is None:
+            msg = (
+                f"Column slicing across ragged axis '{meta_entry.ragged_axis}*'"
+                f" is not supported in `{spec}`."
+            )
+            raise ValueError(msg)
 
 
 def _validate_ragged_consumer_mapspec(
@@ -474,16 +509,7 @@ def _validate_ragged_consumer_mapspec(
             )
             raise ValueError(msg)
         if r in x.ragged_axes:
-            r_pos = x.axes.index(r)
-            if r_pos == 0:
-                msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{x}` of `{mapspec}`."
-                raise ValueError(msg)
-            if not any(ax is not None for ax in x.axes[:r_pos]):
-                msg = (
-                    f"Column slicing across ragged axis '{r}*' or missing parent axis"
-                    f" before '{r}*' is not supported in `{x}`."
-                )
-                raise ValueError(msg)
+            _check_ragged_preceded_by_parent(x, r, mapspec)
     for o in mapspec.outputs:
         if r not in o.ragged_axes:
             msg = (
@@ -491,9 +517,7 @@ def _validate_ragged_consumer_mapspec(
                 f" on output `{o}` in `{mapspec}`."
             )
             raise ValueError(msg)
-        if o.indices.index(r) == 0:
-            msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{o}` of `{mapspec}`."
-            raise ValueError(msg)
+        _check_ragged_preceded_by_parent(o, r, mapspec)
     first_out = mapspec.outputs[0]
     if not all(
         o.indices == first_out.indices and o.ragged_axes == first_out.ragged_axes
@@ -532,18 +556,11 @@ def _validate_ragged_producer_mapspec(
             f" {sorted(extra_internal)}."
         )
         raise ValueError(msg)
-    r_pos = primary.indices.index(r)
-    if r_pos != len(primary.indices) - 1:
-        after_r = primary.indices[r_pos + 1 :]
-        msg = (
-            f"Parent axis(es) {after_r} cannot appear after ragged axis '{r}*'"
-            f" in `{primary}` of `{mapspec}`."
-        )
-        raise ValueError(msg)
-    parent_axes = primary.indices[:r_pos]
+    parent_axes = tuple(ax for ax in primary.indices if ax != r)
     if not parent_axes:
         msg = f"Ragged producer `{mapspec}` requires at least one regular parent axis."
         raise ValueError(msg)
+    _check_no_parent_after_ragged(primary, parent_axes, r, mapspec)
     for o in regular_outs:
         if o.indices != parent_axes:
             msg = (
@@ -748,7 +765,7 @@ def _validate_shapes(
 def _get_common_dim(
     arrays: list[ArraySpec],
     index: str,
-    input_shapes: ShapeDict,
+    input_shapes: Mapping[str, ShapeTuple],
 ) -> int | Literal["?"]:
     def _get_dim(array: ArraySpec, index: str) -> int | Literal["?"]:
         axis = array.axes.index(index)
@@ -980,18 +997,27 @@ def _collect_root_ragged_meta(
                 continue
             r = spec.ragged_axis
             assert r is not None
-            r_pos = spec.axes.index(r)
-            if r_pos == 0:
-                msg = f"Parent axis(es) must precede ragged axis '{r}*' in `{spec}`."
-                raise ValueError(msg)
-            if any(spec.axes[k] is None for k in range(r_pos)):
+            r_pos = _check_ragged_preceded_by_parent(spec, r)
+            # Positions sliced with ':' before j* across any ragged consumer of this
+            # root input are treated as leading extra/broadcast axes statically;
+            # runtime validation enforces that actual parent axes are never sliced.
+            sliced_before = {
+                pos
+                for ms2 in mapspecs
+                for s2 in ms2.inputs
+                if s2.name == spec.name and s2.has_ragged
+                for pos in range(min(r_pos, len(s2.axes)))
+                if s2.axes[pos] is None
+            }
+            logical = _logical_axes_for_spec(spec, all_axes)
+            parent_axes = tuple(
+                logical[pos]
+                for pos in range(r_pos)
+                if pos not in sliced_before and pos in all_axes.get(spec.name, {})
+            )
+            if not parent_axes:
                 msg = f"Column slicing across ragged axis '{r}*' is not supported in `{spec}`."
                 raise ValueError(msg)
-            parent_axes = tuple(ax for ax in spec.axes[:r_pos] if ax is not None)
-            if not parent_axes:
-                msg = f"Ragged input `{spec}` requires at least one regular parent axis."
-                raise ValueError(msg)
-            logical = _logical_axes_for_spec(spec, all_axes)
             extra_axes = tuple(ax for ax in logical if ax not in parent_axes and ax != r)
             meta[spec.name] = RaggedArrayMeta(
                 name=spec.name,
@@ -1027,24 +1053,11 @@ def _propagate_ragged_consumer_meta(
             r = ms.ragged_axis
             assert r is not None
             for s in ragged_inputs:
-                in_m = meta[s.name]
-                for p_ax in in_m.parent_axes:
-                    if s.axes[in_m.logical_axes.index(p_ax)] is None:
-                        msg = f"Column slicing across ragged axis '{r}*' is not supported in `{s}`."
-                        raise ValueError(msg)
+                _check_no_column_slicing(s, meta[s.name])
             for o in ms.outputs:
                 if o.name in meta:
                     continue
-                r_pos = o.indices.index(r)
-                after_r = tuple(
-                    p for p in parent_axes if p in o.indices and o.indices.index(p) > r_pos
-                )
-                if after_r:
-                    msg = (
-                        f"Parent axis(es) {after_r} cannot appear after ragged axis '{r}*'"
-                        f" in `{o}` of `{ms}`."
-                    )
-                    raise ValueError(msg)
+                _check_no_parent_after_ragged(o, parent_axes, r, ms)
                 external_axes = tuple(ax for ax in o.indices if ax in ms.input_indices)
                 internal_axes = tuple(ax for ax in o.indices if ax not in ms.input_indices)
                 extra_external = tuple(
@@ -1109,7 +1122,9 @@ def _validate_ragged_usage_consistency(
                     msg = (
                         f"Input `{spec}` in `{ms}` indexes axis '{spec.ragged_axis}*' as ragged,"
                         f" but '{spec.name}' is produced as a regular array."
-                        " Declare the ragged axis with '*' on its producer output."
+                        " Ragged outputs require a producer MapSpec with at least one regular"
+                        f" parent axis and '*' on the ragged output axis"
+                        f" (e.g. `x[i] -> {spec.name}[i, {spec.ragged_axis}*]`)."
                     )
                     raise ValueError(msg)
                 m = meta[spec.name]
@@ -1135,11 +1150,4 @@ def _validate_ragged_usage_consistency(
                         f" index it as '{m.ragged_axis}*' or slice it with ':' in `{ms}`."
                     )
                     raise ValueError(msg)
-                for p_ax in m.parent_axes:
-                    p_pos = m.logical_axes.index(p_ax)
-                    if spec.axes[p_pos] is None:
-                        msg = (
-                            f"Column slicing across ragged axis '{m.ragged_axis}*'"
-                            f" is not supported in `{spec}`."
-                        )
-                        raise ValueError(msg)
+                _check_no_column_slicing(spec, m)
