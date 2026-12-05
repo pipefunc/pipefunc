@@ -164,7 +164,7 @@ class RunInfo:
         ragged_dependents: dict[str, tuple[str, ...]] = (
             {
                 name: deps
-                for name in sorted(ragged_meta)
+                for name in sorted(_ragged_tracked_outputs(pipeline, ragged_meta))
                 if (deps := _ragged_output_dependents(pipeline, name))
             }
             if ragged_meta
@@ -840,6 +840,28 @@ def _ragged_output_dependents(pipeline: Pipeline, name: str) -> tuple[str, ...]:
     return tuple(sorted(dependents))
 
 
+def _ragged_tracked_outputs(
+    pipeline: Pipeline,
+    ragged_meta: Mapping[str, RaggedArrayMeta],
+) -> set[str]:
+    tracked = set(ragged_meta)
+    for name in ragged_meta:
+        if (func := pipeline.output_to_func.get(name)) is not None:
+            tracked.update(at_least_tuple(func.output_name))
+    return tracked
+
+
+def _co_produced_siblings(pipeline: Pipeline, old: RunInfo, name: str) -> set[str]:
+    siblings: set[str] = set()
+    if (func := pipeline.output_to_func.get(name)) is not None:
+        siblings.update(at_least_tuple(func.output_name))
+    for ms in old.mapspecs:
+        if name in ms.output_names:
+            siblings.update(ms.output_names)
+    siblings.discard(name)
+    return siblings
+
+
 def _build_mapspec_storage_specs(
     old: RunInfo,
 ) -> dict[str, tuple[type[StorageBase], ShapeTuple, tuple[bool, ...]]]:
@@ -891,7 +913,11 @@ def _validate_resume_unresolved_ragged_dependents(
 ) -> None:
     if old.run_folder is None:
         return
-    ragged_candidates = set(old.ragged_layouts) | set(ragged_meta or {})
+    ragged_candidates = (
+        set(old.ragged_layouts)
+        | set(ragged_meta or {})
+        | {name for ms in old.mapspecs if ms.has_ragged for name in ms.ragged_output_names}
+    )
     unresolved = [
         name
         for name in sorted(ragged_candidates)
@@ -903,19 +929,18 @@ def _validate_resume_unresolved_ragged_dependents(
     mapspec_specs = _build_mapspec_storage_specs(old)
     has_data_cache: dict[str, bool] = {}
 
+    def _has_data(name: str) -> bool:
+        if name not in has_data_cache:
+            has_data_cache[name] = _persisted_output_has_data(old, name, mapspec_specs)
+        return has_data_cache[name]
+
     for u in unresolved:
         candidates = set(old.ragged_dependents.get(u, ())) | set(
             _ragged_output_dependents(pipeline, u),
         )
         candidates.discard(u)
         for d in sorted(candidates):
-            if d not in has_data_cache:
-                has_data_cache[d] = _persisted_output_has_data(
-                    old,
-                    d,
-                    mapspec_specs,
-                )
-            if has_data_cache[d]:
+            if _has_data(d):
                 msg = (
                     f"Cannot resume run: ragged output {u!r} has an unresolved dynamic shape "
                     f"{old.resolved_shapes[u]} from a previous run, while downstream output {d!r} "
@@ -925,6 +950,25 @@ def _validate_resume_unresolved_ragged_dependents(
                     "`run_folder`."
                 )
                 raise ValueError(msg)
+
+        for sib in sorted(_co_produced_siblings(pipeline, old, u)):
+            if not _has_data(sib):
+                continue
+            sib_dependents = (
+                set(old.ragged_dependents.get(sib, ()))
+                | set(_ragged_output_dependents(pipeline, sib))
+            ) - {u, sib}
+            for d in sorted(sib_dependents):
+                if _has_data(d):
+                    msg = (
+                        f"Cannot resume run: ragged output {u!r} has an unresolved dynamic shape "
+                        f"{old.resolved_shapes[u]} from a previous run, while co-produced sibling "
+                        f"{sib!r} and its downstream output {d!r} already have persisted results. "
+                        f"Resuming would retry and overwrite {sib!r} without recomputing stale "
+                        "downstream outputs; start a fresh run (`resume=False`) or use a new "
+                        "`run_folder`."
+                    )
+                    raise ValueError(msg)
 
 
 def _merge_resumed_ragged_state(

@@ -256,7 +256,11 @@ where **every** row is empty (`total == 0`).
   slice or values computed from an empty-row placeholder slice), `resume=True`
   raises a `ValueError` rather than resolving the upstream output while leaving
   stale downstream results on disk—start a fresh run (`resume=False`) or use a
-  new `run_folder`.
+  new `run_folder`. The same applies when a multi-output function leaves one
+  ragged output unresolved while a co-produced sibling output and a downstream
+  consumer of that sibling both already have persisted results, since retrying
+  the function would overwrite the sibling without recomputing its stale
+  downstream outputs.
 
 ## Storage, Persistence, and `resume=True`
 
