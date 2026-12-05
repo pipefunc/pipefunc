@@ -729,17 +729,20 @@ def mapspec_dimensions(mapspecs: list[MapSpec]) -> dict[str, int]:
     }
 
 
-def mapspec_axes(mapspecs: list[MapSpec]) -> dict[str, tuple[str | None, ...]]:
-    """Return the axes for each array parameter in the pipeline."""
+def _mapspec_axes_positional(mapspecs: Sequence[MapSpec]) -> dict[str, tuple[str | None, ...]]:
+    """Return positional axes (with ``None`` for sliced-only dimensions) per array."""
     ndims: dict[str, int] = {}
-    axes: dict[str, dict[int, str]] = defaultdict(dict)
+    axes = _named_axes_by_position(mapspecs)
     for mapspec in mapspecs:
         for arrayspec in itertools.chain(mapspec.inputs, mapspec.outputs):
             ndims[arrayspec.name] = len(arrayspec.axes)
-            for i, axis in enumerate(arrayspec.axes):
-                if axis is not None:
-                    axes[arrayspec.name][i] = axis
     return {name: tuple(axes[name].get(i) for i in range(ndim)) for name, ndim in ndims.items()}
+
+
+def mapspec_axes(mapspecs: list[MapSpec]) -> dict[str, tuple[str, ...]]:
+    """Return the axes for each array parameter in the pipeline."""
+    axes = _named_axes_by_position(mapspecs)
+    return {name: tuple(dct[i] for i in sorted(dct)) for name, dct in axes.items()}
 
 
 def _validate_shapes(
@@ -839,7 +842,7 @@ def trace_dependencies(mapspecs: list[MapSpec]) -> dict[str, dict[str, tuple[str
     axes = mapspec_axes(mapspecs)
 
     def order_like_mapspec_axes(name: str, axes_set: set[str]) -> tuple[str, ...]:
-        return tuple(i for i in axes[name] if i is not None and i in axes_set)
+        return tuple(i for i in axes[name] if i in axes_set)
 
     return {
         output_name: {name: order_like_mapspec_axes(name, axs) for name, axs in dct.items()}
@@ -1017,7 +1020,8 @@ def _collect_root_ragged_meta(
     all_axes: dict[str, dict[int, str]],
     produced_names: AbstractSet[str],
     meta: dict[str, RaggedArrayMeta],
-) -> None:
+) -> set[str]:
+    static_roots: set[str] = set()
     for ms in mapspecs:
         for spec in ms.inputs:
             if not spec.ragged_axes or spec.name in produced_names or spec.name in meta:
@@ -1062,6 +1066,85 @@ def _collect_root_ragged_meta(
                 internal_axes=(),
                 logical_axes=logical,
             )
+            static_roots.add(spec.name)
+    return static_roots
+
+
+def _connected_components(graph: Mapping[str, set[str]]) -> list[set[str]]:
+    visited: set[str] = set()
+    components: list[set[str]] = []
+    for start in graph:
+        if start in visited:
+            continue
+        comp: set[str] = set()
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            if node not in visited:
+                visited.add(node)
+                comp.add(node)
+                stack.extend(graph[node] - visited)
+        components.append(comp)
+    return components
+
+
+def _narrow_component_static_roots(
+    comp: set[str],
+    ragged_axis: str,
+    meta: dict[str, RaggedArrayMeta],
+    static_roots: AbstractSet[str],
+) -> None:
+    comp_static = comp & static_roots
+    if not comp_static:
+        return
+    members = [m for m in comp if m in meta]
+    if len(members) <= 1 or any(meta[m].ragged_axis != ragged_axis for m in members):
+        return
+    first = meta[members[0]].parent_axes
+    other_sets = [set(meta[m].parent_axes) for m in members[1:]]
+    common = tuple(ax for ax in first if all(ax in s for s in other_sets))
+    if not common:
+        return
+    common_set = set(common)
+    if any(
+        tuple(ax for ax in meta[m].parent_axes if ax in common_set) != common for m in members
+    ) or any(m not in static_roots and meta[m].parent_axes != common for m in members):
+        return
+    for s in comp_static:
+        m = meta[s]
+        if m.parent_axes != common:
+            meta[s] = RaggedArrayMeta(
+                name=m.name,
+                parent_axes=common,
+                ragged_axis=m.ragged_axis,
+                extra_external_axes=tuple(
+                    ax for ax in m.logical_axes if ax not in common_set and ax != ragged_axis
+                ),
+                internal_axes=m.internal_axes,
+                logical_axes=m.logical_axes,
+            )
+
+
+def _refine_static_root_parents(
+    mapspecs: Sequence[MapSpec],
+    meta: dict[str, RaggedArrayMeta],
+    static_roots: AbstractSet[str],
+) -> None:
+    if not static_roots:
+        return
+    adj: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for ms in mapspecs:
+        if not ms.is_ragged_consumer:
+            continue
+        r = ms.ragged_axis
+        assert r is not None
+        nodes = [s.name for s in (*ms.inputs, *ms.outputs) if s.has_ragged and s.ragged_axis == r]
+        graph = adj[r]
+        for node in nodes:
+            graph[node].update(nodes)
+    for r, graph in adj.items():
+        for comp in _connected_components(graph):
+            _narrow_component_static_roots(comp, r, meta, static_roots)
 
 
 def _propagate_ragged_consumer_meta(
@@ -1138,7 +1221,8 @@ def analyze_ragged_mapspecs(
     _collect_ragged_producer_meta(mapspecs, internal_shapes, meta)
     if root_ragged_inputs:
         _collect_runtime_root_ragged_meta(mapspecs, root_ragged_inputs, all_produced, meta)
-    _collect_root_ragged_meta(mapspecs, all_axes, all_produced, meta)
+    static_roots = _collect_root_ragged_meta(mapspecs, all_axes, all_produced, meta)
+    _refine_static_root_parents(mapspecs, meta, static_roots)
     _propagate_ragged_consumer_meta(mapspecs, meta)
     _validate_ragged_usage_consistency(mapspecs, meta, all_produced)
     return meta

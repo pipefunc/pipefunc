@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import warnings
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 
-from pipefunc._utils import is_imported, requires
+from pipefunc._utils import is_imported, prod, requires
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -101,9 +102,6 @@ def _pack_object_array(values: Any, shape: tuple[int, ...]) -> np.ndarray:
         if depth == len(shape):
             arr[prefix] = src
             return
-        if not isinstance(src, (list, tuple)) or len(src) != shape[depth]:
-            msg = f"`values` does not match `values_shape` {shape}."
-            raise ValueError(msg)
         for i, item in enumerate(src):
             _fill(item, (*prefix, i), depth + 1)
 
@@ -111,52 +109,176 @@ def _pack_object_array(values: Any, shape: tuple[int, ...]) -> np.ndarray:
     return arr
 
 
-def _ragged_array_from_payload(payload: Any, *, flat_ndim: int) -> RaggedArray:
-    from pipefunc.map._ragged import RaggedArray, RaggedLayout
+def _validate_nested_values(
+    data: Any,
+    shape: tuple[int, ...],
+    *,
+    field_name: str,
+    require_bool: bool = False,
+) -> bool:
+    leaf_kinds: set[str] = set()
+    has_other = False
 
-    values_shape = tuple(int(s) for s in payload.values_shape)
-    if len(values_shape) != flat_ndim:
-        msg = f"Expected `values_shape` of rank {flat_ndim}, got {values_shape}."
-        raise ValueError(msg)
-    if any(s < 0 for s in values_shape):
-        msg = f"`values_shape` must contain non-negative integers, got {values_shape}."
-        raise ValueError(msg)
-    if 0 in values_shape:
-        raw_arr = np.asarray(payload.values)
-        if raw_arr.size != 0:
-            msg = f"`values` must be empty when `values_shape` is {values_shape}."
-            raise ValueError(msg)
-        flat_data = raw_arr.reshape(values_shape)
-    else:
-        try:
-            raw_arr = np.asarray(payload.values)
-        except ValueError:
-            flat_data = _pack_object_array(payload.values, values_shape)
-        else:
-            if raw_arr.shape == values_shape:
-                flat_data = raw_arr
-            elif raw_arr.ndim > flat_ndim and raw_arr.shape[:flat_ndim] == values_shape:
-                flat_data = _pack_object_array(payload.values, values_shape)
+    def _walk(src: Any, depth: int) -> None:
+        nonlocal has_other
+        if depth == len(shape):
+            if require_bool:
+                if not isinstance(src, bool):
+                    msg = f"`{field_name}` entries must be booleans."
+                    raise ValueError(msg)
+                return
+            if isinstance(src, bool):
+                leaf_kinds.add("bool")
+            elif isinstance(src, (int, float, complex)):
+                leaf_kinds.add("num")
+            elif isinstance(src, str):
+                leaf_kinds.add("str")
+            elif isinstance(src, bytes):
+                leaf_kinds.add("bytes")
             else:
-                msg = (
-                    f"`values` shape {raw_arr.shape} does not match `values_shape` {values_shape}."
-                )
-                raise ValueError(msg)
+                has_other = True
+            return
+        if not isinstance(src, (list, tuple)) or len(src) != shape[depth]:
+            msg = f"`{field_name}` does not match `values_shape` {shape}."
+            raise ValueError(msg)
+        for item in src:
+            _walk(item, depth + 1)
 
-    offsets = np.asarray(payload.offsets, dtype=np.int64)
-    layout = RaggedLayout(
-        parent_axes=tuple(payload.parent_axes),
-        parent_shape=tuple(int(s) for s in payload.parent_shape),
-        ragged_axis=payload.ragged_axis,
-        offsets=offsets,
-    )
+    _walk(data, 0)
+    return has_other or len(leaf_kinds) > 1
+
+
+def _validate_payload_axes(
+    payload: Any,
+    *,
+    expected_ndim: int,
+) -> tuple[tuple[str, ...], tuple[int, ...], str, tuple[str, ...], tuple[str, ...]]:
+    parent_axes = tuple(payload.parent_axes)
+    parent_shape = tuple(payload.parent_shape)
+    if not parent_axes or len(parent_axes) != len(parent_shape):
+        msg = (
+            f"`parent_axes` ({parent_axes}) must be non-empty and match"
+            f" `parent_shape` ({parent_shape}) length."
+        )
+        raise ValueError(msg)
+    if any(isinstance(s, bool) or s < 0 for s in parent_shape):
+        msg = f"`parent_shape` must contain non-negative integers, got {parent_shape}."
+        raise ValueError(msg)
+
+    ragged_axis = payload.ragged_axis
     logical_axes = tuple(payload.logical_axes)
+    if len(logical_axes) != expected_ndim:
+        msg = f"Expected `logical_axes` of length {expected_ndim}, got {logical_axes}."
+        raise ValueError(msg)
     extra_axes = (
         tuple(payload.extra_axes)
         if payload.extra_axes is not None
-        else tuple(
-            ax for ax in logical_axes if ax not in layout.parent_axes and ax != layout.ragged_axis
+        else tuple(ax for ax in logical_axes if ax not in parent_axes and ax != ragged_axis)
+    )
+    expected_axes = set(parent_axes) | {ragged_axis} | set(extra_axes)
+    if (
+        len(parent_axes) + 1 + len(extra_axes) != len(logical_axes)
+        or len(expected_axes) != len(logical_axes)
+        or set(logical_axes) != expected_axes
+    ):
+        msg = (
+            f"`parent_axes` ({parent_axes}), `ragged_axis` ({ragged_axis!r}), and"
+            f" `extra_axes` ({extra_axes}) must partition `logical_axes` ({logical_axes})."
         )
+        raise ValueError(msg)
+    r_pos = logical_axes.index(ragged_axis)
+    if any(logical_axes.index(ax) > r_pos for ax in parent_axes):
+        msg = f"`parent_axes` {parent_axes} must precede `ragged_axis` {ragged_axis!r}."
+        raise ValueError(msg)
+    return parent_axes, parent_shape, ragged_axis, logical_axes, extra_axes
+
+
+def _validate_payload_shape_and_offsets(
+    payload: Any,
+    *,
+    flat_ndim: int,
+    parent_shape: tuple[int, ...],
+) -> tuple[tuple[int, ...], list[int], np.dtype[Any] | None]:
+    values_shape = tuple(payload.values_shape)
+    if len(values_shape) != flat_ndim:
+        msg = f"Expected `values_shape` of rank {flat_ndim}, got {values_shape}."
+        raise ValueError(msg)
+    if any(isinstance(s, bool) or s < 0 for s in values_shape):
+        msg = f"`values_shape` must contain non-negative integers, got {values_shape}."
+        raise ValueError(msg)
+
+    raw_offsets = payload.offsets
+    n_parents = prod(parent_shape)
+    if len(raw_offsets) != n_parents + 1 or raw_offsets[0] != 0:
+        msg = (
+            f"`offsets` must have length {n_parents + 1} starting at 0,"
+            f" got length {len(raw_offsets)}."
+        )
+        raise ValueError(msg)
+    if any(b < a for a, b in itertools.pairwise(raw_offsets)):
+        msg = "`offsets` must be monotonically non-decreasing."
+        raise ValueError(msg)
+    if raw_offsets[-1] != values_shape[0]:
+        msg = f"`offsets[-1]` ({raw_offsets[-1]}) must match `values_shape[0]` ({values_shape[0]})."
+        raise ValueError(msg)
+
+    dtype: np.dtype[Any] | None = None
+    if payload.dtype is not None:
+        try:
+            dtype = np.dtype(payload.dtype)
+        except (TypeError, ValueError) as e:
+            msg = f"Invalid `dtype` {payload.dtype!r}."
+            raise ValueError(msg) from e
+    return values_shape, raw_offsets, dtype
+
+
+def _ragged_array_from_payload(payload: Any, *, expected_ndim: int) -> RaggedArray:
+    from pipefunc.map._ragged import RaggedArray, RaggedLayout
+
+    parent_axes, parent_shape, ragged_axis, logical_axes, extra_axes = _validate_payload_axes(
+        payload,
+        expected_ndim=expected_ndim,
+    )
+    values_shape, raw_offsets, dtype = _validate_payload_shape_and_offsets(
+        payload,
+        flat_ndim=1 + len(extra_axes),
+        parent_shape=parent_shape,
+    )
+    is_heterogeneous = _validate_nested_values(
+        payload.values,
+        values_shape,
+        field_name="values",
+    )
+    if payload.mask is not None:
+        _validate_nested_values(
+            payload.mask,
+            values_shape,
+            field_name="mask",
+            require_bool=True,
+        )
+
+    if dtype == np.dtype(object) or (dtype is None and is_heterogeneous):
+        flat_data: np.ndarray = _pack_object_array(payload.values, values_shape)
+    elif 0 in values_shape:
+        flat_data = np.empty(values_shape, dtype=dtype if dtype is not None else float)
+    else:
+        flat_data = np.asarray(payload.values, dtype=dtype)
+        if flat_data.shape != values_shape:
+            msg = f"`values` shape {flat_data.shape} does not match `values_shape` {values_shape}."
+            raise ValueError(msg)
+    if payload.mask is not None:
+        mask_arr = (
+            np.empty(values_shape, dtype=bool)
+            if 0 in values_shape
+            else np.asarray(payload.mask, dtype=bool)
+        )
+        flat_data = np.ma.MaskedArray(flat_data, mask=mask_arr)
+
+    layout = RaggedLayout(
+        parent_axes=parent_axes,
+        parent_shape=parent_shape,
+        ragged_axis=ragged_axis,
+        offsets=np.asarray(raw_offsets, dtype=np.int64),
     )
     return RaggedArray(
         flat_data,
@@ -166,10 +288,12 @@ def _ragged_array_from_payload(payload: Any, *, flat_ndim: int) -> RaggedArray:
     )
 
 
-def _extra_axis_ragged_annotation(
+def _ragged_type_annotation(
     parameter_name: str,
-    inner_type: Any,
-    flat_ndim: int,
+    list_type: Any,
+    *,
+    expected_ndim: int,
+    has_static_extra: bool,
 ) -> Any:
     from pydantic import AfterValidator, create_model
     from pydantic.functional_serializers import PlainSerializer
@@ -177,10 +301,9 @@ def _extra_axis_ragged_annotation(
 
     from pipefunc.map._ragged import RaggedArray
 
-    values_type = _nested_list_type(flat_ndim, inner_type)
     payload_model = create_model(
         f"RaggedArrayPayload_{parameter_name}",
-        values=(values_type, ...),
+        values=(Any, ...),
         values_shape=(tuple[int, ...], ...),
         offsets=(list[int], ...),
         parent_shape=(tuple[int, ...], ...),
@@ -188,31 +311,53 @@ def _extra_axis_ragged_annotation(
         ragged_axis=(str, ...),
         logical_axes=(tuple[str, ...], ...),
         extra_axes=(tuple[str, ...] | None, None),
+        dtype=(str | None, None),
+        mask=(Any | None, None),
     )
 
     def _serialize_ragged(x: Any) -> Any:
         if isinstance(x, RaggedArray):
-            return payload_model(
-                values=x.flat_data.tolist(),
-                values_shape=x.flat_data.shape,
-                offsets=x.layout.offsets.tolist(),
-                parent_shape=x.parent_shape,
-                parent_axes=x.parent_axes,
-                ragged_axis=x.ragged_axis,
-                logical_axes=x.logical_axes,
-                extra_axes=x.extra_axes,
-            )
+            if has_static_extra or x.extra_axes or isinstance(x.flat_data, np.ma.MaskedArray):
+                if isinstance(x.flat_data, np.ma.MaskedArray):
+                    values = np.ma.getdata(x.flat_data).tolist()
+                    mask = np.ma.getmaskarray(x.flat_data).tolist()
+                else:
+                    values = x.flat_data.tolist()
+                    mask = None
+                return payload_model(
+                    values=values,
+                    values_shape=x.flat_data.shape,
+                    offsets=x.layout.offsets.tolist(),
+                    parent_shape=x.parent_shape,
+                    parent_axes=x.parent_axes,
+                    ragged_axis=x.ragged_axis,
+                    logical_axes=x.logical_axes,
+                    extra_axes=x.extra_axes,
+                    dtype=str(x.flat_data.dtype),
+                    mask=mask,
+                )
+            return x.to_list()
         return x
 
-    def _validate_ragged(x: Any) -> RaggedArray:
-        if isinstance(x, RaggedArray):
-            return x
-        return _ragged_array_from_payload(x, flat_ndim=flat_ndim)
+    def _validate_ragged(x: Any) -> Any:
+        if isinstance(x, payload_model):
+            return _ragged_array_from_payload(x, expected_ndim=expected_ndim)
+        return x
 
+    if has_static_extra:
+        return Annotated[
+            SkipJsonSchema[RaggedArray] | payload_model,
+            AfterValidator(_validate_ragged),
+            PlainSerializer(_serialize_ragged, return_type=payload_model, when_used="json"),
+        ]
     return Annotated[
-        SkipJsonSchema[RaggedArray] | payload_model,
+        SkipJsonSchema[RaggedArray] | payload_model | list_type,
         AfterValidator(_validate_ragged),
-        PlainSerializer(_serialize_ragged, return_type=payload_model, when_used="json"),
+        PlainSerializer(
+            _serialize_ragged,
+            return_type=payload_model | list_type,
+            when_used="json",
+        ),
     ]
 
 
@@ -230,30 +375,20 @@ def _maybe_ndarray_type_annotation_from_mapspec(
     from pydantic.functional_serializers import PlainSerializer
 
     ndim = len(array_spec.axes)
-    list_type = _nested_list_type(ndim, type_annotation)
     if array_spec.ragged_axes:
-        from pydantic.json_schema import SkipJsonSchema
-
         from pipefunc.map._mapspec import analyze_ragged_mapspecs
-        from pipefunc.map._ragged import RaggedArray
 
         meta_map = analyze_ragged_mapspecs(mapspecs) if ragged_meta is None else ragged_meta
         meta = meta_map.get(parameter_name)
-        if meta is not None and meta.extra_axes:
-            inner = Any if None in array_spec.axes else type_annotation
-            return _extra_axis_ragged_annotation(
-                parameter_name,
-                inner,
-                flat_ndim=1 + len(meta.extra_axes),
-            )
-        return Annotated[
-            SkipJsonSchema[RaggedArray] | list_type,
-            PlainSerializer(
-                lambda x: x.to_list() if isinstance(x, RaggedArray) else x,
-                return_type=list_type,
-                when_used="json",
-            ),
-        ]
+        has_static_extra = meta is not None and bool(meta.extra_axes)
+        list_type = None if has_static_extra else _nested_list_type(ndim, type_annotation)
+        return _ragged_type_annotation(
+            parameter_name,
+            list_type,
+            expected_ndim=ndim,
+            has_static_extra=has_static_extra,
+        )
+    list_type = _nested_list_type(ndim, type_annotation)
     return Annotated[
         list_type,
         AfterValidator(_nd_array_with_ndim(ndim)),

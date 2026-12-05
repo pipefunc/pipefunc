@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import shutil
 import time
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from pipefunc import PipeFunc
-    from pipefunc._pipeline._types import OUTPUT_TYPE
     from pipefunc.cache import _CacheBase
 
     from ._progress import Status
@@ -655,40 +654,13 @@ def _pick_and_validate_ragged_producer(
     return ragged_rows, raw_regular
 
 
-@dataclass(frozen=True, slots=True)
-class _PickedRaggedCache:
-    output_name: OUTPUT_TYPE
-    output_picker_key: Any
-    ragged_rows: dict[str, tuple[list[Any], bool]]
-    raw_regular: dict[str, Any]
-
-
 def _output_picker_key(picker: Callable[[Any, str], Any] | None) -> Any:
     if picker is None:
         return None
     try:
-        return ("cloudpickle", cloudpickle.dumps(picker))
+        return ("cloudpickle", hashlib.sha256(cloudpickle.dumps(picker)).hexdigest())
     except Exception:  # noqa: BLE001
         return ("id", id(picker))
-
-
-def _contains_iterator(obj: Any, _seen: set[int] | None = None) -> bool:
-    if isinstance(obj, (str, bytes, bytearray)):
-        return False
-    if isinstance(obj, Iterator):
-        return True
-    if not isinstance(obj, (dict, list, tuple, set, frozenset)):
-        return False
-    seen = set() if _seen is None else _seen
-    obj_id = id(obj)
-    if obj_id in seen:
-        return False
-    seen.add(obj_id)
-    if isinstance(obj, dict):
-        return any(
-            _contains_iterator(k, seen) or _contains_iterator(v, seen) for k, v in obj.items()
-        )
-    return any(_contains_iterator(item, seen) for item in obj)
 
 
 def _copy_picked_ragged(
@@ -715,15 +687,18 @@ def _call_and_validate_ragged_producer(
         )
         return _pick_and_validate_ragged_producer(func, ms, raw_output, error_handling)
 
-    cache_key = (func._cache_id, error_handling, to_hashable(selected_kwargs))
+    cache_key = (
+        "_pipefunc_ragged_producer",
+        func._cache_id,
+        func.output_name,
+        tuple(sorted(ms.ragged_output_names)),
+        _output_picker_key(func._output_picker),
+        error_handling,
+        to_hashable(selected_kwargs),
+    )
     if cache_key in cache:
-        cached = cache.get(cache_key)
-        if isinstance(cached, _PickedRaggedCache):
-            picker_key = _output_picker_key(func._output_picker)
-            if cached.output_name == func.output_name and cached.output_picker_key == picker_key:
-                return _copy_picked_ragged(cached.ragged_rows, cached.raw_regular)
-        else:
-            return _pick_and_validate_ragged_producer(func, ms, cached, error_handling)
+        cached_ragged, cached_regular = cache.get(cache_key)
+        return _copy_picked_ragged(cached_ragged, cached_regular)
 
     if isinstance(cache, HybridCache):
         t = time.monotonic()
@@ -732,23 +707,13 @@ def _call_and_validate_ragged_producer(
         if ctx.mode == "continue" and ctx.error_info
         else _call_user(func, selected_kwargs, ctx)
     )
-    has_iter = _contains_iterator(raw_output)
     ragged_rows, raw_regular = _pick_and_validate_ragged_producer(
         func,
         ms,
         raw_output,
         error_handling,
     )
-    to_store: Any = (
-        _PickedRaggedCache(
-            output_name=func.output_name,
-            output_picker_key=_output_picker_key(func._output_picker),
-            ragged_rows={k: (list(rows), is_err) for k, (rows, is_err) in ragged_rows.items()},
-            raw_regular=dict(raw_regular),
-        )
-        if has_iter
-        else raw_output
-    )
+    to_store = _copy_picked_ragged(ragged_rows, raw_regular)
     if isinstance(cache, HybridCache):
         cache.put(cache_key, to_store, time.monotonic() - t)
     else:

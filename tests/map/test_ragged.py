@@ -8,9 +8,11 @@ import contextlib
 import functools
 import importlib.machinery
 import importlib.util
+import json
 import sys
 import types
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import cloudpickle
@@ -31,7 +33,7 @@ from pipefunc.map import (
     RaggedArray as MapRaggedArray,
 )
 from pipefunc.map._adaptive_scheduler_slurm_executor import _resources_from_process_index
-from pipefunc.map._mapspec import analyze_ragged_mapspecs
+from pipefunc.map._mapspec import _mapspec_axes_positional, analyze_ragged_mapspecs
 from pipefunc.map._ragged import RaggedLayout, validate_ragged_row
 from pipefunc.map._run import _run_iteration_and_process
 from pipefunc.map._run_ragged import (
@@ -982,7 +984,7 @@ def test_cache_replayable_with_output_picker(cache_type: str) -> None:
 
 
 def test_producer_cache_respects_swapped_output_picker() -> None:
-    """Swapping output_picker via Pipeline.replace replays cached raw output through new picker."""
+    """Swapping output_picker via Pipeline.replace misses old picker's cache key and recomputes."""
     calls = {"n": 0}
 
     @pipefunc(
@@ -1001,7 +1003,92 @@ def test_producer_cache_respects_swapped_output_picker() -> None:
 
     pipeline.replace(make_pair.copy(output_picker=lambda r, n: r[1] if n == "a" else r[0]))
     res2 = _map_dict(pipeline, {"x": [0]})
-    assert (calls["n"], res2["a"].output.to_list(), res2["b"].output.to_list()) == (1, [[2]], [[1]])
+    assert (calls["n"], res2["a"].output.to_list(), res2["b"].output.to_list()) == (2, [[2]], [[1]])
+
+    # Same swapped picker hits cache on subsequent runs
+    res3 = _map_dict(pipeline, {"x": [0]})
+    assert (calls["n"], res3["a"].output.to_list(), res3["b"].output.to_list()) == (2, [[2]], [[1]])
+
+
+@dataclass
+class _IterContainer:
+    chunks: Any
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "hybrid", "lru", "disk"])
+def test_producer_cache_dataclass_iterator_all_cache_types(
+    cache_type: str,
+    tmp_path: Path,
+) -> None:
+    """Custom container holding a single-pass iterator caches picked rows across all cache types."""
+    calls = 0
+
+    @pipefunc(
+        output_name="chunks",
+        mapspec="x[i] -> chunks[i, j*]",
+        cache=True,
+        output_picker=lambda r, _n: list(r.chunks),
+    )
+    def make_rows(x: int) -> _IterContainer:
+        nonlocal calls
+        calls += 1
+        return _IterContainer(chunks=iter(range(x)))
+
+    cache_kwargs = {"cache_dir": tmp_path / "cache"} if cache_type == "disk" else None
+    pipeline = Pipeline([make_rows], cache_type=cache_type, cache_kwargs=cache_kwargs)  # type: ignore[arg-type]
+    for _ in range(2):
+        res = _map_dict(pipeline, {"x": [2, 2]})
+        assert calls == 1
+        assert res["chunks"].output.to_list() == [[0, 1], [0, 1]]
+
+
+def test_producer_cache_isolated_across_pipeline_replace() -> None:
+    """Ragged producer cache namespace does not collide on sibling-ragged swap or regular switch."""
+
+    # 1. Changing which sibling output is ragged must not collide (no KeyError)
+    @pipefunc(
+        output_name=("a", "b"),
+        mapspec="x[i] -> a[i, j*], b[i]",
+        cache=True,
+        output_picker=lambda r, n: list(r[n]),
+    )
+    def pair_prod(x: int) -> dict[str, Any]:
+        return {"a": iter(range(x)), "b": iter(range(x + 1))}
+
+    p_swap = Pipeline([pair_prod], cache_type="simple")
+    res1 = _map_dict(p_swap, {"x": [2]})
+    assert res1["a"].output.to_list() == [[0, 1]]
+    assert res1["b"].output.tolist() == [[0, 1, 2]]
+
+    p_swap.replace(pair_prod.copy(mapspec="x[i] -> a[i], b[i, j*]"))
+    res2 = _map_dict(p_swap, {"x": [2]})
+    assert res2["a"].output.tolist() == [[0, 1]]
+    assert res2["b"].output.to_list() == [[0, 1, 2]]
+
+    # 2. Switching a ragged producer to a regular MapSpec must not leak internal cache entries
+    seen_types: list[type] = []
+
+    def regular_picker(result: Any, name: str) -> Any:
+        seen_types.append(type(result))
+        return list(result[name])
+
+    @pipefunc(
+        output_name="a",
+        mapspec="x[i] -> a[i, j*]",
+        cache=True,
+        output_picker=regular_picker,
+    )
+    def single_prod(x: int) -> dict[str, Any]:
+        return {"a": iter(range(x))}
+
+    p_reg = Pipeline([single_prod], cache_type="simple")
+    res_rag = _map_dict(p_reg, {"x": [2]})
+    assert res_rag["a"].output.to_list() == [[0, 1]]
+
+    p_reg.replace(single_prod.copy(mapspec="x[i] -> a[i]"))
+    res_reg = _map_dict(p_reg, {"x": [2]})
+    assert res_reg["a"].output.tolist() == [[0, 1]]
+    assert seen_types == [dict, dict]
 
 
 @pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
@@ -1238,8 +1325,83 @@ def test_subpipeline_cut_with_mapped_leading_broadcast_axis() -> None:
         Pipeline([bad_reorder])
 
 
+def test_subpipeline_cut_join_with_mapped_leading_broadcast_axis() -> None:
+    """Subpipeline cuts joining r[k, i, j*] and b[i, j*] refine static root parent_axes cleanly."""
+    make_b = pipefunc(output_name="b", mapspec="x[i] -> b[i, j*]")(
+        lambda x: [v * 100 for v in range(1, x + 1)],
+    )
+    broadcast_r = pipefunc(output_name="r", mapspec="a[i, j*], p[k] -> r[k, i, j*]")(
+        lambda a, p: p * 10 + a,
+    )
+    join_o = pipefunc(output_name="o", mapspec="r[k, i, j*], b[i, j*] -> o[k, i, j*]")(
+        lambda r, b: r + b,
+    )
+
+    # 1. Direct join cut
+    full = Pipeline([_range_from_x, make_b, broadcast_r, join_o])
+    full_res = full.map({"x": [2, 0, 1], "p": [1, 2]}, parallel=False)
+    sub = full.subpipeline(inputs={"r", "b"}, output_names={"o"})
+    sub_res = sub.map({"r": full_res["r"].output, "b": full_res["b"].output}, parallel=False)
+    assert sub_res["o"].output == full_res["o"].output
+    sub_list_res = sub.map(
+        {"r": full_res["r"].output, "b": full_res["b"].output.to_list()},
+        parallel=False,
+    )
+    assert sub_list_res["o"].output == full_res["o"].output
+
+    # 2. Multi-step join cut: r[k, i, j*] -> mid[k, i, j*], mid + b -> o
+    mid_fn = pipefunc(output_name="mid", mapspec="r[k, i, j*] -> mid[k, i, j*]")(lambda r: r * 2)
+    join_mid = pipefunc(output_name="o", mapspec="mid[k, i, j*], b[i, j*] -> o[k, i, j*]")(
+        lambda mid, b: mid + b,
+    )
+    full_ms = Pipeline([_range_from_x, make_b, broadcast_r, mid_fn, join_mid])
+    full_ms_res = full_ms.map({"x": [2, 0, 1], "p": [1, 2]}, parallel=False)
+    sub_ms = full_ms.subpipeline(inputs={"r", "b"}, output_names={"o"})
+    sub_ms_res = sub_ms.map(
+        {"r": full_ms_res["r"].output, "b": full_ms_res["b"].output},
+        parallel=False,
+    )
+    assert sub_ms_res["o"].output == full_ms_res["o"].output
+
+    # 3. Disjoint static roots still raise incompatible parent axes
+    disjoint = pipefunc(output_name="o", mapspec="a[i, j*], b[k, j*] -> o[i, k, j*]")(
+        lambda a, b: a + b,
+    )
+    with pytest.raises(ValueError, match="incompatible parent axes"):
+        Pipeline([disjoint])
+
+    # 4. Reversed static parent order still raises incompatible parent axes
+    reversed_join = pipefunc(output_name="o", mapspec="a[i, k, j*], b[k, i, j*] -> o[i, k, j*]")(
+        lambda a, b: a + b,
+    )
+    with pytest.raises(ValueError, match="incompatible parent axes"):
+        Pipeline([reversed_join])
+
+    # 5. Runtime incompatible RaggedArrays (parent_axes=('k', 'i') vs ('i',)) still raise
+    ra_ki = RaggedArray.from_nested(
+        [[[1, 2], [], [3]], [[4, 5], [], [6]]],
+        parent_axes=("k", "i"),
+        ragged_axis="j",
+    )
+    ra_i = RaggedArray.from_lists([[10, 20], [], [30]], parent_axes=("i",), ragged_axis="j")
+    with pytest.raises(ValueError, match="incompatible parent axes"):
+        sub.map({"r": ra_ki, "b": ra_i}, parallel=False)
+
+
 def test_leading_slice_mapspec_axes_and_fixed_indices() -> None:
-    """mapspec_axes preserves positional None holes on leading slices and supports fixed_indices."""
+    """Public mapspec_axes excludes None holes while internal positional helper preserves them."""
+    # Regular reducer x[i, :] -> s[i] preserves exact origin/main mapspec_axes & fixed_indices
+    reducer = pipefunc(output_name="s", mapspec="x[i, :] -> s[i]")(lambda x: int(np.sum(x)))
+    p_reg = Pipeline([reducer])
+    assert p_reg.mapspec_axes == {"x": ("i",), "s": ("i",)}
+    assert ",".join(p_reg.mapspec_axes["x"]) == "i"
+    assert _mapspec_axes_positional(p_reg.mapspecs()) == {"x": ("i", None), "s": ("i",)}
+    res_reg = p_reg.map({"x": np.array([[1, 2], [3, 4]])}, fixed_indices={"i": 1}, parallel=False)
+    assert res_reg["s"].output[1] == 7
+    with pytest.raises(ValueError, match="Expected 2D"):
+        p_reg.map({"x": [1, 2]}, fixed_indices={"i": 0}, parallel=False)
+
+    # Leading slice resp[:, i, j*] -> out[i, j*] works cleanly without KeyError or None in public API
     broadcast_step = pipefunc(output_name="resp", mapspec="p[k], a[i, j*] -> resp[k, i, j*]")(
         lambda p, a: p * 10 + a,
     )
@@ -1251,7 +1413,9 @@ def test_leading_slice_mapspec_axes_and_fixed_indices() -> None:
     full_res = full.map({"x": [2, 0, 1], "p": [1, 2, 3]}, parallel=False)
 
     sub = full.subpipeline(inputs={"resp"}, output_names={"out"})
-    assert sub.mapspec_axes == {"resp": (None, "i", "j"), "out": ("i", "j")}
+    assert sub.mapspec_axes == {"resp": ("i", "j"), "out": ("i", "j")}
+    assert ",".join(sub.mapspec_axes["resp"]) == "i,j"
+    assert _mapspec_axes_positional(sub.mapspecs()) == {"resp": (None, "i", "j"), "out": ("i", "j")}
 
     fixed_res = sub.map(
         {"resp": full_res["resp"].output},
@@ -1367,6 +1531,129 @@ def test_pydantic_model_extra_axis_ragged_json_roundtrip() -> None:
         res_direct = pipeline.map({"v": ra}, parallel=False)["g"].output
         res_rt = pipeline.map(roundtripped, parallel=False)["g"].output
         assert res_rt == res_direct
+
+
+def test_pydantic_model_ragged_object_and_masked_json_roundtrip() -> None:
+    """Pydantic JSON roundtrip preserves object dtype and MaskedArray data/mask."""
+    pytest.importorskip("pydantic")
+
+    # 1. Heterogeneous object extra-axis RaggedArray (v: int | str) keeps exact Python types
+    @pipefunc(output_name="g", mapspec="v[i, j*, k] -> g[i, j*, k]")
+    def identity_union(v: int | str) -> int | str:
+        return v
+
+    p_obj = Pipeline([identity_union])
+    ModelObj = p_obj.pydantic_model()  # noqa: N806
+    assert "v" in ModelObj.model_json_schema()["properties"]
+    obj_flat = np.empty((2, 2), dtype=object)
+    obj_flat[0, 0], obj_flat[0, 1] = 1, "blue"
+    obj_flat[1, 0], obj_flat[1, 1] = 2, "red"
+    ra_obj = RaggedArray(
+        obj_flat,
+        RaggedLayout.from_lengths(("i",), (2,), "j", [1, 1]),
+        logical_axes=("i", "j", "k"),
+        extra_axes=("k",),
+    )
+    rt_obj: Any = ModelObj.model_validate_json(ModelObj(v=ra_obj).model_dump_json())
+    assert isinstance(rt_obj.v, RaggedArray)
+    assert type(rt_obj.v.flat_data[0, 0]) is int
+    assert type(rt_obj.v.flat_data[0, 1]) is str
+    assert rt_obj.v.flat_data[0, 0] == 1
+    assert rt_obj.v.flat_data[0, 1] == "blue"
+    assert rt_obj.v == ra_obj
+
+    # 2. Masked integer RaggedArray (both pure parent+ragged and extra-axis, plus empty masked)
+    @pipefunc(output_name="b", mapspec="a[i, j*] -> b[i, j*]")
+    def inc_int(a: int) -> int:
+        return a + 1
+
+    ModelPure = Pipeline([inc_int]).pydantic_model()  # noqa: N806
+    masked_pure = RaggedArray(
+        np.ma.array([10, 20, 30], mask=[False, True, False], dtype=int),
+        RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1]),
+        logical_axes=("i", "j"),
+        extra_axes=(),
+    )
+    rt_pure: Any = ModelPure.model_validate_json(ModelPure(a=masked_pure).model_dump_json())
+    assert isinstance(rt_pure.a, RaggedArray)
+    assert isinstance(rt_pure.a.flat_data, np.ma.MaskedArray)
+    assert np.array_equal(np.ma.getdata(rt_pure.a.flat_data), [10, 20, 30])
+    assert np.array_equal(np.ma.getmaskarray(rt_pure.a.flat_data), [False, True, False])
+    assert rt_pure.a == masked_pure
+
+    @pipefunc(output_name="g", mapspec="v[i, j*, k] -> g[i, j*, k]")
+    def scale_int(v: int) -> int:
+        return v * 2
+
+    ModelExtra = Pipeline([scale_int]).pydantic_model()  # noqa: N806
+    for masked_extra in (
+        RaggedArray(
+            np.ma.array([[1, 2], [3, 4]], mask=[[False, True], [True, False]], dtype=int),
+            RaggedLayout.from_lengths(("i",), (2,), "j", [2, 0]),
+            logical_axes=("i", "j", "k"),
+            extra_axes=("k",),
+        ),
+        RaggedArray(
+            np.ma.MaskedArray(np.empty((0, 2), dtype=int), mask=np.empty((0, 2), dtype=bool)),
+            RaggedLayout.from_lengths(("i",), (2,), "j", [0, 0]),
+            logical_axes=("i", "j", "k"),
+            extra_axes=("k",),
+        ),
+    ):
+        rt_me: Any = ModelExtra.model_validate_json(ModelExtra(v=masked_extra).model_dump_json())
+        assert isinstance(rt_me.v, RaggedArray)
+        assert isinstance(rt_me.v.flat_data, np.ma.MaskedArray)
+        assert rt_me.v.flat_data.shape == masked_extra.flat_data.shape
+        assert np.array_equal(
+            np.ma.getmaskarray(rt_me.v.flat_data),
+            np.ma.getmaskarray(masked_extra.flat_data),
+        )
+        assert rt_me.v == masked_extra
+
+
+def test_pydantic_model_ragged_runtime_broadcast_and_dos_guard() -> None:
+    """Pydantic JSON roundtrip handles dynamic broadcast axes and rejects huge values_shape."""
+    pydantic = pytest.importorskip("pydantic")
+
+    # 1. Runtime broadcast axis k on v[k, i, j*] -> b[k, i, j*] roundtrips dynamically
+    @pipefunc(output_name="b", mapspec="v[k, i, j*] -> b[k, i, j*]")
+    def add_one(v: int) -> int:
+        return v + 1
+
+    p_bcast = Pipeline([add_one])
+    ModelBcast = p_bcast.pydantic_model()  # noqa: N806
+    ra_bcast = RaggedArray(
+        np.array([[1, 10], [2, 20], [3, 30]], dtype=int),
+        RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1]),
+        logical_axes=("k", "i", "j"),
+        extra_axes=("k",),
+    )
+    rt_bcast: Any = ModelBcast.model_validate_json(ModelBcast(v=ra_bcast).model_dump_json())
+    assert isinstance(rt_bcast.v, RaggedArray)
+    assert rt_bcast.v.parent_axes == ("i",)
+    assert rt_bcast.v.extra_axes == ("k",)
+    assert rt_bcast.v.total == 3
+    assert rt_bcast.v == ra_bcast
+    res_rt_bcast = p_bcast.map(rt_bcast, parallel=False)["b"].output
+    res_direct_bcast = p_bcast.map({"v": ra_bcast}, parallel=False)["b"].output
+    assert res_rt_bcast == res_direct_bcast
+
+    # 2. Malformed huge values_shape raises ValidationError immediately without allocating memory
+    for dtype in (None, "object"):
+        bad_payload: dict[str, Any] = {
+            "values": [],
+            "values_shape": [10**9, 10**9],
+            "offsets": [0, 10**9],
+            "parent_shape": [1],
+            "parent_axes": ["i"],
+            "ragged_axis": "j",
+            "logical_axes": ["i", "j", "k"],
+            "extra_axes": ["k"],
+        }
+        if dtype is not None:
+            bad_payload["dtype"] = dtype
+        with pytest.raises(pydantic.ValidationError):
+            ModelBcast.model_validate_json(json.dumps({"v": bad_payload}))
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

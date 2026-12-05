@@ -8,7 +8,7 @@ from pipefunc._pipeline._pydantic import maybe_pydantic_model_to_dict
 from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_in_ipynb
 
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
-from ._mapspec import validate_consistent_axes
+from ._mapspec import _mapspec_axes_positional, validate_consistent_axes
 from ._progress import init_tracker
 from ._result import ResultDict
 from ._run_info import RunInfo, _construct_internal_shapes
@@ -253,6 +253,13 @@ def _validate_fixed_ragged_axes(
     return ragged_meta
 
 
+def _trim_trailing_none(axes: tuple[str | None, ...]) -> tuple[str | None, ...]:
+    end = len(axes)
+    while end > 0 and axes[end - 1] is None:
+        end -= 1
+    return axes[:end]
+
+
 def _validate_fixed_indices(
     fixed_indices: dict[str, int | slice] | None,
     inputs: dict[str, Any],
@@ -264,15 +271,17 @@ def _validate_fixed_indices(
         return
     ragged_meta = _validate_fixed_ragged_axes(fixed_indices, inputs, pipeline, ragged_meta)
     extra = set(fixed_indices)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_positional(pipeline.mapspecs())
     for parameter, axes_ in axes.items():
-        for axis in axes_:
-            if axis is not None and axis in fixed_indices:
-                extra.discard(axis)
+        extra.difference_update(ax for ax in axes_ if ax is not None)
         if parameter in inputs:
             param_axes: tuple[str | None, ...] = (
-                ragged_meta[parameter].logical_axes if parameter in ragged_meta else axes_
+                ragged_meta[parameter].logical_axes
+                if parameter in ragged_meta
+                else _trim_trailing_none(axes_)
             )
+            if not param_axes:
+                continue
             key = tuple(
                 fixed_indices.get(axis, slice(None)) if axis is not None else slice(None)
                 for axis in param_axes
@@ -300,7 +309,7 @@ def _reduced_axes(pipeline: Pipeline) -> dict[str, set[str]]:
     # TODO: check the overlap between this an `independent_axes_in_mapspecs`.
     # It might be that this function could be used instead.
     reduced_axes: dict[str, set[str]] = defaultdict(set)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_positional(pipeline.mapspecs())
     for name in pipeline.mapspec_names:
         for func in pipeline.functions:
             if _is_parameter_reduced_by_function(func, name):

@@ -17,8 +17,8 @@ from ._load import _load_output_from_store, maybe_load_data
 from ._mapspec import (
     MapSpec,
     RaggedArrayMeta,
+    _mapspec_axes_positional,
     analyze_ragged_mapspecs,
-    mapspec_axes,
     trace_dependencies,
 )
 from ._ragged import RaggedArray, RaggedLayout
@@ -181,7 +181,7 @@ def _build_context(
             }
             if missing_ragged_defaults:
                 effective_inputs = {**inputs, **missing_ragged_defaults}
-    axes_map = mapspec_axes(mapspecs)
+    axes_map = _mapspec_axes_positional(mapspecs)
     reg = _RaggedDomainRegistry(
         {ax for axes in axes_map.values() for ax in axes if ax is not None} | produced,
     )
@@ -426,10 +426,9 @@ def _xarray_ragged(output_name: str, data: RaggedArray, ctx: _XarrayContext) -> 
     flat = _reshape_if_needed(data.flat_data, len(dims))
     da = xr.DataArray(flat, coords=coords, dims=dims, name=output_name)
     da.attrs[_RAGGED_DOMAINS_ATTR] = {domain.dim_name: domain}
-    da.attrs[_RAGGED_ORIG_DIMS_ATTR] = {
-        output_name: dims,
-        **{str(c): tuple(str(d) for d in da.coords[c].dims) for c in da.coords},
-    }
+    da.attrs[_RAGGED_ORIG_DIMS_ATTR] = dims
+    for c in da.coords:
+        da.coords[c].attrs[_RAGGED_ORIG_DIMS_ATTR] = tuple(str(d) for d in da.coords[c].dims)
     return da
 
 
@@ -495,6 +494,7 @@ def _xarray_dataset(
     for da in to_merge:
         ragged_domains.update(da.attrs.get(_RAGGED_DOMAINS_ATTR, {}))
     ds = xr.merge(to_merge, compat="override")
+    ds.attrs.pop(_RAGGED_ORIG_DIMS_ATTR, None)
     if ragged_domains:
         ds.attrs[_RAGGED_DOMAINS_ATTR] = ragged_domains
         taken = (
@@ -515,7 +515,6 @@ def _xarray_dataset(
             ds.attrs[_REGULAR_POS_ATTR] = reg_pos_coords
     else:
         ds.attrs.pop(_RAGGED_DOMAINS_ATTR, None)
-        ds.attrs.pop(_RAGGED_ORIG_DIMS_ATTR, None)
 
     for name in single_outputs:
         array = _maybe_to_array(data_loader(name))
@@ -527,17 +526,23 @@ def _xarray_dataset(
             ds[name] = ((), scalar)
 
     if ragged_domains:
-        ds.attrs[_RAGGED_ORIG_DIMS_ATTR] = {
-            str(name): tuple(str(d) for d in var.dims)
-            for name, var in itertools.chain(ds.data_vars.items(), ds.coords.items())
-        }
+        for var in ds.variables.values():
+            var.attrs[_RAGGED_ORIG_DIMS_ATTR] = tuple(str(d) for d in var.dims)
     return ds
 
 
+def _raw_ragged_domains(ds: xr.Dataset) -> dict[Any, Any]:
+    raw: dict[Any, Any] = {}
+    if isinstance(ds_raw := ds.attrs.get(_RAGGED_DOMAINS_ATTR), dict):
+        raw.update(ds_raw)
+    for var in ds.data_vars.values():
+        if isinstance(var_raw := var.attrs.get(_RAGGED_DOMAINS_ATTR), dict):
+            raw.update(var_raw)
+    return raw
+
+
 def _get_ragged_domains(ds: xr.Dataset) -> dict[str, _RaggedDomain]:
-    raw = ds.attrs.get(_RAGGED_DOMAINS_ATTR)
-    if not isinstance(raw, dict):
-        return {}
+    raw = _raw_ragged_domains(ds)
     return {
         d: dom
         for d, dom in raw.items()
@@ -560,11 +565,9 @@ def _get_regular_pos_coords(ds: xr.Dataset) -> dict[str, tuple[str, int]]:
 
 def _internal_pos_coord_names(ds: xr.Dataset) -> set[str]:
     names: set[str] = set()
-    raw_domains = ds.attrs.get(_RAGGED_DOMAINS_ATTR)
-    if isinstance(raw_domains, dict):
-        for dom in raw_domains.values():
-            if isinstance(dom, _RaggedDomain) and dom.pos_coord_name:
-                names.add(dom.pos_coord_name)
+    for dom in _raw_ragged_domains(ds).values():
+        if isinstance(dom, _RaggedDomain) and dom.pos_coord_name:
+            names.add(dom.pos_coord_name)
     for pos_name, _orig_size in _get_regular_pos_coords(ds).values():
         names.add(pos_name)
     return names
@@ -940,6 +943,16 @@ def _partition_dataset_vars(
     return scalar_vars, reg + [ragged_groups[k] for k in sorted(ragged_groups)]
 
 
+def _recorded_orig_dims(
+    var: xr.DataArray,
+    fallback: tuple[str, ...] | None = None,
+) -> tuple[str, ...] | None:
+    raw = var.attrs.get(_RAGGED_ORIG_DIMS_ATTR)
+    if isinstance(raw, (tuple, list)):
+        return tuple(str(d) for d in raw)
+    return fallback
+
+
 def _expand_collapsed_var(
     var: xr.DataArray,
     recorded_dims: tuple[str, ...] | None,
@@ -984,16 +997,14 @@ def _normalize_collapsed_dims(
     if not collapsed:
         return ds
 
-    raw_orig = ds.attrs.get(_RAGGED_ORIG_DIMS_ATTR)
-    orig_dims: dict[str, tuple[str, ...]] = raw_orig if isinstance(raw_orig, dict) else {}
     new_data_vars = {
-        str(name): _expand_collapsed_var(var, orig_dims.get(str(name)), collapsed)
+        str(name): _expand_collapsed_var(var, _recorded_orig_dims(var), collapsed)
         for name, var in ds.data_vars.items()
     }
     new_coords = {
         str(name): _expand_collapsed_var(
             var,
-            orig_dims.get(str(name), pos_fallback.get(str(name))),
+            _recorded_orig_dims(var, pos_fallback.get(str(name))),
             collapsed,
         )
         for name, var in ds.coords.items()

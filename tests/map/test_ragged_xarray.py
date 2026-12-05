@@ -516,6 +516,90 @@ def test_xarray_scalar_isel_preserves_parent_alignment(
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
+def test_xarray_scalar_isel_after_rename(
+    tmp_path: Path,
+    backend: Literal["pandas", "polars"],
+) -> None:
+    """Renaming ragged variables before scalar isel preserves parent alignment and NaNs."""
+
+    @pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")
+    def make_rows(x: int) -> list[int]:
+        return [10, 20] if x == 0 else [30]
+
+    @pipefunc(output_name="summary", mapspec="rows[i, :] -> summary[i]")
+    def summarize(rows: np.ndarray) -> int:
+        return int(np.sum(rows))
+
+    @pipefunc(output_name="total")
+    def count_total(rows: RaggedArray) -> int:
+        return rows.total
+
+    pipeline = Pipeline([make_rows, summarize, count_total])
+    results = _map_disk(pipeline, {"x": [0, 1]}, tmp_path)
+    ds = results.to_xarray()
+    assert "_pipefunc_orig_dims" not in ds.attrs
+
+    # 1. ds.rename({"rows": "values"}).isel({"i:j*": 0}) aligns values with parent 0 only
+    df_r0 = _dataset_to_dataframe(
+        ds.rename({"rows": "values"}).isel({"i:j*": 0}),
+        backend=backend,
+    )
+    assert len(df_r0) == 2
+    by_x = dict(
+        zip(
+            _col(df_r0, "x"),
+            zip(
+                _col(df_r0, "values"),
+                _col(df_r0, "j"),
+                _col(df_r0, "summary"),
+                _col(df_r0, "total"),
+            ),
+        ),
+    )
+    assert by_x[0] == (10, 0, 30, 3)
+    assert _is_missing(by_x[1][0])
+    assert _is_missing(by_x[1][1])
+    assert by_x[1][2:] == (30, 3)
+
+    # 2. ds.rename({"rows": "values"}).isel(i=0) aligns summary with parent 0 only
+    df_i0 = _dataset_to_dataframe(
+        ds.rename({"rows": "values"}).isel(i=0),
+        backend=backend,
+    )
+    assert len(df_i0) == 3
+    assert _col(df_i0, "total") == [3, 3, 3]
+    rows_i0 = list(
+        zip(
+            _col(df_i0, "x"),
+            _col(df_i0, "j"),
+            _col(df_i0, "values"),
+            _col(df_i0, "summary"),
+        ),
+    )
+    x0_rows = [r for r in rows_i0 if r[0] == 0]
+    x1_rows = [r for r in rows_i0 if r[0] == 1]
+    assert x0_rows == [(0, 0, 10, 30), (0, 1, 20, 30)]
+    assert len(x1_rows) == 1
+    assert x1_rows[0][:3] == (1, 0, 30)
+    assert _is_missing(x1_rows[0][3])
+
+    # 3. DataArray.rename("values").to_dataset().isel({"i:j*": 0}) preserves alignment cleanly
+    for da in (
+        ds["rows"],
+        load_xarray("rows", pipeline.mapspecs(), {"x": [0, 1]}, run_folder=tmp_path),
+    ):
+        df_da = _dataset_to_dataframe(
+            da.rename("values").to_dataset().isel({"i:j*": 0}),
+            backend=backend,
+        )
+        assert len(df_da) == 1
+        assert not any(c.startswith("__pipefunc_pos_") for c in df_da.columns)
+        assert _col(df_da, "x") == [0]
+        assert _col(df_da, "j") == [0]
+        assert _col(df_da, "values") == [10]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
 def test_leading_slice_ragged_xarray_and_dataframe(
     backend: Literal["pandas", "polars"],
 ) -> None:
