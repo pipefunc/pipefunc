@@ -29,13 +29,14 @@ from ._ragged_io import (
 from ._result import DirectValue
 from ._shapes import (
     _coerce_root_ragged_input,
+    _map_shapes,
     analyze_pipeline_ragged_meta,
     external_shape_from_mask,
     extract_root_ragged_inputs,
     has_ragged_activity,
     internal_shape_from_mask,
     logical_shape_for_ragged,
-    map_shapes,
+    map_shapes,  # noqa: F401
     map_shapes_with_logical,
     normalize_ragged_inputs,
     resolve_ragged_shapes,
@@ -48,6 +49,7 @@ from ._storage_array._file import FileArray as StorageFileArray
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from collections.abc import Set as AbstractSet
     from concurrent.futures import Executor
 
     from pipefunc import Pipeline
@@ -161,15 +163,12 @@ class RunInfo:
             ragged_meta=ragged_meta,
         )
         if computed_shapes is None:
-            if not ragged_meta:
-                shapes, masks = map_shapes(pipeline, inputs, internal_shapes)
-            else:
-                shapes, masks = map_shapes_with_logical(
-                    pipeline,
-                    inputs,
-                    internal_shapes,
-                    ragged_meta=ragged_meta,
-                )[0]
+            shapes, masks = _map_shapes(
+                pipeline,
+                inputs,
+                internal_shapes,
+                ragged_meta=ragged_meta,
+            )
         else:
             shapes, masks = computed_shapes
         resolved_shapes = shapes.copy()
@@ -263,10 +262,10 @@ class RunInfo:
             self.defaults,
         ):
             return {}
-        unwrapped_inputs = {
-            k: (v.load() if k in self.ragged_layouts and isinstance(v, FileValue) else v)
-            for k, v in self.inputs.items()
-        }
+        unwrapped_inputs = _unwrap_spilled_ragged_inputs(
+            self.inputs,
+            self.ragged_layouts.keys(),
+        )
         root_ragged = extract_root_ragged_inputs(
             set(unwrapped_inputs) | set(self.defaults),
             unwrapped_inputs,
@@ -731,6 +730,20 @@ def _cleanup_run_folder(run_folder: Path) -> None:
     shutil.rmtree(run_folder, ignore_errors=True)
 
 
+def _unwrap_spilled_ragged_inputs(
+    inputs_dict: dict[str, Any],
+    ragged_keys: AbstractSet[str],
+) -> dict[str, Any]:
+    if not ragged_keys or not any(
+        k in ragged_keys and isinstance(v, FileValue) for k, v in inputs_dict.items()
+    ):
+        return inputs_dict
+    return {
+        k: (v.load() if k in ragged_keys and isinstance(v, FileValue) else v)
+        for k, v in inputs_dict.items()
+    }
+
+
 def _validate_dict_equality(  # pragma: no cover
     name: str,
     new_dict: dict[str, Any],
@@ -1070,8 +1083,19 @@ def _compare_to_previous_run_info(
     if resume_validation == "skip":
         return old, computed_shapes
 
-    # Validate inputs
-    if not _validate_dict_equality("inputs", inputs, old.inputs, resume_validation, verbose=True):
+    # Validate inputs (unwrap Slurm-spilled FileValue wrappers for ragged inputs)
+    cmp_inputs = _unwrap_spilled_ragged_inputs(
+        inputs,
+        ragged_meta.keys() if ragged_meta else frozenset(),
+    )
+    cmp_old_inputs = _unwrap_spilled_ragged_inputs(old.inputs, old.ragged_layouts.keys())
+    if not _validate_dict_equality(
+        "inputs",
+        cmp_inputs,
+        cmp_old_inputs,
+        resume_validation,
+        verbose=True,
+    ):
         return old, computed_shapes
 
     # Validate defaults

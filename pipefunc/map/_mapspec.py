@@ -729,15 +729,17 @@ def mapspec_dimensions(mapspecs: list[MapSpec]) -> dict[str, int]:
     }
 
 
-def mapspec_axes(mapspecs: list[MapSpec]) -> dict[str, tuple[str, ...]]:
+def mapspec_axes(mapspecs: list[MapSpec]) -> dict[str, tuple[str | None, ...]]:
     """Return the axes for each array parameter in the pipeline."""
+    ndims: dict[str, int] = {}
     axes: dict[str, dict[int, str]] = defaultdict(dict)
     for mapspec in mapspecs:
         for arrayspec in itertools.chain(mapspec.inputs, mapspec.outputs):
+            ndims[arrayspec.name] = len(arrayspec.axes)
             for i, axis in enumerate(arrayspec.axes):
                 if axis is not None:
                     axes[arrayspec.name][i] = axis
-    return {name: tuple(dct[i] for i in range(len(dct))) for name, dct in axes.items()}
+    return {name: tuple(axes[name].get(i) for i in range(ndim)) for name, ndim in ndims.items()}
 
 
 def _validate_shapes(
@@ -837,7 +839,7 @@ def trace_dependencies(mapspecs: list[MapSpec]) -> dict[str, dict[str, tuple[str
     axes = mapspec_axes(mapspecs)
 
     def order_like_mapspec_axes(name: str, axes_set: set[str]) -> tuple[str, ...]:
-        return tuple(i for i in axes[name] if i in axes_set)
+        return tuple(i for i in axes[name] if i is not None and i in axes_set)
 
     return {
         output_name: {name: order_like_mapspec_axes(name, axs) for name, axs in dct.items()}
@@ -985,6 +987,31 @@ def _logical_axes_for_spec(
     return tuple(out)
 
 
+def _downstream_axes_after_ragged(
+    root_name: str,
+    ragged_axis: str,
+    mapspecs: Sequence[MapSpec],
+) -> set[str]:
+    reachable: set[str] = {root_name}
+    axes_after: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for ms in mapspecs:
+            if not ms.is_ragged_consumer or ms.ragged_axis != ragged_axis:
+                continue
+            if not any(s.has_ragged and s.name in reachable for s in ms.inputs):
+                continue
+            for o in ms.outputs:
+                if o.has_ragged and o.ragged_axis == ragged_axis:
+                    o_r_pos = o.indices.index(ragged_axis)
+                    axes_after.update(o.indices[o_r_pos + 1 :])
+                    if o.name not in reachable:
+                        reachable.add(o.name)
+                        changed = True
+    return axes_after
+
+
 def _collect_root_ragged_meta(
     mapspecs: Sequence[MapSpec],
     all_axes: dict[str, dict[int, str]],
@@ -1010,13 +1037,21 @@ def _collect_root_ragged_meta(
                 if s2.axes[pos] is None
             }
             logical = _logical_axes_for_spec(spec, all_axes)
-            parent_axes = tuple(
+            candidates = tuple(
                 logical[pos]
                 for pos in range(r_pos)
                 if pos not in sliced_before and pos in all_axes.get(spec.name, {})
             )
-            if not parent_axes:
+            if not candidates:
                 msg = f"Column slicing across ragged axis '{r}*' is not supported in `{spec}`."
+                raise ValueError(msg)
+            axes_after = _downstream_axes_after_ragged(spec.name, r, mapspecs)
+            parent_axes = tuple(ax for ax in candidates if ax not in axes_after)
+            if not parent_axes:
+                msg = (
+                    f"Parent axis(es) {candidates} cannot appear after ragged axis '{r}*'"
+                    f" for root input `{spec}`."
+                )
                 raise ValueError(msg)
             extra_axes = tuple(ax for ax in logical if ax not in parent_axes and ax != r)
             meta[spec.name] = RaggedArrayMeta(

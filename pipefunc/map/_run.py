@@ -1001,7 +1001,6 @@ def _get_or_set_cache(
     cache: _CacheBase | None,
     ctx: ErrorContext,
     error_handling: Literal["raise", "continue"],
-    validate: Callable[[Any], None] | None = None,
 ) -> Any:
     """Compute with unified error guards and cache the result."""
     if cache is None:
@@ -1018,8 +1017,6 @@ def _get_or_set_cache(
         result = create_propagated_error(ctx.error_info, func, kwargs)
     else:
         result = _call_user(func, kwargs, ctx)
-    if validate is not None:
-        validate(result)
     if isinstance(cache, HybridCache):
         cache.put(cache_key, result, time.monotonic() - t)
     else:
@@ -2308,6 +2305,14 @@ def _reorder_chunk_outputs(
 ) -> list[Any]:
     if not chunk_tasks:
         return []
+    if sum(len(t.indices) for t in chunk_tasks) == len(missing) and all(
+        a == b
+        for a, b in zip(
+            itertools.chain.from_iterable(t.indices for t in chunk_tasks),
+            missing,
+        )
+    ):
+        return list(itertools.chain.from_iterable(chunk_outputs_list))
     by_index: dict[int, Any] = {
         idx: out
         for chunk_task, chunk_outputs in zip(chunk_tasks, chunk_outputs_list)

@@ -8,7 +8,7 @@ import json
 import multiprocessing
 import shutil
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pytest
@@ -107,7 +107,7 @@ def _map(
     inputs: dict[str, Any],
     run_folder: Path | None = None,
     *,
-    storage: str | dict[str, str] = "file_array",
+    storage: Any = "file_array",
     **extra: Any,
 ) -> Any:
     persist_memory = extra.pop("persist_memory", storage == "dict")
@@ -146,7 +146,7 @@ def _assert_resume_rejected_unchanged(
     run_folder: Path,
     match: str,
     *,
-    resume_validations: tuple[str, ...] = ("auto", "skip"),
+    resume_validations: tuple[Literal["auto", "strict", "skip"], ...] = ("auto", "skip"),
     **map_kwargs: Any,
 ) -> None:
     before = _snapshot_disk_tree(run_folder)
@@ -158,7 +158,7 @@ def _assert_resume_rejected_unchanged(
                 resume=True,
                 resume_validation=rv,
                 **map_kwargs,
-            )  # type: ignore[arg-type]
+            )
         assert _snapshot_disk_tree(run_folder) == before
 
 
@@ -365,7 +365,7 @@ def _assert_slice_matches_reference(actual: Any, expected: Any, *, masked: bool)
     if masked:
         assert np.array_equal(np.ma.getmaskarray(actual), np.ma.getmaskarray(expected))
         valid = ~np.ma.getmaskarray(expected)
-        assert actual.data[valid].tolist() == expected.data[valid].tolist()
+        assert np.asarray(actual.data)[valid].tolist() == np.asarray(expected.data)[valid].tolist()
     else:
         assert actual.tolist() == expected.tolist()
 
@@ -1395,7 +1395,8 @@ def test_parallel_return_results_false_all_error_then_resume(
         }
         assert pipe_single.map(inputs, run_folder=single_dir, fixed_indices={"k": 0}, **kw) == {}
         _assert_unresolved_out_on_disk(single_dir, (3, 2, "?"), (2, None, 2, 0), check_status=True)
-        for fixed in ({"k": 1}, None):
+        fixed_cases: tuple[dict[str, int | slice] | None, ...] = ({"k": 1}, None)
+        for fixed in fixed_cases:
             r = pipe_single.map(
                 inputs,
                 run_folder=single_dir,
@@ -1624,11 +1625,12 @@ def test_reject_resume_with_persisted_placeholder_downstream(tmp_path: Path, sto
     assert (RunInfo.load(tmp_path).resolved_shapes["v"], res1["width"].output[0]) == ((1, "?"), 0)
 
     stale_match = r"'v'.*unresolved dynamic shape.*'width'.*persisted results"
-    for match, extra in [
+    cases: list[tuple[str, dict[str, Any]]] = [
         (stale_match, {"fixed_indices": None}),
         (stale_match, {"fixed_indices": {"i": 1}}),
         ("`MapSpec`s do not match previous run", {"output_names": ["v"]}),
-    ]:
+    ]
+    for match, extra in cases:
         _assert_resume_rejected_unchanged(pipeline, inputs, tmp_path, match, **extra, **kw)
 
     res_fresh = pipeline.map(inputs, run_folder=tmp_path, resume=False, **kw)
@@ -1877,3 +1879,61 @@ def test_single_step_multi_output_recovery_without_consumer_succeeds(
     assert (res2["v"].output.to_list(), res2["b"].output.to_list()) == expected_vb
     loaded_v, loaded_b = load_outputs("v", "b", run_folder=tmp_path)
     assert (loaded_v.to_list(), loaded_b.to_list()) == expected_vb
+
+
+def test_resume_unchanged_and_modified_slurm_spilled_ragged_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default resume succeeds on unchanged auto-spilled Slurm RaggedArray and rejects changes."""
+    import pipefunc.map._run_info as run_info_mod
+    from pipefunc.helpers import FileValue
+
+    calls = 0
+
+    @pipefunc(output_name="out", mapspec="chunks[i, j*] -> out[i, j*]", resources_scope="element")
+    def inc_chunk(chunks: int) -> int:
+        nonlocal calls
+        calls += 1
+        return chunks + 1
+
+    pipeline = Pipeline([inc_chunk])
+    monkeypatch.setattr(run_info_mod, "_MAX_SIZE_BYTES_INPUT", 1)
+    monkeypatch.setattr(run_info_mod, "_input_used_in_slurm_executor", lambda *_args: True)
+
+    ra = RaggedArray.from_lists([[1, 2], [], [3, 4, 5]])
+    with pytest.warns(UserWarning, match="too large"):
+        res1 = pipeline.map(
+            {"chunks": ra},
+            run_folder=tmp_path,
+            parallel=False,
+            storage="file_array",
+        )
+    assert calls == 5
+    assert res1["out"].output.to_list() == [[2, 3], [], [4, 5, 6]]
+    assert isinstance(RunInfo.load(tmp_path).inputs["chunks"], FileValue)
+
+    # Run 2: unchanged RaggedArray with default resume_validation="auto" succeeds and reuses outputs
+    calls = 0
+    with pytest.warns(UserWarning, match="too large"):
+        res2 = pipeline.map(
+            {"chunks": RaggedArray.from_lists([[1, 2], [], [3, 4, 5]])},
+            run_folder=tmp_path,
+            resume=True,
+            parallel=False,
+            storage="file_array",
+        )
+    assert calls == 0
+    assert res2["out"].output.to_list() == [[2, 3], [], [4, 5, 6]]
+    assert isinstance(RunInfo.load(tmp_path).inputs["chunks"], FileValue)
+
+    # Run 3: modified RaggedArray (same layout, different element) fails resume validation
+    modified = RaggedArray.from_lists([[1, 99], [], [3, 4, 5]])
+    with pytest.raises(ValueError, match="do not match previous run"):
+        pipeline.map(
+            {"chunks": modified},
+            run_folder=tmp_path,
+            resume=True,
+            parallel=False,
+            storage="file_array",
+        )

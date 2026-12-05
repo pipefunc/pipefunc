@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 _RAGGED_DOMAINS_ATTR = "_pipefunc_ragged_domains"
 _REGULAR_POS_ATTR = "_pipefunc_regular_pos_coords"
+_RAGGED_ORIG_DIMS_ATTR = "_pipefunc_orig_dims"
 _POS_COORD_PREFIX = "__pipefunc_pos_"
 _MISSING = object()
 _AxisKey = tuple[str, int]
@@ -147,7 +148,7 @@ class _XarrayContext:
     load_intermediate: bool
     ragged_meta: dict[str, RaggedArrayMeta]
     all_dependencies: dict[str, dict[str, tuple[str, ...]]]
-    axes_mapping: dict[str, tuple[str, ...]]
+    axes_mapping: dict[str, tuple[str | None, ...]]
     domain_registry: _RaggedDomainRegistry
     produced_names: AbstractSet[str]
 
@@ -181,7 +182,9 @@ def _build_context(
             if missing_ragged_defaults:
                 effective_inputs = {**inputs, **missing_ragged_defaults}
     axes_map = mapspec_axes(mapspecs)
-    reg = _RaggedDomainRegistry({ax for axes in axes_map.values() for ax in axes} | produced)
+    reg = _RaggedDomainRegistry(
+        {ax for axes in axes_map.values() for ax in axes if ax is not None} | produced,
+    )
     deps = trace_dependencies(mapspecs)
     return _XarrayContext(
         effective_inputs,
@@ -368,6 +371,17 @@ def _expand_mixed_dep(
     return (domain.dim_name, *e_axes), transposed[p_idx + (slice(None),) * len(e_axes)]
 
 
+def _axes_match(
+    dep_axes: tuple[str, ...],
+    mapped_axes: tuple[str | None, ...] | None,
+) -> bool:
+    if mapped_axes is None or len(dep_axes) > len(mapped_axes):
+        return False
+    return mapped_axes[: len(dep_axes)] == dep_axes and all(
+        a is None for a in mapped_axes[len(dep_axes) :]
+    )
+
+
 def _xarray_ragged(output_name: str, data: RaggedArray, ctx: _XarrayContext) -> xr.DataArray:
     domain = ctx.domain_registry.get_or_create(data.layout)
     parent_set, extra_set = set(domain.parent_axes), set(data.extra_axes)
@@ -376,7 +390,7 @@ def _xarray_ragged(output_name: str, data: RaggedArray, ctx: _XarrayContext) -> 
     extra_named: dict[str, tuple[tuple[str, ...], np.ndarray]] = {}
 
     for name, axes in ctx.all_dependencies.get(output_name, {}).items():
-        if axes != ctx.axes_mapping.get(name):
+        if not _axes_match(axes, ctx.axes_mapping.get(name)):
             continue
         if name in ctx.ragged_meta:
             if name in ctx.inputs:
@@ -412,6 +426,10 @@ def _xarray_ragged(output_name: str, data: RaggedArray, ctx: _XarrayContext) -> 
     flat = _reshape_if_needed(data.flat_data, len(dims))
     da = xr.DataArray(flat, coords=coords, dims=dims, name=output_name)
     da.attrs[_RAGGED_DOMAINS_ATTR] = {domain.dim_name: domain}
+    da.attrs[_RAGGED_ORIG_DIMS_ATTR] = {
+        output_name: dims,
+        **{str(c): tuple(str(d) for d in da.coords[c].dims) for c in da.coords},
+    }
     return da
 
 
@@ -425,14 +443,14 @@ def _xarray(output_name: str, ctx: _XarrayContext) -> xr.DataArray:
         if name in ctx.ragged_meta:
             ragged_dep_axes.update(axes)
             continue
-        if axes != ctx.axes_mapping.get(name):
+        if not _axes_match(axes, ctx.axes_mapping.get(name)):
             continue
         if (array := _load_dep_array(name, axes, ctx)) is not _MISSING:
             if isinstance(array, RaggedArray):
                 ragged_dep_axes.update(axes)
                 continue
             coord_map[axes][name].append(array)
-    out_dims = ctx.axes_mapping[output_name]
+    out_dims = tuple(ax for ax in ctx.axes_mapping[output_name] if ax is not None)
     reshaped = _reshape_if_needed(_maybe_to_array(data), len(out_dims))
     coords = _build_coords_from_mapping(coord_map)
     if ragged_dep_axes:
@@ -495,8 +513,9 @@ def _xarray_dataset(
         if reg_assign:
             ds = ds.assign_coords(reg_assign)
             ds.attrs[_REGULAR_POS_ATTR] = reg_pos_coords
-    elif _RAGGED_DOMAINS_ATTR in ds.attrs:
-        del ds.attrs[_RAGGED_DOMAINS_ATTR]
+    else:
+        ds.attrs.pop(_RAGGED_DOMAINS_ATTR, None)
+        ds.attrs.pop(_RAGGED_ORIG_DIMS_ATTR, None)
 
     for name in single_outputs:
         array = _maybe_to_array(data_loader(name))
@@ -506,6 +525,12 @@ def _xarray_dataset(
             scalar = np.empty((), dtype=object)
             scalar[()] = array
             ds[name] = ((), scalar)
+
+    if ragged_domains:
+        ds.attrs[_RAGGED_ORIG_DIMS_ATTR] = {
+            str(name): tuple(str(d) for d in var.dims)
+            for name, var in itertools.chain(ds.data_vars.items(), ds.coords.items())
+        }
     return ds
 
 
@@ -513,7 +538,12 @@ def _get_ragged_domains(ds: xr.Dataset) -> dict[str, _RaggedDomain]:
     raw = ds.attrs.get(_RAGGED_DOMAINS_ATTR)
     if not isinstance(raw, dict):
         return {}
-    return {d: dom for d, dom in raw.items() if isinstance(dom, _RaggedDomain) and d in ds.dims}
+    return {
+        d: dom
+        for d, dom in raw.items()
+        if isinstance(dom, _RaggedDomain)
+        and (d in ds.dims or (bool(dom.pos_coord_name) and dom.pos_coord_name in ds.coords))
+    }
 
 
 def _get_regular_pos_coords(ds: xr.Dataset) -> dict[str, tuple[str, int]]:
@@ -593,26 +623,38 @@ class _DfExportState:
         return self.dim_to_pos_col[axis_key]
 
 
+def _regular_dim_axis_and_indices(
+    ds: xr.Dataset,
+    dim_str: str,
+    regular_pos_coords: Mapping[str, tuple[str, int]],
+) -> tuple[_AxisKey, np.ndarray]:
+    reg_info = regular_pos_coords.get(dim_str)
+    if (
+        reg_info is not None
+        and reg_info[0] in ds.coords
+        and ds.coords[reg_info[0]].dims == (dim_str,)
+    ):
+        pos_name, orig_size = reg_info
+        return (dim_str, orig_size), np.asarray(ds.coords[pos_name].data, dtype=np.int64)
+    size = int(ds.sizes[dim_str])
+    return (dim_str, size), np.arange(size, dtype=np.int64)
+
+
 def _regular_dim_pos_and_remap(
     ds: xr.Dataset,
     dim_str: str,
     regular_pos_coords: Mapping[str, tuple[str, int]],
 ) -> tuple[_AxisKey, np.ndarray | None]:
-    reg_info = regular_pos_coords.get(dim_str)
-    if reg_info is not None:
-        pos_name, orig_size = reg_info
-        if pos_name in ds.coords and ds.coords[pos_name].dims == (dim_str,):
-            orig_indices = np.asarray(ds.coords[pos_name].data, dtype=np.int64)
-            axis_key = (dim_str, orig_size)
-            if len(orig_indices) == orig_size and np.array_equal(
-                orig_indices,
-                np.arange(orig_size, dtype=np.int64),
-            ):
-                return axis_key, None
-            remap = np.full(orig_size, -1, dtype=np.int64)
-            remap[orig_indices] = np.arange(len(orig_indices), dtype=np.int64)
-            return axis_key, remap
-    return (dim_str, int(ds.sizes[dim_str])), None
+    axis_key, orig_indices = _regular_dim_axis_and_indices(ds, dim_str, regular_pos_coords)
+    orig_size = axis_key[1]
+    if len(orig_indices) == orig_size and np.array_equal(
+        orig_indices,
+        np.arange(orig_size, dtype=np.int64),
+    ):
+        return axis_key, None
+    remap = np.full(orig_size, -1, dtype=np.int64)
+    remap[orig_indices] = np.arange(len(orig_indices), dtype=np.int64)
+    return axis_key, remap
 
 
 def _iter_regular_user_coords(
@@ -749,18 +791,11 @@ def _collect_frame_pos_coords(
                     resolvable_ragged.add(dim_str)
             pos_coords[col] = ((dim_str,), orig_r_pos)
             continue
-        reg_info = state.regular_pos_coords.get(dim_str)
-        if (
-            reg_info is not None
-            and reg_info[0] in sub_ds.coords
-            and sub_ds.coords[reg_info[0]].dims == (dim_str,)
-        ):
-            pos_name, orig_size = reg_info
-            axis_key = (dim_str, orig_size)
-            orig_reg_pos = np.asarray(sub_ds.coords[pos_name].data, dtype=np.int64)
-        else:
-            axis_key = (dim_str, int(sub_ds.sizes[dim_str]))
-            orig_reg_pos = np.arange(sub_ds.sizes[dim_str], dtype=np.int64)
+        axis_key, orig_reg_pos = _regular_dim_axis_and_indices(
+            sub_ds,
+            dim_str,
+            state.regular_pos_coords,
+        )
         col = state.alloc_pos_col(axis_key)
         frame_pos[axis_key] = col
         pos_coords[col] = ((dim_str,), orig_reg_pos)
@@ -905,10 +940,72 @@ def _partition_dataset_vars(
     return scalar_vars, reg + [ragged_groups[k] for k in sorted(ragged_groups)]
 
 
+def _expand_collapsed_var(
+    var: xr.DataArray,
+    recorded_dims: tuple[str, ...] | None,
+    collapsed: set[str],
+) -> xr.Variable:
+    if not recorded_dims:
+        return var.variable
+    cur_dims = tuple(str(d) for d in var.dims)
+    missing = [d for d in recorded_dims if d in collapsed and d not in cur_dims]
+    if not missing:
+        return var.variable
+    missing_set = set(missing)
+    new_dims = tuple(d for d in recorded_dims if d in cur_dims or d in missing_set) + tuple(
+        d for d in cur_dims if d not in recorded_dims
+    )
+    cur_ordered = tuple(d for d in new_dims if d not in missing_set)
+    data = var.transpose(*cur_ordered).data if cur_ordered != cur_dims else var.data
+    insert_axes = tuple(i for i, d in enumerate(new_dims) if d in missing_set)
+    return xr.Variable(new_dims, np.expand_dims(data, axis=insert_axes), attrs=var.attrs)
+
+
+def _normalize_collapsed_dims(
+    ds: xr.Dataset,
+    domains: Mapping[str, _RaggedDomain],
+    regular_pos_coords: Mapping[str, tuple[str, int]],
+) -> xr.Dataset:
+    collapsed: set[str] = set()
+    pos_fallback: dict[str, tuple[str, ...]] = {}
+    for d, dom in domains.items():
+        if dom.pos_coord_name:
+            pos_fallback[dom.pos_coord_name] = (d,)
+            if (
+                d not in ds.dims
+                and dom.pos_coord_name in ds.coords
+                and ds.coords[dom.pos_coord_name].dims == ()
+            ):
+                collapsed.add(d)
+    for d, (pos_name, _orig_size) in regular_pos_coords.items():
+        pos_fallback[pos_name] = (d,)
+        if d not in ds.dims and pos_name in ds.coords and ds.coords[pos_name].dims == ():
+            collapsed.add(d)
+    if not collapsed:
+        return ds
+
+    raw_orig = ds.attrs.get(_RAGGED_ORIG_DIMS_ATTR)
+    orig_dims: dict[str, tuple[str, ...]] = raw_orig if isinstance(raw_orig, dict) else {}
+    new_data_vars = {
+        str(name): _expand_collapsed_var(var, orig_dims.get(str(name)), collapsed)
+        for name, var in ds.data_vars.items()
+    }
+    new_coords = {
+        str(name): _expand_collapsed_var(
+            var,
+            orig_dims.get(str(name), pos_fallback.get(str(name))),
+            collapsed,
+        )
+        for name, var in ds.coords.items()
+    }
+    return xr.Dataset(new_data_vars, coords=new_coords, attrs=ds.attrs)
+
+
 def _ragged_dataset_to_dataframe(ds: xr.Dataset, domains: dict[str, _RaggedDomain]) -> pd.DataFrame:
+    regular_pos_coords = _get_regular_pos_coords(ds)
+    ds = _normalize_collapsed_dims(ds, domains, regular_pos_coords)
     all_data_vars = {str(v) for v in ds.data_vars}
     internal_pos_coords = _internal_pos_coord_names(ds)
-    regular_pos_coords = _get_regular_pos_coords(ds)
     used_names: set[str] = (
         set(all_data_vars)
         | {str(c) for c in ds.coords}
@@ -962,6 +1059,12 @@ def xarray_dataset_to_dataframe(ds: xr.Dataset) -> pd.DataFrame:
         ds = ds.drop_vars(drop_internal)
     if not ds.coords:
         return pd.DataFrame({k: [_unwrap_scalar_value(v.data)] for k, v in ds.data_vars.items()})
+    if not ds.dims:
+        row = {
+            **{str(k): [_unwrap_scalar_value(v.data)] for k, v in ds.coords.items()},
+            **{str(k): [_unwrap_scalar_value(v.data)] for k, v in ds.data_vars.items()},
+        }
+        return _split_tuple_columns(pd.DataFrame(row))
     df = ds.to_dataframe().reset_index(drop=True)
     if len(df) > 0:
         for col in df.columns:
@@ -985,7 +1088,8 @@ def _ragged_pandas_to_polars(df: pd.DataFrame) -> Any:
         for col in df.columns:
             s = df[col]
             if isinstance(s.dtype, pd.api.extensions.ExtensionDtype):
-                vals = s.to_numpy(dtype=object, na_value=None).tolist()
+                na_none: Any = None
+                vals = s.to_numpy(dtype=object, na_value=na_none).tolist()
                 dtype = pl.String if isinstance(s.dtype, pd.StringDtype) else None
                 cols.append(pl.Series(col, vals, dtype=dtype))
             elif s.dtype == object:

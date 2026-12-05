@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -12,6 +12,7 @@ import pytest
 from pipefunc import Pipeline, RaggedArray, pipefunc
 from pipefunc.map import RunInfo, load_dataframe, load_xarray_dataset
 from pipefunc.map.xarray import (
+    _dataset_to_dataframe,
     load_xarray,
     xarray_dataset_from_results,
     xarray_dataset_to_dataframe,
@@ -108,7 +109,10 @@ def _block_pyarrow(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-def test_xarray_and_dataframe_no_cartesian_blowup(tmp_path: Path, backend: str) -> None:
+def test_xarray_and_dataframe_no_cartesian_blowup(
+    tmp_path: Path,
+    backend: Literal["pandas", "polars"],
+) -> None:
     pipeline = _make_doc_pipeline()
     docs = ["hello world", "a b c", "single"]  # lengths [2, 3, 1], total=6, N=3
     results = _map_disk(pipeline, {"doc": docs}, tmp_path)
@@ -172,7 +176,10 @@ def test_load_xarray_dataset_loads_run_info_and_store_once(
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-def test_dataframe_mixed_empty_and_total_zero(tmp_path: Path, backend: str) -> None:
+def test_dataframe_mixed_empty_and_total_zero(
+    tmp_path: Path,
+    backend: Literal["pandas", "polars"],
+) -> None:
     pipeline = _make_doc_pipeline()
 
     # Mixed empty + non-empty: total=3 + 1 empty parent = 4 rows
@@ -223,7 +230,7 @@ def test_dataframe_duplicate_and_unhashable_parent_coords() -> None:
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_xarray_dataframe_multi_parent_broadcast_internal_and_root_ragged(
     tmp_path: Path,
-    backend: str,
+    backend: Literal["pandas", "polars"],
 ) -> None:
     # 1. Multi-parent: y[a, b, j*] + s[a, b]
     prod_2d = pipefunc(output_name="y", mapspec="a_in[a], b_in[b] -> y[a, b, j*]")(
@@ -438,7 +445,103 @@ def test_xarray_isel_dataframe_alignment() -> None:
         )
         assert (row["doc"], row["summary"]) == exp
 
-    _to_clean_df({"i:j*": 0})
+    df_scalar_r = _to_clean_df({"i:j*": 0})
+    assert len(df_scalar_r) == 2
+    row0 = df_scalar_r[df_scalar_r["doc"] == "alpha"].iloc[0]
+    row1 = df_scalar_r[df_scalar_r["doc"] == "beta gamma"].iloc[0]
+    assert (row0["chunks"], row0["j"], row0["summary"]) == ("alpha", 0, "n=1:alpha")
+    assert _is_missing(row1["chunks"])
+    assert _is_missing(row1["j"])
+    assert row1["summary"] == "n=2:beta|gamma"
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_xarray_scalar_isel_preserves_parent_alignment(
+    backend: Literal["pandas", "polars"],
+) -> None:
+    """Scalar isel on ragged or parent dims preserves alignment and genuine single_outputs."""
+
+    @pipefunc(output_name="summary", mapspec="chunks[i, :] -> summary[i]")
+    def summarize(chunks: np.ndarray) -> str:
+        return f"n={len(chunks)}:{'|'.join(chunks)}"
+
+    @pipefunc(output_name="total_tokens")
+    def count_tokens(chunks: RaggedArray) -> int:
+        return chunks.total
+
+    ds = (
+        Pipeline([_split_doc, summarize, count_tokens])
+        .map({"doc": ["alpha", "beta gamma"]}, parallel=False)
+        .to_xarray()
+    )
+
+    # 1. Scalar isel on ragged dim alone (no other data_vars) -> exact single row, no 0-d error
+    df_alone = _dataset_to_dataframe(ds[["chunks"]].isel({"i:j*": 0}), backend=backend)
+    assert len(df_alone) == 1
+    assert _col(df_alone, "doc") == ["alpha"]
+    assert _col(df_alone, "j") == [0]
+    assert _col(df_alone, "chunks") == ["alpha"]
+
+    # 2. Scalar isel on ragged dim with parent-level summary + genuine single_output
+    df_r0 = _dataset_to_dataframe(ds.isel({"i:j*": 0}), backend=backend)
+    assert len(df_r0) == 2
+    by_doc = dict(
+        zip(
+            _col(df_r0, "doc"),
+            zip(
+                _col(df_r0, "chunks"),
+                _col(df_r0, "j"),
+                _col(df_r0, "summary"),
+                _col(df_r0, "total_tokens"),
+            ),
+        ),
+    )
+    assert by_doc["alpha"] == ("alpha", 0, "n=1:alpha", 3)
+    assert _is_missing(by_doc["beta gamma"][0])
+    assert _is_missing(by_doc["beta gamma"][1])
+    assert by_doc["beta gamma"][2:] == ("n=2:beta|gamma", 3)
+
+    # 3. Scalar isel on parent dim: summary matches only i=0 while single_output broadcasts to all rows
+    df_i0 = _dataset_to_dataframe(ds.isel({"i": 0}), backend=backend)
+    assert len(df_i0) == 3
+    assert _col(df_i0, "total_tokens") == [3, 3, 3]
+    rows_i0 = list(
+        zip(_col(df_i0, "doc"), _col(df_i0, "j"), _col(df_i0, "chunks"), _col(df_i0, "summary")),
+    )
+    alpha_rows = [r for r in rows_i0 if r[0] == "alpha"]
+    beta_rows = [r for r in rows_i0 if r[0] == "beta gamma"]
+    assert alpha_rows == [("alpha", 0, "alpha", "n=1:alpha")]
+    assert [(r[1], r[2]) for r in beta_rows] == [(0, "beta"), (1, "gamma")]
+    assert all(_is_missing(r[3]) for r in beta_rows)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_leading_slice_ragged_xarray_and_dataframe(
+    backend: Literal["pandas", "polars"],
+) -> None:
+    """resp[:, i, j*] -> out[i, j*] exports cleanly to xarray and pandas/polars DataFrames."""
+    make_a = pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")(lambda x: list(range(1, x + 1)))
+    broadcast = pipefunc(output_name="resp", mapspec="p[k], a[i, j*] -> resp[k, i, j*]")(
+        lambda p, a: p * 10 + a,
+    )
+    combine = pipefunc(output_name="out", mapspec="resp[:, i, j*] -> out[i, j*]")(
+        lambda resp: int(np.sum(resp)),
+    )
+
+    full = Pipeline([make_a, broadcast, combine])
+    full_res = full.map({"x": [2, 0, 1], "p": [1, 2, 3]}, parallel=False)
+
+    sub = full.subpipeline(inputs={"resp"}, output_names={"out"})
+    sub_res = sub.map({"resp": full_res["resp"].output}, parallel=False)
+    ds = sub_res.to_xarray()
+    assert ds["out"].dims == ("i:j*",)
+    assert ds["out"].to_numpy().tolist() == [63, 66, 63]
+
+    df = sub_res.to_dataframe(backend=backend)
+    assert len(df) == 3
+    assert _col(df, "i") == [0, 0, 2]
+    assert _col(df, "j") == [0, 1, 0]
+    assert _col(df, "out") == [63, 66, 63]
 
 
 # ===========================================================================
@@ -462,7 +565,7 @@ def test_xarray_isel_dataframe_alignment() -> None:
 )
 def test_distinct_csr_layouts_same_axis_spelling(
     tmp_path: Path,
-    backend: str,
+    backend: Literal["pandas", "polars"],
     x_vals: list[int],
     expected_sizes: tuple[int, int],
     expected_a: list[int],

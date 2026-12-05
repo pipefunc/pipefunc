@@ -1438,7 +1438,9 @@ class Pipeline:
             A dictionary mapping old axis names to new axis names.
 
         """
-        current_axes = {axis for axes in self.mapspec_axes.values() for axis in axes}
+        current_axes = {
+            axis for axes in self.mapspec_axes.values() for axis in axes if axis is not None
+        }
         if renames.keys() - current_axes:
             unknown = set(renames.keys()) - current_axes
             msg = f"Unknown axes to rename: {unknown}. Available axes: {current_axes}"
@@ -1636,7 +1638,7 @@ class Pipeline:
         return mapspec_dimensions(self.mapspecs())
 
     @functools.cached_property
-    def mapspec_axes(self: Pipeline) -> dict[str, tuple[str, ...]]:
+    def mapspec_axes(self: Pipeline) -> dict[str, tuple[str | None, ...]]:
         """Return the axes for each array parameter in the pipeline."""
         return mapspec_axes(self.mapspecs())
 

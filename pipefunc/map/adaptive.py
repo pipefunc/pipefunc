@@ -563,7 +563,7 @@ def _identify_cross_product_axes(pipeline: Pipeline) -> tuple[str, ...]:
 def _iterate_axes(
     independent_axes: tuple[str, ...],
     inputs: dict[str, Any],
-    mapspec_axes: dict[str, tuple[str, ...]],
+    mapspec_axes: dict[str, tuple[str | None, ...]],
     shapes: dict[OUTPUT_TYPE, ShapeTuple],
 ) -> Generator[dict[str, Any], None, None]:
     shape: list[int | Literal["?"]] = []

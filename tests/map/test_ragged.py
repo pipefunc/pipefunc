@@ -196,12 +196,13 @@ def test_ragged_array_api_indexing_and_methods() -> None:
     assert ra != [[10, 20], [], [30, 40, 50]]
 
     # IndexError & TypeError cases
-    for bad_idx, match in [
+    bad_indices: list[tuple[Any, str]] = [
         (5, "out of bounds"),
         ((0, 5), "out of bounds"),
         ((0, 0, 0), "Too many indices"),
         ((slice(None), 0), "integer while slicing parent"),
-    ]:
+    ]
+    for bad_idx, match in bad_indices:
         with pytest.raises(IndexError, match=match):
             _ = ra[bad_idx]
     with pytest.raises(TypeError, match="Unsupported RaggedArray index type"):
@@ -505,11 +506,12 @@ def test_regular_and_non_mapspec_producers_consumed_as_ragged_rejected() -> None
     )
     raw_prod = pipefunc(output_name="chunks")(lambda: [[1, 2], [3]])
 
-    for prod, match in [
+    bad_producers: list[tuple[Any, str]] = [
         (reg_prod, "produced as a regular array"),
         (auto_prod, "produced as a regular array"),
         (raw_prod, "producer MapSpec with at least one regular parent axis"),
-    ]:
+    ]
+    for prod, match in bad_producers:
         with pytest.raises(ValueError, match=match):
             Pipeline([prod, rag_cons])
 
@@ -563,12 +565,12 @@ def test_type_validation_ragged_reducer_with_extra_axes_vs_whole_ragged() -> Non
     def _as_nd(out: np.ndarray) -> int:
         return int(out.size)
 
-    ok_consumers = [
+    ok_consumers: list[Any] = [
         pipefunc(output_name="per_parent", mapspec="out[:, i, :, :] -> per_parent[i]")(_as_nd),
         pipefunc(output_name="whole_ok", mapspec="out[k, :, :, :] -> whole_ok[k]")(_as_ra),
         pipefunc(output_name="whole_none_ok")(_as_ra),
     ]
-    bad_consumers = [
+    bad_consumers: list[Any] = [
         pipefunc(output_name="whole_bad", mapspec="out[k, :, :, :] -> whole_bad[k]")(_as_nd),
         pipefunc(output_name="whole_none_bad")(_as_nd),
     ]
@@ -1003,6 +1005,90 @@ def test_producer_cache_respects_swapped_output_picker() -> None:
 
 
 @pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
+def test_producer_cache_with_draining_iterator_and_output_picker(cache_type: str) -> None:
+    """Draining iterator inside dict + output_picker returns full rows on cache hit without mutation leak."""
+    calls = 0
+
+    @pipefunc(
+        output_name=("chunks", "count"),
+        mapspec="x[i] -> chunks[i, j*], count[i]",
+        cache=True,
+        output_picker=lambda r, n: list(r[n]) if n == "chunks" else r[n],
+    )
+    def make_rows(x: int) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"chunks": iter(range(x)), "count": x}
+
+    pipeline = Pipeline([make_rows], cache_type=cache_type)  # type: ignore[arg-type]
+    res1 = _map_dict(pipeline, {"x": [2, 2]})
+    assert calls == 1
+    assert res1["chunks"].output.to_list() == [[0, 1], [0, 1]]
+    assert res1["count"].output.tolist() == [2, 2]
+
+    # Mutating returned output must not corrupt the cached entry
+    res1["chunks"].output.flat_data[0] = 999
+
+    res2 = _map_dict(pipeline, {"x": [2, 2]})
+    assert calls == 1
+    assert res2["chunks"].output.to_list() == [[0, 1], [0, 1]]
+    assert res2["count"].output.tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
+def test_producer_cache_with_direct_generator_output(cache_type: str) -> None:
+    """Direct generator ragged producer materialized by output_picker caches cleanly."""
+    calls = 0
+
+    @pipefunc(
+        output_name="chunks",
+        mapspec="x[i] -> chunks[i, j*]",
+        cache=True,
+        output_picker=lambda r, _n: list(r),
+    )
+    def gen_rows(x: int) -> Any:
+        nonlocal calls
+        calls += 1
+        yield from range(x)
+
+    pipeline = Pipeline([gen_rows], cache_type=cache_type)  # type: ignore[arg-type]
+    for _ in range(2):
+        res = _map_dict(pipeline, {"x": [2, 2]})
+        assert calls == 1
+        assert res["chunks"].output.to_list() == [[0, 1], [0, 1]]
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
+def test_producer_cache_draining_iterator_swapped_output_picker(cache_type: str) -> None:
+    """Swapping output_picker on a cached iterator producer recomputes and overwrites cache."""
+    calls = 0
+
+    @pipefunc(
+        output_name=("a", "b"),
+        mapspec="x[i] -> a[i, j*], b[i, j*]",
+        cache=True,
+        output_picker=lambda r, n: list(r[0]) if n == "a" else list(r[1]),
+    )
+    def make_pair(x: int) -> tuple[Any, Any]:
+        nonlocal calls
+        calls += 1
+        return (iter([x + 1]), iter([x + 2]))
+
+    pipeline = Pipeline([make_pair], cache_type=cache_type)  # type: ignore[arg-type]
+    res1 = _map_dict(pipeline, {"x": [0]})
+    assert (calls, res1["a"].output.to_list(), res1["b"].output.to_list()) == (1, [[1]], [[2]])
+
+    pipeline.replace(
+        make_pair.copy(output_picker=lambda r, n: list(r[1]) if n == "a" else list(r[0])),
+    )
+    res2 = _map_dict(pipeline, {"x": [0]})
+    assert (calls, res2["a"].output.to_list(), res2["b"].output.to_list()) == (2, [[2]], [[1]])
+
+    res3 = _map_dict(pipeline, {"x": [0]})
+    assert (calls, res3["a"].output.to_list(), res3["b"].output.to_list()) == (2, [[2]], [[1]])
+
+
+@pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
 def test_invalid_ragged_row_does_not_pollute_cache(cache_type: str) -> None:
     """Validation failure on ragged output must NOT populate the cache."""
     attempt = {"n": 0}
@@ -1106,6 +1192,75 @@ def test_subpipeline_leading_broadcast_axis_and_parent_slice_rejection() -> None
         sub.map({"resp": ra_two_parents}, parallel=False)
 
 
+def test_subpipeline_cut_with_mapped_leading_broadcast_axis() -> None:
+    """subpipeline cut at resp[k, i, j*] -> out[i, j*, k] handles leading broadcast axis statically."""
+    broadcast_step = pipefunc(output_name="resp", mapspec="p[k], a[i, j*] -> resp[k, i, j*]")(
+        lambda p, a: p * 10 + a,
+    )
+    reorder_out = pipefunc(output_name="out", mapspec="resp[k, i, j*] -> out[i, j*, k]")(
+        lambda resp: resp + 1,
+    )
+
+    full = Pipeline([_range_from_x, broadcast_step, reorder_out])
+    full_res = full.map({"x": [2, 0, 1], "p": [1, 2]}, parallel=False)
+
+    sub = full.subpipeline(inputs={"resp"}, output_names={"out"})
+    sub_res = sub.map({"resp": full_res["resp"].output}, parallel=False)
+    assert sub_res["out"].output == full_res["out"].output
+
+    # Multi-hop: resp[k, i, j*] -> mid[k, i, j*] -> out[i, j*, k]
+    mid_step = pipefunc(output_name="mid", mapspec="resp[k, i, j*] -> mid[k, i, j*]")(
+        lambda resp: resp * 2,
+    )
+    reorder_mid = pipefunc(output_name="out", mapspec="mid[k, i, j*] -> out[i, j*, k]")(
+        lambda mid: mid + 1,
+    )
+    full_mh = Pipeline([_range_from_x, broadcast_step, mid_step, reorder_mid])
+    full_mh_res = full_mh.map({"x": [2, 0, 1], "p": [1, 2]}, parallel=False)
+    sub_mh = full_mh.subpipeline(inputs={"resp"}, output_names={"out"})
+    sub_mh_res = sub_mh.map({"resp": full_mh_res["resp"].output}, parallel=False)
+    assert sub_mh_res["out"].output == full_mh_res["out"].output
+
+    # Runtime validation still rejects a RaggedArray where k is an actual parent axis
+    ra_two_parents = RaggedArray.from_nested(
+        [[[1, 2], [3]], [[4], [5, 6]]],
+        parent_axes=("k", "i"),
+        ragged_axis="j",
+    )
+    with pytest.raises(ValueError, match="cannot appear after ragged axis"):
+        sub.map({"resp": ra_two_parents}, parallel=False)
+
+    # Static validation still rejects when all candidate axes before j* appear after j*
+    bad_reorder = pipefunc(output_name="out", mapspec="resp[k, i, j*], m[x] -> out[x, j*, k, i]")(
+        lambda resp, m: resp + m,
+    )
+    with pytest.raises(ValueError, match="cannot appear after ragged axis"):
+        Pipeline([bad_reorder])
+
+
+def test_leading_slice_mapspec_axes_and_fixed_indices() -> None:
+    """mapspec_axes preserves positional None holes on leading slices and supports fixed_indices."""
+    broadcast_step = pipefunc(output_name="resp", mapspec="p[k], a[i, j*] -> resp[k, i, j*]")(
+        lambda p, a: p * 10 + a,
+    )
+    combine_k = pipefunc(output_name="out", mapspec="resp[:, i, j*] -> out[i, j*]")(
+        lambda resp: int(np.sum(resp)),
+    )
+
+    full = Pipeline([_range_from_x, broadcast_step, combine_k])
+    full_res = full.map({"x": [2, 0, 1], "p": [1, 2, 3]}, parallel=False)
+
+    sub = full.subpipeline(inputs={"resp"}, output_names={"out"})
+    assert sub.mapspec_axes == {"resp": (None, "i", "j"), "out": ("i", "j")}
+
+    fixed_res = sub.map(
+        {"resp": full_res["resp"].output},
+        fixed_indices={"i": 0},
+        parallel=False,
+    )
+    assert fixed_res["out"].output[0].tolist() == [63, 66]
+
+
 def test_nested_pipefunc_preserves_ragged_axes() -> None:
     """NestedPipeFunc._combine_mapspecs preserves `*` ragged markers and executes end-to-end."""
 
@@ -1163,12 +1318,55 @@ def test_pydantic_model_root_ragged_input() -> None:
         model = Model(a=arg)
         if isinstance(arg, RaggedArray):
             assert isinstance(model.a, RaggedArray)
-        assert model.model_dump_json() == '{"a":[[1,2],[],[3]]}'
+        dumped_json = model.model_dump_json()
+        assert dumped_json == '{"a":[[1,2],[],[3]]}'
         assert pipeline.map(model, parallel=False)["b"].output.to_list() == [[2, 4], [], [6]]
+        roundtripped = Model.model_validate_json(dumped_json)
+        assert pipeline.map(roundtripped, parallel=False)["b"].output.to_list() == [[2, 4], [], [6]]
 
     with pytest.raises(pydantic.ValidationError):
         Model(a=[["not-an-int"], [3]])
     assert "a" in Model.model_json_schema()["properties"]
+
+
+def test_pydantic_model_extra_axis_ragged_json_roundtrip() -> None:
+    """Extra-axis ragged inputs roundtrip cleanly through Pydantic JSON serialization."""
+    pytest.importorskip("pydantic")
+
+    @pipefunc(output_name="g", mapspec="v[i, j*, k] -> g[i, j*, k]")
+    def scale(v: int) -> int:
+        return v * 10
+
+    pipeline = Pipeline([scale])
+    Model = pipeline.pydantic_model()  # noqa: N806
+    schema = Model.model_json_schema()
+    assert "v" in schema["properties"]
+
+    ra_mixed = RaggedArray(
+        np.array([[1, 2], [3, 4], [5, 6]], dtype=int),
+        RaggedLayout.from_lengths(("i",), (3,), "j", [2, 0, 1]),
+        logical_axes=("i", "j", "k"),
+        extra_axes=("k",),
+    )
+    ra_empty = RaggedArray(
+        np.empty((0, 2), dtype=int),
+        RaggedLayout.from_lengths(("i",), (2,), "j", [0, 0]),
+        logical_axes=("i", "j", "k"),
+        extra_axes=("k",),
+    )
+
+    for ra in (ra_mixed, ra_empty):
+        model: Any = Model(v=ra)
+        assert isinstance(model.v, RaggedArray)
+        roundtripped: Any = Model.model_validate_json(model.model_dump_json())
+        assert isinstance(roundtripped.v, RaggedArray)
+        assert roundtripped.v == ra
+        assert roundtripped.v.flat_data.shape == ra.flat_data.shape
+        assert roundtripped.v.logical_axes == ra.logical_axes
+        assert roundtripped.v.extra_axes == ra.extra_axes
+        res_direct = pipeline.map({"v": ra}, parallel=False)["g"].output
+        res_rt = pipeline.map(roundtripped, parallel=False)["g"].output
+        assert res_rt == res_direct
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

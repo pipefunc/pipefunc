@@ -19,7 +19,7 @@ from ._ragged import RaggedArray, RaggedLayout, join_ragged_layouts
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    from pipefunc import Pipeline
+    from pipefunc import PipeFunc, Pipeline
     from pipefunc._pipeline._types import OUTPUT_TYPE
 
     from ._types import ShapeDict, ShapeTuple, UserShapeDict
@@ -262,11 +262,10 @@ def _resolve_producer_step_shapes(
         if o.has_ragged:
             m = ragged_meta[o.name]
             layout = ragged_layouts.get(o.name)
-            parent_shape: ShapeTuple = (
-                layout.parent_shape
-                if layout is not None
-                else tuple(ax_dims[ax] for ax in m.parent_axes)
-            )
+            if layout is not None:
+                parent_shape: ShapeTuple = layout.parent_shape
+            else:
+                parent_shape = tuple(ax_dims[ax] for ax in m.parent_axes)
             total_dim: int | Literal["?"] = layout.total if layout is not None else "?"
             shapes[o.name] = (total_dim,)
             masks[o.name] = (True,)
@@ -413,6 +412,32 @@ def resolve_ragged_shapes(
     return shapes, masks, logical_shapes
 
 
+def _regular_map_shapes(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    internal: ShapeDict,
+    mapspec_funcs: Sequence[PipeFunc],
+) -> Shapes:
+    shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
+    masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
+    input_shapes, input_masks = _input_shapes_and_masks(pipeline, inputs)
+    shapes.update(input_shapes)
+    masks.update(input_masks)
+
+    for func in mapspec_funcs:
+        assert func.mapspec is not None  # mypy
+        output_shape, mask = shape_and_mask_from_mapspec(func.mapspec, shapes, internal)
+        shapes[func.output_name] = output_shape
+        masks[func.output_name] = mask
+        if isinstance(func.output_name, tuple):
+            for output_name in func.output_name:
+                shapes[output_name] = output_shape
+                masks[output_name] = mask
+
+    assert all(k in shapes for k in pipeline.mapspec_names if k not in internal)
+    return Shapes(shapes, masks)
+
+
 def map_shapes_with_logical(
     pipeline: Pipeline,
     inputs: dict[str, Any],
@@ -431,25 +456,9 @@ def map_shapes_with_logical(
         ragged_meta = analyze_pipeline_ragged_meta(pipeline, inputs, internal, mapspecs=mapspecs)
 
     if not ragged_meta:
-        shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
-        masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
-        input_shapes, input_masks = _input_shapes_and_masks(pipeline, inputs)
-        shapes.update(input_shapes)
-        masks.update(input_masks)
-
-        for func in mapspec_funcs:
-            assert func.mapspec is not None  # mypy
-            output_shape, mask = shape_and_mask_from_mapspec(func.mapspec, shapes, internal)
-            shapes[func.output_name] = output_shape
-            masks[func.output_name] = mask
-            if isinstance(func.output_name, tuple):
-                for output_name in func.output_name:
-                    shapes[output_name] = output_shape
-                    masks[output_name] = mask
-
-        assert all(k in shapes for k in pipeline.mapspec_names if k not in internal)
-        logical = {k: v for k, v in shapes.items() if isinstance(k, str)}
-        return Shapes(shapes, masks), logical
+        result = _regular_map_shapes(pipeline, inputs, internal, mapspec_funcs)
+        logical = {k: v for k, v in result.shapes.items() if isinstance(k, str)}
+        return result, logical
 
     root_args = set(pipeline.topological_generations.root_args)
     inputs_with_defaults = pipeline.defaults | inputs
@@ -485,12 +494,33 @@ def map_shapes_with_logical(
     return Shapes(r_shapes, r_masks), logical
 
 
+def _map_shapes(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    internal_shapes: UserShapeDict | None = None,
+    *,
+    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+) -> Shapes:
+    if ragged_meta is not None and not ragged_meta:
+        internal = (
+            {k: at_least_tuple(v) for k, v in internal_shapes.items()} if internal_shapes else {}
+        )
+        mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
+        return _regular_map_shapes(pipeline, inputs, internal, mapspec_funcs)
+    return map_shapes_with_logical(
+        pipeline,
+        inputs,
+        internal_shapes,
+        ragged_meta=ragged_meta,
+    )[0]
+
+
 def map_shapes(
     pipeline: Pipeline,
     inputs: dict[str, Any],
     internal_shapes: UserShapeDict | None = None,
 ) -> Shapes:
-    return map_shapes_with_logical(pipeline, inputs, internal_shapes)[0]
+    return _map_shapes(pipeline, inputs, internal_shapes)
 
 
 S = TypeVar("S")
