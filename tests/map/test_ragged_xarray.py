@@ -1,0 +1,755 @@
+"""Tests for xarray Dataset/DataArray and DataFrame export with ragged arrays."""
+
+from __future__ import annotations
+
+import importlib.util
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from pipefunc import Pipeline, RaggedArray, pipefunc
+from pipefunc.map import RunInfo, load_dataframe, load_xarray_dataset
+from pipefunc.map.xarray import (
+    load_xarray,
+    xarray_dataset_from_results,
+    xarray_dataset_to_dataframe,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+has_polars = importlib.util.find_spec("polars") is not None
+_BACKENDS = ["pandas", *(["polars"] if has_polars else [])]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+@pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
+def _split_doc(doc: str) -> list[str]:
+    return doc.split()
+
+
+@pipefunc(output_name="sums", mapspec="chunks[i, :] -> sums[i]")
+def _sum_chunks(chunks: np.ndarray) -> int:
+    return int(np.sum(chunks))
+
+
+def _make_doc_pipeline() -> Pipeline:
+    @pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")
+    def embed_chunk(chunks: str) -> int:
+        return len(chunks)
+
+    @pipefunc(output_name="summary", mapspec="emb[i, :] -> summary[i]")
+    def sum_emb(emb: np.ndarray) -> int:
+        return int(np.sum(emb))
+
+    return Pipeline([_split_doc, embed_chunk, sum_emb])
+
+
+def _make_distinct_ab_funcs() -> tuple[Any, Any]:
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def prod_a(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(output_name="b", mapspec="x[i] -> b[i, j*]")
+    def prod_b(x: int) -> list[int]:
+        return [x] * (3 - x)
+
+    return prod_a, prod_b
+
+
+def _make_chunks_and_regular() -> tuple[Any, Any]:
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x * 10] * x
+
+    @pipefunc(output_name="regular", mapspec="v[i] -> regular[i]")
+    def make_regular(v: int) -> int:
+        return v * 2
+
+    return make_chunks, make_regular
+
+
+def _map_dict(pipeline: Pipeline, inputs: dict[str, Any], **kw: Any) -> Any:
+    return pipeline.map(inputs, parallel=False, storage="dict", **kw)
+
+
+def _map_disk(pipeline: Pipeline, inputs: dict[str, Any], run_folder: Path, **kw: Any) -> Any:
+    return pipeline.map(inputs, run_folder=run_folder, parallel=False, storage="file_array", **kw)
+
+
+def _col(df: Any, name: str) -> list[Any]:
+    return df[name].tolist() if isinstance(df, pd.DataFrame) else df[name].to_list()
+
+
+def _is_missing(val: Any) -> bool:
+    return val is None or bool(pd.isna(val))
+
+
+def _block_pyarrow(monkeypatch: pytest.MonkeyPatch) -> Any:
+    import polars as pl
+
+    def _no_pyarrow(*_args: Any, **_kwargs: Any) -> Any:
+        msg = "pyarrow is required for from_pandas"
+        raise ImportError(msg)
+
+    monkeypatch.setattr(pl, "from_pandas", _no_pyarrow)
+    return pl
+
+
+# ===========================================================================
+# 1. Core xarray Dataset/DataArray & DataFrame Export
+# ===========================================================================
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_xarray_and_dataframe_no_cartesian_blowup(tmp_path: Path, backend: str) -> None:
+    pipeline = _make_doc_pipeline()
+    docs = ["hello world", "a b c", "single"]  # lengths [2, 3, 1], total=6, N=3
+    results = _map_disk(pipeline, {"doc": docs}, tmp_path)
+
+    for ds in (results.to_xarray(), load_xarray_dataset(run_folder=tmp_path)):
+        assert "i:j*" in ds.dims
+        assert ds.sizes["i:j*"] == 6
+        assert ds.sizes["i"] == 3
+        assert {"doc:j", "doc"} <= set(ds.coords)
+        assert ds["chunks"].dims == ("i:j*",)
+        assert ds["emb"].dims == ("i:j*",)
+        assert ds["summary"].dims == ("i",)
+
+    da = load_xarray("emb", pipeline.mapspecs(), {"doc": docs}, run_folder=tmp_path)
+    assert da.dims == ("i:j*",)
+    assert da.to_numpy().tolist() == [5, 5, 1, 1, 1, 6]
+
+    # DataFrame has exact total=6 rows (not total * N = 18)
+    for df in (
+        results.to_dataframe(backend=backend),
+        load_dataframe(run_folder=tmp_path, backend=backend),
+    ):
+        assert len(df) == 6
+        assert set(df.columns) == {"doc", "j", "chunks", "emb", "summary"}
+        assert _col(df, "doc") == [
+            "hello world",
+            "hello world",
+            "a b c",
+            "a b c",
+            "a b c",
+            "single",
+        ]
+        assert _col(df, "j") == [0, 1, 0, 1, 2, 0]
+        assert _col(df, "chunks") == ["hello", "world", "a", "b", "c", "single"]
+        assert _col(df, "emb") == [5, 5, 1, 1, 1, 6]
+        assert _col(df, "summary") == [10, 10, 3, 3, 3, 6]
+
+
+def test_load_xarray_dataset_loads_run_info_and_store_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _map_disk(_make_doc_pipeline(), {"doc": ["hello world", "", "single"]}, tmp_path)
+    counts = {"load": 0, "store": 0}
+    orig_load, orig_init_store = RunInfo.load, RunInfo.init_store
+
+    def _counting_load(cls: type[RunInfo], run_folder: str | Path) -> RunInfo:
+        counts["load"] += 1
+        return orig_load.__func__(cls, run_folder)  # type: ignore[attr-defined]
+
+    def _counting_init_store(self: RunInfo) -> Any:
+        counts["store"] += 1
+        return orig_init_store(self)
+
+    monkeypatch.setattr(RunInfo, "load", classmethod(_counting_load))
+    monkeypatch.setattr(RunInfo, "init_store", _counting_init_store)
+
+    ds = load_xarray_dataset(run_folder=tmp_path)
+    assert set(ds.data_vars) == {"chunks", "emb", "summary"}
+    assert counts == {"load": 1, "store": 1}
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_dataframe_mixed_empty_and_total_zero(tmp_path: Path, backend: str) -> None:
+    pipeline = _make_doc_pipeline()
+
+    # Mixed empty + non-empty: total=3 + 1 empty parent = 4 rows
+    r_mixed = _map_disk(pipeline, {"doc": ["a b", "", "c"]}, tmp_path / "mixed")
+    df_mixed = r_mixed.to_dataframe(backend=backend)
+    assert len(df_mixed) == 4
+    assert _col(df_mixed, "doc") == ["a b", "a b", "", "c"]
+    assert _col(df_mixed, "summary") == [2, 2, 0, 1]
+    chunks_col = _col(df_mixed, "chunks")
+    assert (chunks_col[0], chunks_col[1], chunks_col[3]) == ("a", "b", "c")
+    assert _is_missing(chunks_col[2])
+    assert _is_missing(_col(df_mixed, "j")[2])
+
+    # All-empty (total == 0) WITH parent-level summary -> 2 parent rows preserved
+    r_zero = _map_disk(pipeline, {"doc": ["", ""]}, tmp_path / "zero")
+    df_zero_all = r_zero.to_dataframe(backend=backend)
+    assert len(df_zero_all) == 2
+    assert _col(df_zero_all, "summary") == [0, 0]
+    assert all(_is_missing(v) for v in _col(df_zero_all, "chunks"))
+
+    # All-empty (total == 0) ONLY ragged outputs -> 0 rows with expected columns
+    df_zero_rag = load_dataframe("chunks", "emb", run_folder=tmp_path / "zero", backend=backend)
+    assert len(df_zero_rag) == 0
+    assert set(df_zero_rag.columns) == {"doc", "j", "chunks", "emb"}
+
+
+def test_dataframe_duplicate_and_unhashable_parent_coords() -> None:
+    # Duplicate parent values join by parent position, not Cartesian product
+    df = _map_dict(_make_doc_pipeline(), {"doc": ["a b", "a b"]}).to_dataframe()
+    assert len(df) == 4
+    assert df["j"].tolist() == [0, 1, 0, 1]
+    assert df["summary"].tolist() == [2, 2, 2, 2]
+
+    # Unhashable parent values (lists) must not fail during MultiIndex or join
+    expand = pipefunc(output_name="items", mapspec="xs[i] -> items[i, j*]")(
+        lambda xs: [v * 10 for v in xs],
+    )
+    agg = pipefunc(output_name="total", mapspec="items[i, :] -> total[i]")(
+        lambda items: int(np.sum(items)),
+    )
+
+    df_unhash = _map_dict(Pipeline([expand, agg]), {"xs": [[1, 2], [3]]}).to_dataframe()
+    assert len(df_unhash) == 3
+    assert df_unhash["items"].tolist() == [10, 20, 30]
+    assert df_unhash["total"].tolist() == [30, 30, 30]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_xarray_dataframe_multi_parent_broadcast_internal_and_root_ragged(
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    # 1. Multi-parent: y[a, b, j*] + s[a, b]
+    prod_2d = pipefunc(output_name="y", mapspec="a_in[a], b_in[b] -> y[a, b, j*]")(
+        lambda a_in, b_in: [a_in * 10 + b_in + k for k in range(a_in + b_in)],
+    )
+    red_2d = pipefunc(output_name="s", mapspec="y[a, b, :] -> s[a, b]")(lambda y: int(np.sum(y)))
+
+    r_mp = _map_dict(Pipeline([prod_2d, red_2d]), {"a_in": [1, 2], "b_in": [1, 2]})
+    ds_mp = r_mp.to_xarray()
+    assert "a:b:j*" in ds_mp.dims
+    total_mp = r_mp["y"].output.total  # (1+1)+(1+2)+(2+1)+(2+2) = 12
+    assert ds_mp.sizes["a:b:j*"] == total_mp
+    assert len(r_mp.to_dataframe(backend=backend)) == total_mp
+
+    # 2. Extra broadcast axis: resp[i, j*, k] + summary[i, k]
+    apply = pipefunc(output_name="resp", mapspec="chunks[i, j*], prompt[k] -> resp[i, j*, k]")(
+        lambda chunks, prompt: f"{prompt}:{chunks}",
+    )
+    red_bc = pipefunc(output_name="summary", mapspec="resp[i, :, k] -> summary[i, k]")(
+        lambda resp: len(resp),
+    )
+
+    r_bc = _map_dict(
+        Pipeline([_split_doc, apply, red_bc]),
+        {"doc": ["a b", "c d e"], "prompt": ["P0", "P1"]},
+    )
+    assert r_bc.to_xarray()["resp"].dims == ("i:j*", "k")
+    df_bc = r_bc.to_dataframe(backend=backend)
+    assert len(df_bc) == 5 * 2
+    assert set(df_bc.columns) == {"doc", "j", "prompt", "chunks", "resp", "summary"}
+
+    # 3. Consumer internal_shape: vec[i, j*, d] + count[i]
+    make_vec = pipefunc(
+        output_name="vec",
+        mapspec="chunks[i, j*] -> vec[i, j*, d]",
+        internal_shape=(3,),
+    )(lambda chunks: [len(chunks), 0, 1])
+    count_chunks = pipefunc(output_name="count", mapspec="chunks[i, :] -> count[i]")(
+        lambda chunks: len(chunks),
+    )
+
+    r_int = _map_dict(Pipeline([_split_doc, make_vec, count_chunks]), {"doc": ["hi there", "z"]})
+    assert r_int.to_xarray()["vec"].dims == ("i:j*", "d")
+    assert len(r_int.to_dataframe(backend=backend)) == 3 * 3
+
+    # 4. Root ragged input -> consumer + reducer (from results AND run_folder)
+    dbl = pipefunc(output_name="emb", mapspec="chunks[i, j*] -> emb[i, j*]")(
+        lambda chunks: chunks * 2,
+    )
+    tot = pipefunc(output_name="total", mapspec="emb[i, :] -> total[i]")(
+        lambda emb: int(np.sum(emb)),
+    )
+
+    p_root = Pipeline([dbl, tot])
+    raw_inputs = {"chunks": [[1, 2], [3]]}
+    r_root = _map_disk(p_root, raw_inputs, tmp_path / "root")
+    ds_root = xarray_dataset_from_results(raw_inputs, r_root, p_root)
+    assert "chunks" in ds_root.coords
+    assert "i:j*" in ds_root.dims
+    df_root = r_root.to_dataframe(backend=backend)
+    assert len(df_root) == 3
+    assert len(load_dataframe(run_folder=tmp_path / "root", backend=backend)) == 3
+    assert set(df_root.columns) == {"i", "j", "chunks", "emb", "total"}
+
+
+def test_xarray_dataframe_dynamic_upstream_and_two_ragged_dims() -> None:
+    gen = pipefunc(output_name="x", mapspec="... -> x[i]")(lambda n: list(range(1, n + 1)))
+    prod_a = pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")(lambda x: [x] * x)
+    prod_b = pipefunc(output_name="b", mapspec="x[i] -> b[i, k*]")(lambda x: [x * 10])
+    total_a = pipefunc(output_name="total_a")(lambda a: a.total)
+
+    results = _map_dict(Pipeline([gen, prod_a, prod_b, total_a]), {"n": 3})
+    ds = results.to_xarray()
+    assert {"i:j*", "i:k*"} <= set(ds.dims)
+    df = results.to_dataframe()
+    assert "x_x" not in df.columns
+    assert "x_y" not in df.columns
+    assert len(df) == 6
+    assert df["total_a"].tolist() == [6] * 6
+
+
+def test_xarray_dataframe_mixed_coord_non_mapspec_ragged_and_root_join(tmp_path: Path) -> None:
+    weight = pipefunc(
+        output_name="weighted",
+        mapspec="chunks[i, j*], weights[i, k] -> weighted[i, j*, k]",
+    )(lambda chunks, weights: len(chunks) * weights)
+    passthrough = pipefunc(output_name="raw_copy")(lambda chunks: chunks)
+
+    pipeline = Pipeline([_split_doc, weight, passthrough])
+    inputs = {"doc": ["hi there", "z"], "weights": np.array([[1.0, 2.0], [3.0, 4.0]])}
+    run_folder = tmp_path / "mixed_coord"
+    results = _map_disk(pipeline, inputs, run_folder)
+
+    da = load_xarray("weighted", pipeline.mapspecs(), inputs, run_folder=run_folder)
+    assert da.dims == ("i:j*", "k")
+    assert "weights" in da.coords
+
+    ds = results.to_xarray()
+    assert ds["weighted"].dims == ("i:j*", "k")
+    assert ds["raw_copy"].dims == ()
+
+    df = results.to_dataframe()
+    assert len(df) == 6
+    assert isinstance(df["raw_copy"].iloc[0], RaggedArray)
+
+    # Root ragged input joined with parent-level regular input `meta[i]`
+    score = pipefunc(output_name="score", mapspec="chunks[i, j*], meta[i] -> score[i, j*]")(
+        lambda chunks, meta: chunks + meta,
+    )
+
+    r_join = _map_dict(Pipeline([score]), {"chunks": [[1, 2], [], [3]], "meta": [10, 20, 30]})
+    assert r_join["score"].output.to_list() == [[11, 12], [], [33]]
+    df_join = r_join.to_dataframe()
+    assert len(df_join) == 3
+    assert df_join["score"].tolist() == [11, 12, 33]
+
+
+def test_default_valued_root_ragged_array_xarray_and_dataframe_export(tmp_path: Path) -> None:
+    """Default-valued root RaggedArrays export cleanly via to_xarray/to_dataframe/load_*."""
+    default_chunks = RaggedArray.from_lists([[1, 2], [3]])
+
+    @pipefunc(output_name="doubled", mapspec="chunks[i, j*] -> doubled[i, j*]")
+    def double(chunks: int) -> int:
+        return chunks * 2
+
+    p1 = Pipeline([double])
+    p1.update_defaults({"chunks": default_chunks})
+    res1 = _map_disk(p1, {}, tmp_path / "run1")
+    for ds1 in (res1.to_xarray(), load_xarray_dataset(run_folder=tmp_path / "run1")):
+        assert "chunks" in ds1.coords
+        assert "doubled" in ds1.data_vars
+    for df1 in (
+        res1.to_dataframe(backend="pandas"),
+        load_dataframe(run_folder=tmp_path / "run1", backend="pandas"),
+    ):
+        assert df1["chunks"].tolist() == [1, 2, 3]
+        assert df1["doubled"].tolist() == [2, 4, 6]
+
+    # Reducer-only subpipeline with default root RaggedArray (no '*' in mapspec)
+    p2 = Pipeline([_sum_chunks])
+    p2.update_defaults({"chunks": default_chunks})
+    res2 = _map_disk(p2, {}, tmp_path / "run2")
+    for ds2 in (res2.to_xarray(), load_xarray_dataset(run_folder=tmp_path / "run2")):
+        assert ds2["sums"].to_numpy().tolist() == [3, 3]
+    assert res2.to_dataframe(backend="pandas")["sums"].tolist() == [3, 3]
+
+
+def test_non_ragged_dataframe_no_coords_and_ragged_root_reducer() -> None:
+    """Non-ragged coord-free datasets keep 1-row DataFrame while ragged-root reducers expand."""
+
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape=(3,))
+    def make_vec() -> np.ndarray:
+        return np.array([10, 20, 30])
+
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i]")
+    def double_vec(x: int) -> int:
+        return x * 2
+
+    df_single = Pipeline([make_vec]).map({}, parallel=False).to_dataframe()
+    assert len(df_single) == 1
+    assert np.array_equal(df_single["x"].iloc[0], np.array([10, 20, 30]))
+
+    df_leaf = (
+        Pipeline([make_vec, double_vec])
+        .map({}, parallel=False)
+        .to_dataframe(load_intermediate=False)
+    )
+    assert len(df_leaf) == 1
+    assert np.array_equal(df_leaf["y"].iloc[0], np.array([20, 40, 60]))
+
+    # Ragged-root reducer with RaggedArray input still expands to N rows
+    res_rag = Pipeline([_sum_chunks]).map(
+        {"chunks": RaggedArray.from_lists([[1, 2], [], [3, 4, 5]])},
+        parallel=False,
+    )
+    assert res_rag.to_xarray(load_intermediate=False).coords["i"].to_numpy().tolist() == [0, 1, 2]
+    df_rag = res_rag.to_dataframe(load_intermediate=False)
+    assert len(df_rag) == 3
+    assert df_rag["sums"].tolist() == [3, 0, 12]
+
+
+def test_xarray_isel_dataframe_alignment() -> None:
+    """xarray_dataset_to_dataframe preserves exact parent alignment after ds.isel(...) slicing."""
+
+    @pipefunc(output_name="summary", mapspec="chunks[i, :] -> summary[i]")
+    def summarize(chunks: np.ndarray) -> str:
+        return f"n={len(chunks)}:{'|'.join(chunks)}"
+
+    ds = (
+        Pipeline([_split_doc, summarize])
+        .map({"doc": ["alpha", "beta gamma"]}, parallel=False)
+        .to_xarray()
+    )
+
+    def _to_clean_df(indexers: dict[str, Any]) -> pd.DataFrame:
+        df = xarray_dataset_to_dataframe(ds.isel(indexers))
+        assert not any(c.startswith("__pipefunc_pos_") for c in df.columns)
+        return df
+
+    df_rev = _to_clean_df({"i:j*": [1, 0]})
+    by_tok = dict(zip(df_rev["chunks"], zip(df_rev["doc"], df_rev["summary"], df_rev["j"])))
+    assert by_tok["alpha"] == ("alpha", "n=1:alpha", 0)
+    assert by_tok["beta"] == ("beta gamma", "n=2:beta|gamma", 0)
+
+    df_short = _to_clean_df({"i:j*": [0]})
+    row_alpha = df_short[df_short["chunks"] == "alpha"].iloc[0]
+    assert (row_alpha["doc"], row_alpha["summary"], row_alpha["j"]) == ("alpha", "n=1:alpha", 0)
+
+    for _, row in _to_clean_df({"i": [1, 0]}).iterrows():
+        exp = (
+            ("alpha", "n=1:alpha") if row["chunks"] == "alpha" else ("beta gamma", "n=2:beta|gamma")
+        )
+        assert (row["doc"], row["summary"]) == exp
+
+    _to_clean_df({"i:j*": 0})
+
+
+# ===========================================================================
+# 2. Distinct CSR Layouts & Independent Same-Named Axes
+# ===========================================================================
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize(
+    ("x_vals", "expected_sizes", "expected_a", "expected_b", "expected_rows"),
+    [
+        ([1], (1, 2), [1], [1, 1], [(1, 0, 1, 0, 1), (1, 0, 1, 1, 1)]),
+        (
+            [1, 2],
+            (3, 3),
+            [1, 2, 2],
+            [1, 1, 2],
+            [(1, 0, 1, 0, 1), (1, 0, 1, 1, 1), (2, 0, 2, 0, 2), (2, 1, 2, 0, 2)],
+        ),
+    ],
+)
+def test_distinct_csr_layouts_same_axis_spelling(
+    tmp_path: Path,
+    backend: str,
+    x_vals: list[int],
+    expected_sizes: tuple[int, int],
+    expected_a: list[int],
+    expected_b: list[int],
+    expected_rows: list[tuple[int, ...]],
+) -> None:
+    pipeline = Pipeline(list(_make_distinct_ab_funcs()))
+    res = _map_disk(pipeline, {"x": x_vals}, tmp_path)
+
+    for ds in (res.to_xarray(), load_xarray_dataset(run_folder=tmp_path)):
+        assert ds["a"].dims == ("i:j*",)
+        assert ds["b"].dims == ("i:j*#2",)
+        assert (ds.sizes["i:j*"], ds.sizes["i:j*#2"]) == expected_sizes
+        assert {"x:j", "x:j#2"} <= set(ds.coords)
+        assert ds["a"].to_numpy().tolist() == expected_a
+        assert ds["b"].to_numpy().tolist() == expected_b
+
+    for df in (
+        res.to_dataframe(backend=backend),
+        load_dataframe(run_folder=tmp_path, backend=backend),
+    ):
+        rows = sorted(zip(*(_col(df, k) for k in ("x", "j", "a", "j#2", "b"))))
+        assert rows == expected_rows
+        assert all(x == a == b for x, _, a, _, b in rows)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_distinct_csr_layouts_empty_parent_and_consumers(backend: str) -> None:
+    prod_a, prod_b = _make_distinct_ab_funcs()
+
+    # Empty row on parent 0 for `a`, 3 rows for `b` -> outer join yields 5 rows
+    df3 = _map_dict(Pipeline([prod_a, prod_b]), {"x": [0, 2]}).to_dataframe(backend=backend)
+    assert len(df3) == 5
+    triples = list(zip(_col(df3, "x"), _col(df3, "a"), _col(df3, "b")))
+    p0 = [(a, b) for x, a, b in triples if x == 0]
+    p1 = [(a, b) for x, a, b in triples if x == 2]
+    assert len(p0) == 3
+    assert all(_is_missing(a) and b == 0 for a, b in p0)
+    assert p1 == [(2.0, 2), (2.0, 2)]
+
+    # Downstream consumers on distinct layouts share only their own ragged domain
+    inc_a = pipefunc(output_name="a2", mapspec="a[i, j*] -> a2[i, j*]")(lambda a: a + 10)
+    inc_b = pipefunc(output_name="b2", mapspec="b[i, j*] -> b2[i, j*]")(lambda b: b + 100)
+
+    res_c = _map_dict(Pipeline([prod_a, inc_a, prod_b, inc_b]), {"x": [1, 2]})
+    ds_c = res_c.to_xarray()
+    assert ds_c["a"].dims == ds_c["a2"].dims == ("i:j*",)
+    assert ds_c["b"].dims == ds_c["b2"].dims == ("i:j*#2",)
+    df_c = res_c.to_dataframe(backend=backend)
+    assert sorted(zip(*(_col(df_c, k) for k in ("x", "a", "a2", "b", "b2")))) == [
+        (1, 1, 11, 1, 101),
+        (1, 1, 11, 1, 101),
+        (2, 2, 12, 2, 102),
+        (2, 2, 12, 2, 102),
+    ]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_dataframe_independent_same_named_axis_different_extents(backend: str) -> None:
+    """Independent branches reusing axis 'i' with different extents cross-join without error."""
+    make_chunks, make_regular = _make_chunks_and_regular()
+
+    df1 = _map_dict(Pipeline([make_chunks, make_regular]), {"x": [1], "v": [5, 6]}).to_dataframe(
+        backend=backend,
+    )
+    assert len(df1) == 2
+    assert _col(df1, "x") == [1, 1]
+    assert _col(df1, "chunks") == [10, 10]
+    assert _col(df1, "j") == [0, 0]
+    assert sorted(zip(_col(df1, "v"), _col(df1, "regular"))) == [(5, 10), (6, 12)]
+
+    # Both branches ragged with same axis label 'i' and different parent extents
+    @pipefunc(output_name="other", mapspec="v[i] -> other[i, j*]")
+    def make_other(v: int) -> list[int]:
+        return [v, v + 1]
+
+    df2 = _map_dict(Pipeline([make_chunks, make_other]), {"x": [1], "v": [5, 6]}).to_dataframe(
+        backend=backend,
+    )
+    assert len(df2) == 4
+    assert _col(df2, "x") == [1, 1, 1, 1]
+    assert _col(df2, "chunks") == [10, 10, 10, 10]
+    assert sorted(zip(_col(df2, "v"), _col(df2, "other"))) == [(5, 5), (5, 6), (6, 6), (6, 7)]
+
+
+def test_dataframe_same_named_axis_same_extent_preserves_outer_join() -> None:
+    """Same axis label with matching extent outer-joins cleanly and preserves empty rows."""
+    df = _map_dict(
+        Pipeline(list(_make_chunks_and_regular())),
+        {"x": [0, 2], "v": [5, 6]},
+    ).to_dataframe(
+        backend="pandas",
+    )
+    assert len(df) == 3
+    row_i0 = df[df["v"] == 5]
+    assert len(row_i0) == 1
+    assert (row_i0["x"].iloc[0], row_i0["regular"].iloc[0]) == (0, 10)
+    assert pd.isna(row_i0["chunks"].iloc[0])
+
+    rows_i1 = df[df["v"] == 6]
+    assert rows_i1["x"].tolist() == [2, 2]
+    assert rows_i1["chunks"].tolist() == [20, 20]
+    assert rows_i1["regular"].tolist() == [12, 12]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_dataframe_fallback_synthetic_coords_colliding_labels_different_sizes(
+    backend: str,
+) -> None:
+    """Two independent root RaggedArrays with colliding fallback label 'i' and different sizes."""
+
+    double_a = pipefunc(output_name="a_out", mapspec="a[i, j*] -> a_out[i, j*]")(lambda a: a * 2)
+    double_b = pipefunc(output_name="b_out", mapspec="b[i, k*] -> b_out[i, k*]")(lambda b: b * 3)
+
+    df = _map_dict(
+        Pipeline([double_a, double_b]),
+        {"a": RaggedArray.from_lists([[1]]), "b": RaggedArray.from_lists([[10], [20, 30]])},
+    ).to_dataframe(backend=backend)
+    assert len(df) == 3
+    assert {"i", "i_idx"} <= set(df.columns)
+    assert _col(df, "a_out") == [2, 2, 2]
+    assert sorted(_col(df, "b_out")) == [30, 60, 90]
+
+
+# ===========================================================================
+# 3. Special Column Names, NaN/Fractional Coords & Polars Without PyArrow
+# ===========================================================================
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_output_named_j_and_collision_with_j_idx(backend: str) -> None:
+    make_j = pipefunc(output_name="j", mapspec="x[i] -> j[i, j*]")(
+        lambda x: [x * 10 + k for k in range(x)],
+    )
+    count_j = pipefunc(output_name="count", mapspec="j[i, :] -> count[i]")(lambda j: len(j))
+
+    res = _map_dict(Pipeline([make_j, count_j]), {"x": [1, 2]})
+    assert res.to_xarray()["j"].to_numpy().tolist() == [10, 20, 21]
+
+    df = res.to_dataframe(backend=backend)
+    assert {"j", "j_idx"} <= set(df.columns)
+    assert _col(df, "j") == [10, 20, 21]
+    assert _col(df, "j_idx") == [0, 0, 1]
+    assert _col(df, "x") == [1, 2, 2]
+    assert _col(df, "count") == [1, 2, 2]
+
+    # When BOTH `j` and `j_idx` are real outputs, ragged level gets `j_idx_2`
+    make_j_idx = pipefunc(output_name="j_idx", mapspec="j[i, j*] -> j_idx[i, j*]")(
+        lambda j: j + 100,
+    )
+
+    df2 = _map_dict(Pipeline([make_j, make_j_idx]), {"x": [1, 2]}).to_dataframe(backend=backend)
+    assert {"x", "j", "j_idx", "j_idx_2"} <= set(df2.columns)
+    assert _col(df2, "j") == [10, 20, 21]
+    assert _col(df2, "j_idx") == [110, 120, 121]
+    assert _col(df2, "j_idx_2") == [0, 0, 1]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_output_named_internal_pos_prefix_survives(backend: str) -> None:
+    make_rows = pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")(
+        lambda x: [x * 10 + k for k in range(x)],
+    )
+    make_pos_i = pipefunc(output_name="__pipefunc_pos__i", mapspec="x[i] -> __pipefunc_pos__i[i]")(
+        lambda x: x * 100,
+    )
+    make_pf_pos_i = pipefunc(
+        output_name="__pf_pos_i__",
+        mapspec="rows[i, j*] -> __pf_pos_i__[i, j*]",
+    )(lambda rows: rows + 1)
+
+    df = _map_dict(Pipeline([make_rows, make_pos_i, make_pf_pos_i]), {"x": [0, 2]}).to_dataframe(
+        backend=backend,
+    )
+    assert {"__pipefunc_pos__i", "__pf_pos_i__"} <= set(df.columns)
+    assert _col(df, "x") == [0, 2, 2]
+    assert _col(df, "__pipefunc_pos__i") == [0, 200, 200]
+    pf_vals = _col(df, "__pf_pos_i__")
+    assert _is_missing(pf_vals[0])
+    assert pf_vals[1:] == [21.0, 22.0]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize(
+    ("mode", "expected_rows"),
+    [
+        ("nan_empty", [(1.75, 1, 10.0), (float("nan"), 0, float("nan"))]),
+        (
+            "first_empty",
+            [(1.75, 0, float("nan")), (float("nan"), 2, 20.0), (float("nan"), 2, 30.0)],
+        ),
+        ("both_nonempty", [(1.75, 1, 10.0), (float("nan"), 2, 20.0), (float("nan"), 2, 30.0)]),
+    ],
+)
+def test_fractional_and_nan_parent_coords_preserved(
+    backend: str,
+    mode: str,
+    expected_rows: list[tuple[float, int, float]],
+) -> None:
+    @pipefunc(output_name="rows", mapspec="x[x] -> rows[x, j*]")
+    def make_rows(x: float) -> list[int]:
+        if mode == "nan_empty":
+            return [] if np.isnan(x) else [10]
+        if mode == "first_empty":
+            return [20, 30] if np.isnan(x) else []
+        return [20, 30] if np.isnan(x) else [10]
+
+    @pipefunc(output_name="count", mapspec="rows[x, :] -> count[x]")
+    def count_rows(rows: np.ndarray) -> int:
+        return len(rows)
+
+    df = _map_dict(Pipeline([make_rows, count_rows]), {"x": [1.75, float("nan")]}).to_dataframe(
+        backend=backend,
+    )
+    assert len(df) == len(expected_rows)
+    if backend == "pandas":
+        assert pd.api.types.is_float_dtype(df["x"].dtype)
+    else:
+        import polars as pl
+
+        assert df["x"].dtype == pl.Float64
+
+    for (ax, ac, ar), (ex, ec, er) in zip(
+        zip(_col(df, "x"), _col(df, "count"), _col(df, "rows")),
+        expected_rows,
+    ):
+        assert _is_missing(ax) if np.isnan(ex) else ax == ex
+        assert ac == ec
+        assert _is_missing(ar) if np.isnan(er) else ar == er
+
+    if mode == "nan_empty":
+        # String ragged values also exercise Polars fallback when PyArrow is absent
+        make_tags = pipefunc(output_name="tags", mapspec="x[x] -> tags[x, j*]")(
+            lambda x: [] if np.isnan(x) else ["ok"],
+        )
+        count_tags = pipefunc(output_name="n_tags", mapspec="tags[x, :] -> n_tags[x]")(
+            lambda tags: len(tags),
+        )
+        df_str = _map_dict(
+            Pipeline([make_tags, count_tags]),
+            {"x": [1.75, float("nan")]},
+        ).to_dataframe(
+            backend=backend,
+        )
+        xs, tags_out = _col(df_str, "x"), _col(df_str, "tags")
+        assert (xs[0], tags_out[0], _is_missing(xs[1]), _is_missing(tags_out[1])) == (
+            1.75,
+            "ok",
+            True,
+            True,
+        )
+
+
+@pytest.mark.skipif(not has_polars, reason="polars not installed")
+def test_polars_without_pyarrow_preserves_dict_objects(monkeypatch: pytest.MonkeyPatch) -> None:
+    pl = _block_pyarrow(monkeypatch)
+
+    make_dict = pipefunc(output_name="d", mapspec="x[i] -> d[i]")(
+        lambda x: {"a": 1} if x == 0 else {"b": 2},
+    )
+    df_reg = _map_dict(Pipeline([make_dict]), {"x": [0, 1]}).to_dataframe(backend="polars")
+    assert (df_reg["d"].dtype, df_reg["d"].to_list()) == (pl.Object, [{"a": 1}, {"b": 2}])
+
+    make_ragged_dicts = pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")(
+        lambda x: [{"a": 1}] if x == 0 else ([] if x == 1 else [{"b": 2}]),
+    )
+    count_rows = pipefunc(output_name="cnt", mapspec="rows[i, :] -> cnt[i]")(lambda rows: len(rows))
+
+    df_rag = _map_dict(Pipeline([make_ragged_dicts, count_rows]), {"x": [0, 1, 2]}).to_dataframe(
+        backend="polars",
+    )
+    assert df_rag["rows"].dtype == pl.Object
+    assert df_rag["rows"].to_list() == [{"a": 1}, None, {"b": 2}]
+    assert df_rag["cnt"].to_list() == [1, 0, 1]
+
+
+@pytest.mark.skipif(not has_polars, reason="polars not installed")
+def test_polars_without_pyarrow_cross_and_outer_joins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Polars export falls back cleanly when pyarrow is unavailable."""
+    pl = _block_pyarrow(monkeypatch)
+    pipeline = Pipeline(list(_make_chunks_and_regular()))
+
+    pl_diff = _map_dict(pipeline, {"x": [1], "v": [5, 6]}).to_dataframe(backend="polars")
+    assert len(pl_diff) == 2
+    assert pl_diff["chunks"].to_list() == [10, 10]
+
+    pl_same = _map_dict(pipeline, {"x": [0, 2], "v": [5, 6]}).to_dataframe(backend="polars")
+    assert len(pl_same) == 3
+    assert pl_same.filter(pl.col("v") == 5)["chunks"].to_list() == [None]
+    assert pl_same.filter(pl.col("v") == 6)["chunks"].to_list() == [20, 20]
