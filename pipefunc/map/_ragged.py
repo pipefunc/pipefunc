@@ -126,8 +126,6 @@ class RaggedLayout:
     def __setstate__(self, state: dict[str, Any]) -> None:
         for key, value in state.items():
             object.__setattr__(self, key, value)
-        if "computed_parents" not in state:
-            object.__setattr__(self, "computed_parents", None)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RaggedLayout):
@@ -183,31 +181,12 @@ class RaggedLayout:
         computed_set = set(self.computed_parents)
         return all(p in computed_set for p in parents)
 
-    def row_slice(self, parent_flat_idx: int) -> slice:
-        """Return ``slice(start, stop)`` into flat storage for ``parent_flat_idx``."""
-        return slice(int(self.offsets[parent_flat_idx]), int(self.offsets[parent_flat_idx + 1]))
-
     def flat_parent_for_flat(self, flat_idx: int) -> int:
         """Return the flat parent index owning ``flat_idx`` in O(log n_parents) time."""
         if not (0 <= flat_idx < self.total):
             msg = f"Flat index {flat_idx} out of bounds for ragged total {self.total}."
             raise IndexError(msg)
         return int(np.searchsorted(self.offsets, flat_idx, side="right")) - 1
-
-    def parent_index_for_flat(self, flat_idx: int) -> tuple[int, ...]:
-        """Return multi-dimensional parent coordinates for ``flat_idx``."""
-        parent_flat = self.flat_parent_for_flat(flat_idx)
-        return tuple(int(c) for c in np.unravel_index(parent_flat, self.parent_shape))
-
-    def flat_indices_for_parent_mask(
-        self,
-        parent_mask: npt.NDArray[np.bool_],
-    ) -> npt.NDArray[np.int64]:
-        """Return flat CSR indices belonging to parents where ``parent_mask`` is True."""
-        if self.total == 0:
-            return np.empty(0, dtype=np.int64)
-        flat_mask = np.asarray(parent_mask, dtype=bool).ravel()
-        return np.flatnonzero(flat_mask[self.parent_indices]).astype(np.int64)
 
     @classmethod
     def from_lengths(
@@ -568,18 +547,6 @@ class RaggedArray:
                 pos += 1
         return cls(flat_data, layout, logical_axes=(*parent_axes, ragged_axis), extra_axes=())
 
-    @classmethod
-    def from_storage(
-        cls,
-        storage: StorageBase,
-        layout: RaggedLayout,
-        *,
-        logical_axes: tuple[str, ...] | None = None,
-        extra_axes: tuple[str, ...] | None = None,
-    ) -> RaggedArray:
-        """Load a ``RaggedArray`` from a flat rectangular ``StorageBase``."""
-        return cls(storage.to_array(), layout, logical_axes=logical_axes, extra_axes=extra_axes)
-
     @property
     def parent_shape(self) -> tuple[int, ...]:
         """Shape of the regular parent dimensions."""
@@ -651,9 +618,7 @@ class RaggedArray:
 
     def __len__(self) -> int:
         first_dim = self.shape[0]
-        if first_dim is None:
-            msg = "Ragged axis at dimension 0 has no single length."
-            raise TypeError(msg)
+        assert first_dim is not None
         return first_dim
 
     def __iter__(self) -> Iterator[Any]:

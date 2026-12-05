@@ -664,13 +664,11 @@ def _update_shape_in_store(
         external_shape = external_shape_from_mask(shape, mask)
         internal_shape = internal_shape_from_mask(shape, mask)
         assert len(storage.shape) == len(external_shape)
-        if len(storage.internal_shape) == len(internal_shape):
-            merged_internal: ShapeTuple = tuple(
-                old_d if new_d == "?" and isinstance(old_d, int) else new_d
-                for old_d, new_d in zip(storage.internal_shape, internal_shape)
-            )
-        else:
-            merged_internal = storage.internal_shape
+        assert len(storage.internal_shape) == len(internal_shape)
+        merged_internal: ShapeTuple = tuple(
+            old_d if new_d == "?" and isinstance(old_d, int) else new_d
+            for old_d, new_d in zip(storage.internal_shape, internal_shape)
+        )
         if storage.shape == external_shape and storage.internal_shape == merged_internal:
             return
         storage.shape = external_shape
@@ -948,8 +946,7 @@ def _validate_resume_unresolved_ragged_dependents(
     old: RunInfo,
     ragged_meta: Mapping[str, RaggedArrayMeta] | None = None,
 ) -> None:
-    if old.run_folder is None:
-        return
+    assert old.run_folder is not None
     ragged_candidates = (
         set(old.ragged_layouts)
         | set(ragged_meta or {})

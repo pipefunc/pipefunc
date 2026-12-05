@@ -1111,7 +1111,7 @@ def test_producer_cache_picker_body_change_and_unpicklable(
     v1_pickled = cloudpickle.dumps(pick_v1)
     v1_key = _output_picker_key(pick_v1)
 
-    calls = 0
+    calls = [0]
     cache_dir = tmp_path / "picker_disk_cache"
 
     def _make_prod(picker: Any) -> Any:
@@ -1122,15 +1122,14 @@ def test_producer_cache_picker_body_change_and_unpicklable(
             output_picker=picker,
         )
         def make_rows(x: int) -> list[int]:
-            nonlocal calls
-            calls += 1
+            calls[0] += 1
             return list(range(x))
 
         return make_rows
 
     p1 = Pipeline([_make_prod(pick_v1)], cache_type="disk", cache_kwargs={"cache_dir": cache_dir})
     res1 = _map_dict(p1, {"x": [2]})
-    assert calls == 1
+    assert calls[0] == 1
     assert res1["chunks"].output.to_list() == [[1, 2]]
 
     exec("def pick(r, _n):\n    return [v + 100 for v in r]\n", mod.__dict__)  # noqa: S102
@@ -1140,12 +1139,12 @@ def test_producer_cache_picker_body_change_and_unpicklable(
 
     p2 = Pipeline([_make_prod(pick_v2)], cache_type="disk", cache_kwargs={"cache_dir": cache_dir})
     res2 = _map_dict(p2, {"x": [2]})
-    assert calls == 2
+    assert calls[0] == 2
     assert res2["chunks"].output.to_list() == [[100, 101]]
 
     # Repeated run with updated picker hits DiskCache cleanly
     res2_again = _map_dict(p2, {"x": [2]})
-    assert calls == 2
+    assert calls[0] == 2
     assert res2_again["chunks"].output.to_list() == [[100, 101]]
 
     # (b) Unpicklable picker cleanly bypasses cache without crashing or returning stale hits
@@ -1192,7 +1191,7 @@ def test_producer_cache_picker_body_change_and_unpicklable(
 @pytest.mark.parametrize("cache_type", ["simple", "hybrid"])
 def test_producer_cache_with_draining_iterator_and_output_picker(cache_type: str) -> None:
     """Draining iterator inside dict + output_picker returns full rows on cache hit without mutation leak."""
-    calls = 0
+    calls = [0]
 
     @pipefunc(
         output_name=("chunks", "count"),
@@ -1201,13 +1200,12 @@ def test_producer_cache_with_draining_iterator_and_output_picker(cache_type: str
         output_picker=lambda r, n: list(r[n]) if n == "chunks" else r[n],
     )
     def make_rows(x: int) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
+        calls[0] += 1
         return {"chunks": iter(range(x)), "count": x}
 
     pipeline = Pipeline([make_rows], cache_type=cache_type)  # type: ignore[arg-type]
     res1 = _map_dict(pipeline, {"x": [2, 2]})
-    assert calls == 1
+    assert calls[0] == 1
     assert res1["chunks"].output.to_list() == [[0, 1], [0, 1]]
     assert res1["count"].output.tolist() == [2, 2]
 
@@ -1215,7 +1213,7 @@ def test_producer_cache_with_draining_iterator_and_output_picker(cache_type: str
     res1["chunks"].output.flat_data[0] = 999
 
     res2 = _map_dict(pipeline, {"x": [2, 2]})
-    assert calls == 1
+    assert calls[0] == 1
     assert res2["chunks"].output.to_list() == [[0, 1], [0, 1]]
     assert res2["count"].output.tolist() == [2, 2]
 
@@ -1912,7 +1910,7 @@ def test_slurm_routed_chunk_order_sync_and_async(
     return_results: bool,
 ) -> None:
     """Slurm error-routing placing local error index 1 before valid index 0 preserves CSR order."""
-    import pipefunc.map._run as run_mod
+    from pipefunc.map import _run as run_mod
 
     monkeypatch.setattr(run_mod, "should_filter_error_indices", lambda _ex, eh: eh == "continue")
 
@@ -1957,7 +1955,7 @@ def test_slurm_callable_resources_and_large_ragged_input_to_disk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Slurm callable resources and large-input FileValue spilling work for ragged steps."""
-    import pipefunc.map._run_info as run_info_mod
+    from pipefunc.map import _run_info as run_info_mod
 
     @pipefunc(
         output_name="chunks",
@@ -2077,3 +2075,691 @@ def test_slurm_callable_resources_and_large_ragged_input_to_disk(
     assert p_root.map(spilled, run_folder=tmp_path / "run", parallel=False)[
         "out"
     ].output.to_list() == [[2, 3], [], [4, 5, 6]]
+
+
+# ---------------------------------------------------------------------------
+# Coverage for validation, coercion, mapspec, pydantic, and runtime edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_add_mapspec_axis_on_ragged_root() -> None:
+    """add_mapspec_axis on a ragged root inserts before j* and into non-mapspec siblings."""
+
+    @pipefunc(output_name="y", mapspec="r[i, j*] -> y[i, j*]")
+    def consume(r: int) -> int:
+        return r + 1
+
+    @pipefunc(output_name="z")
+    def whole(y: Any) -> int:
+        return len(y)
+
+    pipeline = Pipeline([consume, whole])
+    pipeline.add_mapspec_axis("r", axis="k")
+    assert str(pipeline["y"].mapspec) == "r[i, k, j*] -> y[i, k, j*]"
+    assert str(pipeline["z"].mapspec) == "y[:, k, :] -> z[k]"
+
+
+def test_fixed_indices_with_fully_sliced_input() -> None:
+    """_validate_fixed_indices skips regular inputs whose axes are all ':'."""
+
+    @pipefunc(output_name="y", mapspec="x[i], a[:] -> y[i]")
+    def combine(x: int, a: list[int]) -> int:
+        return x + sum(a)
+
+    res = _map_dict(Pipeline([combine]), {"x": [1, 2], "a": [10, 20]}, fixed_indices={"i": 0})
+    assert res["y"].output[0] == 31
+
+
+def test_pydantic_ragged_payload_types_and_validation() -> None:
+    """Pydantic ragged payload handles bool/bytes/object leaves and rejects invalid payloads."""
+    pydantic = pytest.importorskip("pydantic")
+
+    @pipefunc(output_name="out", mapspec="r[i, j*] -> out[i, j*]")
+    def identity(r: Any) -> Any:
+        return r
+
+    model = Pipeline([identity]).pydantic_model()
+    base: dict[str, Any] = {
+        "values": [1, 2],
+        "values_shape": (2,),
+        "offsets": [0, 1, 2],
+        "parent_shape": (2,),
+        "parent_axes": ("i",),
+        "ragged_axis": "j",
+        "logical_axes": ("i", "j"),
+        "extra_axes": (),
+        "dtype": None,
+        "mask": None,
+        "computed_parents": None,
+    }
+
+    # Valid leaf kinds: bool, bytes, and other (dict/None)
+    for values, expected_dtype in [
+        ([True, False], np.dtype(bool)),
+        ([b"a", b"b"], np.dtype("S1")),
+        ([{"a": 1}, None], np.dtype(object)),
+    ]:
+        parsed = model.model_validate({"r": {**base, "values": values}})
+        assert isinstance(parsed.r, RaggedArray)
+        assert parsed.r.flat_data.dtype == expected_dtype
+
+    invalid_overrides: list[tuple[dict[str, Any], str]] = [
+        ({"mask": [1, 0]}, "entries must be booleans"),
+        ({"parent_axes": (), "parent_shape": ()}, "must be non-empty and match"),
+        ({"parent_shape": (-1,)}, "non-negative integers"),
+        ({"logical_axes": ("i", "j", "k")}, "Expected `logical_axes` of length 2"),
+        ({"extra_axes": ("x",)}, "must partition `logical_axes`"),
+        ({"logical_axes": ("j", "i")}, "must precede `ragged_axis`"),
+        ({"values_shape": (2, 1)}, "Expected `values_shape` of rank 1"),
+        ({"values_shape": (-1,)}, "non-negative integers"),
+        ({"offsets": [1, 2, 3]}, "starting at 0"),
+        ({"offsets": [0, 2, 1]}, "monotonically non-decreasing"),
+        ({"offsets": [0, 1, 3]}, r"must match `values_shape\[0\]`"),
+        ({"values": [[1, 2], [3, 4]], "dtype": "int64"}, "does not match `values_shape`"),
+    ]
+    for override, match in invalid_overrides:
+        with pytest.raises(pydantic.ValidationError, match=match):
+            model.model_validate({"r": {**base, **override}})
+
+
+@pytest.mark.parametrize(
+    ("spec_str", "match"),
+    [
+        ("a[i, j*], b[i, j] -> c[i, j*]", r"must be indexed as 'j\*'"),
+        ("a[i, j*] -> c[i, j*], d[i, k, j*]", "identical indices"),
+        ("a[i, j*], b[k] -> c[i, j*]", "do not appear in the output"),
+        ("x[i, j] -> y[i, j*]", "cannot match regular input axis"),
+        ("a[:] -> y[i, j*]", "requires at least one regular parent axis"),
+        ("x[i], z[k] -> a[i, k, j*], b[k, i, j*]", "All ragged output arrays must have identical"),
+        ("x[i] -> y[j*]", "at least one regular parent axis"),
+        ("x[i], z[k] -> y[i, k, j*], meta[i]", "must match parent axes"),
+        ("x[i], z[k] -> y[i, j*]", "do not appear in the output"),
+        ("x[i, 1*] -> y[i, 1*]", "not a valid Python identifier"),
+        ("x[i, i*] -> y[i, i*]", "Duplicate ragged axis"),
+        ("x[i*, i] -> y[i*, i]", "Duplicate ragged axis"),
+    ],
+)
+def test_mapspec_ragged_validation_errors(spec_str: str, match: str) -> None:
+    """MapSpec rejects malformed ragged producer/consumer syntax and axis configurations."""
+    with pytest.raises(ValueError, match=match):
+        MapSpec.from_string(spec_str)
+
+
+def test_arrayspec_and_analyze_ragged_mapspecs_edge_cases() -> None:
+    """ArraySpec normalization and analyze_ragged_mapspecs handle all edge/error cases."""
+    from pipefunc.map._mapspec import ArraySpec
+
+    spec = ArraySpec("x", ("i", "j"), ragged_axes={"j"})  # type: ignore[arg-type]
+    assert spec.ragged_axes == frozenset({"j"})
+    with pytest.raises(ValueError, match="not present in axes"):
+        ArraySpec("x", ("i", "j"), ragged_axes=frozenset({"k"}))
+    with pytest.raises(ValueError, match="requires at least one regular parent axis"):
+        MapSpec(
+            inputs=(ArraySpec("x", ("i",)),),
+            outputs=(ArraySpec("y", ("j", "j"), frozenset({"j"})),),
+        )
+
+    ra2 = RaggedArray.from_lists([[1, 2], [3]])
+    ra3 = RaggedArray(
+        np.arange(6).reshape(3, 2),
+        ra2.layout,
+        logical_axes=("i", "j", "__ragged_axis_2"),
+        extra_axes=("__ragged_axis_2",),
+    )
+
+    # Runtime root rank mismatch and ragged-axis position mismatch
+    ms3 = MapSpec.from_string("r[i, k, j*] -> y[i, k, j*]")
+    with pytest.raises(ValueError, match="has rank 2, but"):
+        analyze_ragged_mapspecs([ms3], root_ragged_inputs={"r": ra2})
+    ra3_wrong_pos = RaggedArray(
+        np.arange(6).reshape(3, 2),
+        ra2.layout,
+        logical_axes=("i", "j", "k"),
+        extra_axes=("k",),
+    )
+    with pytest.raises(ValueError, match="has ragged axis at dimension 1"):
+        analyze_ragged_mapspecs([ms3], root_ragged_inputs={"r": ra3_wrong_pos})
+
+    # Runtime root axis name collision disambiguation loop
+    ms_col = MapSpec.from_string("r[__ragged_axis_2, b*, :] -> y[__ragged_axis_2, b*]")
+    meta_col = analyze_ragged_mapspecs([ms_col], root_ragged_inputs={"r": ra3})
+    assert meta_col["r"].logical_axes == ("__ragged_axis_2", "b", "___ragged_axis_2")
+
+    # Runtime root skipped when already in produced_names; standalone root without specs
+    assert analyze_ragged_mapspecs([], produced_names={"r"}, root_ragged_inputs={"r": ra2}) == {}
+    meta_nospec = analyze_ragged_mapspecs([], root_ragged_inputs={"r": ra2})
+    assert meta_nospec["r"].logical_axes == ra2.logical_axes
+
+    # End-to-end pipeline with non-mapspec function consuming a root RaggedArray
+    @pipefunc(output_name="n")
+    def count_total(r: RaggedArray) -> int:
+        return r.total
+
+    assert _map_dict(Pipeline([count_total]), {"r": ra2})["n"].output == 3
+
+    # Static root unnamed axis disambiguation loop
+    ms_unnamed = MapSpec.from_string("r[__unnamed_2, j*, :] -> y[__unnamed_2, j*]")
+    meta_unnamed = analyze_ragged_mapspecs([ms_unnamed])
+    assert meta_unnamed["r"].logical_axes == ("__unnamed_2", "j", "___unnamed_2")
+
+    # Static root with all leading dims sliced across two consumers
+    with pytest.raises(ValueError, match="Column slicing across ragged axis"):
+        analyze_ragged_mapspecs(
+            [
+                MapSpec.from_string("r[i, :, j*] -> y[i, j*]"),
+                MapSpec.from_string("r[:, k, j*] -> z[k, j*]"),
+            ],
+        )
+
+    # Static root component alongside independent producer+consumer component
+    meta_mixed = analyze_ragged_mapspecs(
+        [
+            MapSpec.from_string("r[i, j*] -> y[i, j*]"),
+            MapSpec.from_string("x[a] -> p[a, b*]"),
+            MapSpec.from_string("p[a, b*] -> q[a, b*]"),
+        ],
+    )
+    assert meta_mixed["r"].parent_axes == ("i",)
+    assert meta_mixed["q"].parent_axes == ("a",)
+
+    # Produced ragged array re-indexed with '*' at wrong dimension position
+    @pipefunc(output_name="p", mapspec="x[i] -> p[i, j*]")
+    def prod_p(x: int) -> list[int]:
+        return [x]
+
+    @pipefunc(output_name="q", mapspec="p[i, j*], y[k] -> q[i, j*, k]")
+    def make_q(p: int, y: int) -> int:
+        return p + y
+
+    @pipefunc(output_name="out", mapspec="q[i, :, k*] -> out[i, k*]")
+    def bad_q(q: Any) -> Any:
+        return q
+
+    with pytest.raises(ValueError, match=r"marks axis 'k\*' at dimension 2"):
+        Pipeline([prod_p, make_q, bad_q])
+
+
+def test_ragged_layout_edge_cases() -> None:
+    """Validate RaggedLayout error guards, slicing, and join mismatches."""
+    from pipefunc.map._ragged import join_ragged_layouts
+
+    # validate_ragged_row accepts 1-D+ numpy arrays
+    assert validate_ragged_row(np.array([1, 2, 3]), "r") == [1, 2, 3]
+
+    # RaggedLayout validation errors
+    layout_errors: list[tuple[dict[str, Any], str]] = [
+        ({"parent_axes": (), "parent_shape": (), "offsets": [0]}, "at least one parent axis"),
+        ({"parent_axes": ("i", "k"), "parent_shape": (2,), "offsets": [0, 1, 2]}, "must match"),
+        ({"parent_shape": (-1,), "offsets": [0]}, "non-negative integers"),
+        ({"parent_shape": (True,), "offsets": [0, 1]}, "non-negative integers"),
+        ({"offsets": [0, 1]}, "1-D with length 3"),
+        ({"offsets": [1, 2, 3]}, r"`offsets\[0\]` must be 0"),
+        ({"error_parents": (5,)}, "Error parent index 5 out of bounds"),
+        ({"offsets": [0, 2, 3], "error_parents": (0,)}, "occupy exactly 1 flat slot"),
+        ({"computed_parents": (5,)}, "Computed parent index 5 out of bounds"),
+    ]
+    for kwargs, match in layout_errors:
+        params: dict[str, Any] = {
+            "parent_axes": ("i",),
+            "parent_shape": (2,),
+            "ragged_axis": "j",
+            "offsets": np.array([0, 1, 2], dtype=np.int64),
+        }
+        params.update(kwargs)
+        with pytest.raises(ValueError, match=match):
+            RaggedLayout(**params)
+
+    layout = RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1])
+    with pytest.raises(IndexError, match="out of bounds"):
+        layout.flat_parent_for_flat(-1)
+    with pytest.raises(IndexError, match="out of bounds"):
+        layout.flat_parent_for_flat(layout.total)
+    with pytest.raises(ValueError, match="Expected 2 parent axes"):
+        layout.rebind_axes(("i", "k"), "j")
+
+    # slice_parents preserves or clears computed_parents
+    partial = RaggedLayout(
+        ("i",),
+        (2,),
+        "j",
+        np.array([0, 2, 2], dtype=np.int64),
+        computed_parents=(0,),
+    )
+    sub_full, _ = partial.slice_parents((slice(0, 1),))
+    assert sub_full.computed_parents is None
+    sub_partial, _ = partial.slice_parents((slice(None),))
+    assert sub_partial.computed_parents == (0,)
+
+    # join_ragged_layouts mismatches
+    other_shape = RaggedLayout.from_lengths(("i",), (3,), "j", [1, 1, 1])
+    other_lens = RaggedLayout.from_lengths(("i",), (2,), "j", [1, 2])
+    with pytest.raises(ValueError, match="incompatible parent shapes"):
+        join_ragged_layouts(
+            ["a", "b"],
+            [layout, other_shape],
+            parent_axes=("i",),
+            ragged_axis="j",
+            context="ctx",
+        )
+    with pytest.raises(ValueError, match="incompatible ragged layouts"):
+        join_ragged_layouts(
+            ["a", "b"],
+            [layout, other_lens],
+            parent_axes=("i",),
+            ragged_axis="j",
+            context="ctx",
+        )
+
+
+def test_ragged_array_construction_and_from_nested() -> None:
+    """Validate RaggedArray construction errors, from_nested, and contains_error."""
+
+    layout = RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1])
+
+    # RaggedArray construction errors and list coercion
+    coerced = RaggedArray([10, 20, 30], layout)  # type: ignore[arg-type]
+    assert coerced.flat_data.dtype == object
+    with pytest.raises(ValueError, match="at least 1-D"):
+        RaggedArray(np.array(5), layout)
+    with pytest.raises(ValueError, match=r"`flat_data.shape\[0\]`"):
+        RaggedArray(np.array([1, 2]), layout)
+    with pytest.raises(ValueError, match="`extra_axes` length"):
+        RaggedArray(np.array([1, 2, 3]), layout, extra_axes=("k",))
+    with pytest.raises(ValueError, match="must permute"):
+        RaggedArray(np.array([1, 2, 3]), layout, logical_axes=("i", "z"))
+
+    # from_nested edge/error cases
+    with pytest.raises(ValueError, match="at least one parent axis"):
+        RaggedArray.from_nested([[1]], parent_axes=(), ragged_axis="j")
+    with pytest.raises(TypeError, match="Expected nested sequence"):
+        RaggedArray.from_nested("abc", parent_axes=("i",), ragged_axis="j")
+    with pytest.raises(TypeError, match="0-D numpy array"):
+        RaggedArray.from_nested(np.array(5), parent_axes=("i",), ragged_axis="j")
+    empty_2d = RaggedArray.from_nested([], parent_axes=("i", "k"), ragged_axis="j")
+    assert empty_2d.shape == (0, 0, None)
+    with pytest.raises(ValueError, match="Inconsistent parent dimensions"):
+        RaggedArray.from_nested([[[1], [2]], [[3]]], parent_axes=("i", "k"), ragged_axis="j")
+
+    # contains_error on numeric dtype
+    num_ra = RaggedArray(np.array([1, 2, 3]), layout)
+    assert not num_ra.contains_error
+    ra_e2 = RaggedArray(np.zeros((3, 2)), layout, extra_axes=("k",))
+    ra_e3 = RaggedArray(np.zeros((3, 3)), layout, extra_axes=("k",))
+    assert ra_e2 != ra_e3
+
+
+def test_ragged_array_equality_and_error_indexing() -> None:
+    """Validate RaggedArray equality edge cases and multi-extra-axis error indexing."""
+    from pipefunc.exceptions import ErrorSnapshot
+
+    layout = RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1])
+    num_ra = RaggedArray(np.array([1, 2, 3]), layout)
+
+    # Equality: shape mismatch, masked mask mismatch, nested ndarray vs ndarray/scalar
+    ra_2d_extra = RaggedArray(np.arange(6).reshape(3, 2), layout, extra_axes=("k",))
+    assert num_ra != ra_2d_extra
+    ma1 = RaggedArray(np.ma.MaskedArray([1, 2, 3], mask=[True, False, False]), layout)
+    ma2 = RaggedArray(np.ma.MaskedArray([1, 2, 3], mask=[False, True, False]), layout)
+    assert ma1 != ma2
+    obj_a = np.empty(3, dtype=object)
+    obj_a[:] = [np.array([1, 2]), 5, np.array([3])]
+    obj_b = np.empty(3, dtype=object)
+    obj_b[:] = [np.array([1, 2]), 5, np.array([3])]
+    obj_c = np.empty(3, dtype=object)
+    obj_c[:] = [99, 5, np.array([3])]
+    assert RaggedArray(obj_a, layout) == RaggedArray(obj_b, layout)
+    assert RaggedArray(obj_a, layout) != RaggedArray(obj_c, layout)
+
+    # Error parent with permuted 2 extra axes transposes error ndarray on indexing,
+    # and slicing ragged axis preserves error parent
+    err = ErrorSnapshot(lambda: None, ValueError("boom"), (), {})
+    err_layout = RaggedLayout.from_lengths(("i",), (2,), "j", [1, 2], error_parents=(0,))
+    err_flat = np.empty((3, 2, 3), dtype=object)
+    err_flat[0] = np.arange(6).reshape(2, 3)
+    err_flat[1:] = 7
+    err_ra = RaggedArray(
+        err_flat,
+        err_layout,
+        logical_axes=("i", "j", "m", "k"),
+        extra_axes=("k", "m"),
+    )
+    assert err_ra[0].shape == (3, 2)
+    np.testing.assert_array_equal(err_ra[0], np.arange(6).reshape(2, 3).T)
+
+    err_ra_1d = RaggedArray(np.array([err, 10, 20], dtype=object), err_layout)
+    sliced_err = err_ra_1d[:, :1]
+    assert sliced_err.layout.error_parents == (0,)
+    assert sliced_err[0] is err
+    assert sliced_err[1].tolist() == [10]
+
+
+def test_shapes_coercion_and_non_mapspec_input_edge_cases() -> None:
+    """Cover extract_root_ragged_inputs, _coerce_root_ragged_input, rank check, and non-mapspec input."""
+    from pipefunc.map._mapspec import RaggedArrayMeta
+    from pipefunc.map._shapes import (
+        _coerce_root_ragged_input,
+        extract_root_ragged_inputs,
+        resolve_axis_in_mapspec,
+    )
+
+    assert resolve_axis_in_mapspec(MapSpec.from_string("x[i] -> y[i]"), "i", {}) == "?"
+
+    ra = RaggedArray.from_lists([[1, 2], [3]])
+    assert extract_root_ragged_inputs(["a", "missing"], {"a": ra}) == {"a": ra}
+
+    meta_2p = RaggedArrayMeta("r", ("i", "k"), "j", (), (), ("i", "k", "j"))
+    meta_1e = RaggedArrayMeta("r", ("i",), "j", ("k",), (), ("i", "j", "k"))
+    meta_lead_e = RaggedArrayMeta("r", ("i",), "j", ("k",), (), ("k", "i", "j"))
+    meta_swap_e = RaggedArrayMeta("r", ("i",), "j", ("m", "k"), (), ("i", "j", "m", "k"))
+
+    with pytest.raises(ValueError, match="expected 2 parent dim"):
+        _coerce_root_ragged_input(ra, meta_2p)
+    with pytest.raises(ValueError, match="expected 1 extra dim"):
+        _coerce_root_ragged_input(ra, meta_1e)
+
+    ra_with_e = RaggedArray(
+        np.arange(6).reshape(3, 2),
+        ra.layout,
+        logical_axes=("i", "j", "k"),
+        extra_axes=("k",),
+    )
+    with pytest.raises(ValueError, match="has ragged axis at dimension 1"):
+        _coerce_root_ragged_input(ra_with_e, meta_lead_e)
+
+    ra_lead_e = RaggedArray(
+        np.arange(6).reshape(3, 2),
+        ra.layout,
+        logical_axes=("k", "i", "j"),
+        extra_axes=("k",),
+    )
+    meta_parent_pos = RaggedArrayMeta("r", ("i",), "j", ("k",), (), ("i", "k", "j"))
+    with pytest.raises(ValueError, match=r"has parent axis\(es\) at dimension\(s\)"):
+        _coerce_root_ragged_input(ra_lead_e, meta_parent_pos)
+
+    # Transpose when extra_axes positions differ from meta
+    ra_two_e = RaggedArray(
+        np.arange(18).reshape(3, 2, 3),
+        ra.layout,
+        logical_axes=("i", "j", "m", "k"),
+        extra_axes=("k", "m"),
+    )
+    transposed = _coerce_root_ragged_input(ra_two_e, meta_swap_e)
+    assert transposed.flat_data.shape == (3, 3, 2)
+    np.testing.assert_array_equal(transposed.flat_data, np.transpose(ra_two_e.flat_data, (0, 2, 1)))
+
+    # Plain nested list rejected when trailing extra axes exist
+    @pipefunc(output_name="out", mapspec="r[i, j*, k] -> out[i, j*, k]")
+    def use_extra(r: int) -> int:
+        return r
+
+    with pytest.raises(TypeError, match="has extra axes"):
+        _map_dict(Pipeline([use_extra]), {"r": [[[1, 2], [3, 4]]]})
+
+    # Input rank mismatch in ragged mapspec
+    @pipefunc(output_name="out", mapspec="x[i, k] -> out[i, k, j*]")
+    def prod_2d(x: int) -> list[int]:
+        return [x]
+
+    with pytest.raises(ValueError, match="Expecting array of rank 2"):
+        _map_dict(Pipeline([prod_2d]), {"x": np.array([1, 2])})
+
+    # Non-mapspec 2-D output feeding a ragged producer and regular sibling
+    @pipefunc(output_name="arr")
+    def make_arr() -> np.ndarray:
+        return np.array([[1, 2, 3], [4, 5, 6]])
+
+    @pipefunc(output_name="rows", mapspec="arr[i] -> rows[i, j*]")
+    def split_row(arr: np.ndarray) -> list[int]:
+        return arr.tolist()
+
+    @pipefunc(output_name="sums", mapspec="arr[i] -> sums[i]")
+    def sum_row(arr: np.ndarray) -> int:
+        return int(arr.sum())
+
+    res = _map_dict(Pipeline([make_arr, split_row, sum_row]), {})
+    assert res["rows"].output.to_list() == [[1, 2, 3], [4, 5, 6]]
+    assert res["sums"].output.tolist() == [6, 15]
+
+
+def test_ragged_selection_plan_and_map_error_scan() -> None:
+    """Cover selection plan unpickling, map-scoped error scanning, and multi-axis extra slicing."""
+    from pipefunc.map._run_ragged import _RaggedSelectionPlan
+
+    # 1. _RaggedSelectionPlan __setstate__ restores empty _cache
+    layout = RaggedLayout.from_lengths(("i",), (2,), "j", [1, 2])
+    plan = _RaggedSelectionPlan(
+        mode="producer",
+        mapspec=MapSpec.from_string("x[i] -> y[i, j*]"),
+        in_ragged_layouts={},
+        in_ragged_meta={},
+        external_axes=("i",),
+        external_shape=(2,),
+    )
+    plan._cache[("flat", "x")] = np.array([1])
+    restored = cloudpickle.loads(cloudpickle.dumps(plan))
+    assert restored._cache == {}
+
+    # 2. _scan_ragged_map_error_info: both normal and ephemeral-error branches
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def mk(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="dyn", mapspec="chunks[i, j*] -> dyn[i, j*, k]", internal_shape=("?",))
+    def all_fail_dyn(chunks: int) -> list[int]:
+        msg = f"fail {chunks}"
+        raise ValueError(msg)
+
+    @pipefunc(
+        output_name="ok_out",
+        mapspec="chunks[i, j*] -> ok_out[i, j*]",
+        resources=lambda _kw: Resources(cpus=1),
+        resources_scope="map",
+    )
+    def map_res_ok(chunks: int) -> int:
+        return chunks + 1
+
+    @pipefunc(
+        output_name="ephem_out",
+        mapspec="dyn[i, j*, :] -> ephem_out[i, j*]",
+        resources=lambda _kw: Resources(cpus=1),
+        resources_scope="map",
+    )
+    def map_res_ephem(dyn: Any) -> Any:
+        return dyn
+
+    res_err_scan = _map_dict(
+        Pipeline([mk, all_fail_dyn, map_res_ok, map_res_ephem]),
+        {"x": [1, 1]},
+        error_handling="continue",
+    )
+    assert res_err_scan["ok_out"].output.to_list() == [[1], [1]]
+    assert all(
+        isinstance(v, PropagatedErrorSnapshot) for v in res_err_scan["ephem_out"].output.flat_data
+    )
+
+    # 3. _select_ragged_element_input with >1 sliced extra axes (transposed logical order)
+    ra_4d = RaggedArray(
+        np.arange(18).reshape(3, 2, 3),
+        layout,
+        logical_axes=("i", "k", "j", "m"),
+        extra_axes=("m", "k"),
+    )
+
+    @pipefunc(output_name="mat", mapspec="r[i, :, j*, :] -> mat[i, j*]")
+    def inspect_mat(r: np.ndarray) -> tuple[int, ...]:
+        return r.shape
+
+    res_4d = _map_dict(Pipeline([inspect_mat]), {"r": ra_4d})
+    assert res_4d["mat"].output.to_list() == [[(3, 2)], [(3, 2), (3, 2)]]
+
+
+def test_ragged_error_slicing_and_multi_output_validation() -> None:
+    """Cover single/multi-parent error slicing and multi-output error row validation."""
+    from pipefunc.exceptions import ErrorSnapshot
+
+    # 1. _slice_single_parent_ragged error branches:
+    #    (a) root RaggedArray with error parent
+    err = ErrorSnapshot(lambda: None, ValueError("root err"), (), {})
+    err_layout = RaggedLayout.from_lengths(("i",), (2,), "j", [1, 2], error_parents=(0,))
+    err_ra = RaggedArray(np.array([err, 10, 20], dtype=object), err_layout)
+
+    @pipefunc(output_name="s", mapspec="r[i, :] -> s[i]")
+    def red_root(r: np.ndarray) -> int:
+        return int(np.sum(r))
+
+    res_root_err = _map_dict(Pipeline([red_root]), {"r": err_ra}, error_handling="continue")
+    assert isinstance(res_root_err["s"].output[0], PropagatedErrorSnapshot)
+    assert res_root_err["s"].output[1] == 30
+
+    #    (b) unresolved all-error dynamic StorageBase + resolved multi-dim StorageBase error unwrap
+    @pipefunc(output_name="p_err", mapspec="x[i] -> p_err[i, j*]")
+    def prod_err(x: int) -> list[int]:
+        if x < 0:
+            msg = "bad parent"
+            raise ValueError(msg)
+        return [x]
+
+    @pipefunc(output_name="c_dyn", mapspec="p_err[i, j*] -> c_dyn[i, j*, k]", internal_shape=("?",))
+    def cons_dyn_fail(p_err: int) -> list[int]:
+        msg = f"fail {p_err}"
+        raise ValueError(msg)
+
+    @pipefunc(output_name="c_fix", mapspec="p_err[i, j*] -> c_fix[i, j*, m]", internal_shape=(2,))
+    def cons_fix(p_err: int) -> list[int]:
+        return [p_err, p_err + 1]
+
+    @pipefunc(output_name="r_dyn", mapspec="c_dyn[i, :, :] -> r_dyn[i]")
+    def red_dyn(c_dyn: Any) -> int:
+        return 0
+
+    @pipefunc(output_name="r_fix", mapspec="c_fix[i, :, :] -> r_fix[i]")
+    def red_fix(c_fix: np.ndarray) -> int:
+        return int(np.sum(c_fix))
+
+    res_slice_err = _map_dict(
+        Pipeline([prod_err, cons_dyn_fail, cons_fix, red_dyn, red_fix]),
+        {"x": [-1, 2]},
+        error_handling="continue",
+    )
+    assert isinstance(res_slice_err["r_dyn"].output[0], PropagatedErrorSnapshot)
+    assert isinstance(res_slice_err["r_fix"].output[0], PropagatedErrorSnapshot)
+    assert res_slice_err["r_fix"].output[1] == 5
+
+    # 5. _slice_multi_parent_ragged: root RaggedArray + empty StorageBase selection
+    ra_2d_p = RaggedArray.from_nested(
+        [[[1, 2], [3]], [[4], []]],
+        parent_axes=("i", "k"),
+        ragged_axis="j",
+    )
+
+    @pipefunc(output_name="mp", mapspec="r[i, :, :] -> mp[i]")
+    def red_mp_root(r: RaggedArray) -> list[Any]:
+        return r.to_list()
+
+    res_mp_root = _map_dict(Pipeline([red_mp_root]), {"r": ra_2d_p})
+    assert res_mp_root["mp"].output.tolist() == [[[1, 2], [3]], [[4], []]]
+
+    @pipefunc(output_name="p2", mapspec="x[i, k] -> p2[i, k, j*]")
+    def prod_2d_empty(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="mp2", mapspec="p2[i, :, :] -> mp2[i]")
+    def red_mp_empty(p2: RaggedArray) -> int:
+        return p2.total
+
+    res_mp_empty = _map_dict(
+        Pipeline([prod_2d_empty, red_mp_empty]),
+        {"x": np.array([[0, 0], [1, 2]])},
+    )
+    assert res_mp_empty["mp2"].output.tolist() == [0, 3]
+
+    # 6. _validate_multi_ragged_rows with error output + non-error sibling output
+    @pipefunc(
+        output_name=("a", "b"),
+        mapspec="x[i] -> a[i, j*], b[i, j*]",
+        output_picker=lambda r, n: r[n],
+    )
+    def multi_err(x: int) -> dict[str, Any]:
+        if x < 0:
+            return {"a": err, "b": [1, 2]}
+        return {"a": [x], "b": [x * 10]}
+
+    res_multi_err = _map_dict(Pipeline([multi_err]), {"x": [-1, 2]}, error_handling="continue")
+    assert res_multi_err["a"].output.layout.error_parents == (0,)
+    assert res_multi_err["b"].output.layout.error_parents == (0,)
+
+
+def test_ragged_unresolved_dynamic_axis_paths() -> None:
+    """Cover unresolved dynamic extra axis feeding ragged producer & consumer."""
+
+    # Unresolved dynamic extra axis feeding producer & consumer (zero-work + error paths)
+    @pipefunc(
+        output_name="u_dyn",
+        mapspec="chunks[i, j*] -> u_dyn[i, j*, k]",
+        internal_shape=("?",),
+    )
+    def fail_dyn(chunks: int) -> list[int]:
+        msg = f"fail {chunks}"
+        raise ValueError(msg)
+
+    @pipefunc(output_name="bad_prod", mapspec="u_dyn[i, :, k] -> bad_prod[i, k, m*]")
+    def prod_unres(u_dyn: Any) -> list[int]:
+        return [0]
+
+    with pytest.raises(ValueError, match="Cannot resolve parent shape"):
+        _map_dict(
+            Pipeline([fail_dyn, prod_unres]),
+            {"chunks": RaggedArray.from_lists([[1]])},
+            error_handling="continue",
+        )
+
+    @pipefunc(output_name="u_out", mapspec="u_dyn[i, j*, k] -> u_out[i, j*, k]")
+    def cons_unres(u_dyn: int) -> int:
+        return u_dyn
+
+    pipe_unres = Pipeline([fail_dyn, cons_unres])
+    # Non-empty + no fixed_indices -> cannot resolve external shape
+    with pytest.raises(ValueError, match="Cannot resolve external shape"):
+        _map_dict(pipe_unres, {"chunks": RaggedArray.from_lists([[1]])}, error_handling="continue")
+
+    # Empty ragged (total == 0) -> zero selected work with return_results=True and False
+    empty_chunks = RaggedArray.from_lists([[], []])
+    res_empty_true = _map_dict(pipe_unres, {"chunks": empty_chunks}, error_handling="continue")
+    assert res_empty_true["u_out"].output.total == 0
+    res_empty_false = _map_dict(
+        pipe_unres,
+        {"chunks": empty_chunks},
+        error_handling="continue",
+        return_results=False,
+    )
+    assert res_empty_false == {}
+
+    # fixed_indices selecting an empty parent -> zero selected work
+    res_empty_parent = _map_dict(
+        pipe_unres,
+        {"chunks": RaggedArray.from_lists([[], [1]])},
+        fixed_indices={"i": 0},
+        error_handling="continue",
+    )
+    assert res_empty_parent["u_out"].output.total == 1
+
+    # Extra resolved axis m with empty slice vs non-empty fixed_indices
+    @pipefunc(output_name="u_out_m", mapspec="u_dyn[i, j*, k], m[m] -> u_out_m[i, j*, k, m]")
+    def cons_unres_m(u_dyn: int, m: int) -> int:
+        return u_dyn + m
+
+    pipe_unres_m = Pipeline([fail_dyn, cons_unres_m])
+    res_empty_slice = _map_dict(
+        pipe_unres_m,
+        {"chunks": RaggedArray.from_lists([[1]]), "m": [10, 20]},
+        fixed_indices={"m": slice(0, 0)},
+        error_handling="continue",
+    )
+    assert res_empty_slice["u_out_m"].output.flat_data.shape[1] == 0
+    with pytest.raises(ValueError, match="Cannot resolve external shape"):
+        _map_dict(
+            pipe_unres_m,
+            {"chunks": RaggedArray.from_lists([[1]]), "m": [10, 20]},
+            fixed_indices={"m": 0},
+            error_handling="continue",
+        )

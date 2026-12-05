@@ -3,8 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-import numpy as np
-
 from pipefunc._utils import (
     at_least_tuple,
     load,
@@ -12,7 +10,7 @@ from pipefunc._utils import (
 )
 from pipefunc.helpers import FileValue
 
-from ._ragged import RaggedArray, _RaggedStoredArray
+from ._ragged import _RaggedStoredArray
 from ._ragged_io import read_ragged_storage_array
 from ._result import DirectValue
 from ._run_info import RunInfo
@@ -67,17 +65,7 @@ def _load_output_from_store(
             extra_axes=meta.extra_axes if meta is not None else None,
             masked=True,
         )
-    val = maybe_load_data(raw)
-    if output_name in run_info.ragged_layouts and isinstance(val, np.ndarray):
-        layout = run_info.ragged_layouts[output_name]
-        meta = run_info.ragged_meta.get(output_name)
-        return RaggedArray(
-            val,
-            layout,
-            logical_axes=meta.logical_axes if meta is not None else None,
-            extra_axes=meta.extra_axes if meta is not None else None,
-        )
-    return val
+    return maybe_load_data(raw)
 
 
 def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:

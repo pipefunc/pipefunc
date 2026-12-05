@@ -672,6 +672,17 @@ def test_read_unresolved_ragged_slice_matches_flat_reference() -> None:
         with pytest.raises(IndexError):
             read(s_mix, bad_known_key, ephemeral_errors={0: ea}, masked=True)
 
+    # Resolved storage fast-path (with and without pre-built flat array)
+    s_res = DictArray(None, shape=(3,), internal_shape=(), shape_mask=(True,))
+    for idx in range(3):
+        s_res.dump((idx,), idx * 10)
+    assert read(s_res, (1,)) == 10
+    assert read(s_res, (slice(0, 2),), flat=s_res.to_array()).tolist() == [0, 10]
+    # Unresolved '?' with integer ndarray key and no ephemeral errors
+    idx_arr = read(s_dyn, (0, _i([0, 2])), ephemeral_errors=None, masked=True)
+    assert isinstance(idx_arr, np.ma.MaskedArray)
+    assert idx_arr.mask.tolist() == [True, True]
+
 
 @pytest.mark.parametrize("return_results", [True, False])
 def test_all_error_chain_is_linear_no_quadratic_flat_reads(
@@ -680,8 +691,8 @@ def test_all_error_chain_is_linear_no_quadratic_flat_reads(
     return_results: bool,
 ) -> None:
     """All-error '?' chain v[i, j*, :] -> w[i, j*] with N=1024 does O(1) cached flat reads."""
-    import pipefunc.map._ragged_io as ragged_io
-    import pipefunc.map._run_ragged as run_ragged
+    from pipefunc.map import _ragged_io as ragged_io
+    from pipefunc.map import _run_ragged as run_ragged
 
     n_parents, per_parent = 16, 64
     chunks_in = _ra([[p * per_parent + j for j in range(per_parent)] for p in range(n_parents)])
@@ -1167,7 +1178,7 @@ def test_resume_detects_staged_downstream_producer_bundles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Resume fails fast if a downstream ragged producer staged bundles from an unresolved '?' upstream."""
-    import pipefunc.map._run_ragged as run_ragged
+    from pipefunc.map import _run_ragged as run_ragged
 
     failing = {"flag": True}
 
@@ -1886,15 +1897,14 @@ def test_resume_unchanged_and_modified_slurm_spilled_ragged_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Default resume succeeds on unchanged auto-spilled Slurm RaggedArray and rejects changes."""
-    import pipefunc.map._run_info as run_info_mod
     from pipefunc.helpers import FileValue
+    from pipefunc.map import _run_info as run_info_mod
 
-    calls = 0
+    calls = [0]
 
     @pipefunc(output_name="out", mapspec="chunks[i, j*] -> out[i, j*]", resources_scope="element")
     def inc_chunk(chunks: int) -> int:
-        nonlocal calls
-        calls += 1
+        calls[0] += 1
         return chunks + 1
 
     pipeline = Pipeline([inc_chunk])
@@ -1909,12 +1919,12 @@ def test_resume_unchanged_and_modified_slurm_spilled_ragged_input(
             parallel=False,
             storage="file_array",
         )
-    assert calls == 5
+    assert calls[0] == 5
     assert res1["out"].output.to_list() == [[2, 3], [], [4, 5, 6]]
     assert isinstance(RunInfo.load(tmp_path).inputs["chunks"], FileValue)
 
     # Run 2: unchanged RaggedArray with default resume_validation="auto" succeeds and reuses outputs
-    calls = 0
+    calls[0] = 0
     with pytest.warns(UserWarning, match="too large"):
         res2 = pipeline.map(
             {"chunks": RaggedArray.from_lists([[1, 2], [], [3, 4, 5]])},
@@ -1923,7 +1933,7 @@ def test_resume_unchanged_and_modified_slurm_spilled_ragged_input(
             parallel=False,
             storage="file_array",
         )
-    assert calls == 0
+    assert calls[0] == 0
     assert res2["out"].output.to_list() == [[2, 3], [], [4, 5, 6]]
     assert isinstance(RunInfo.load(tmp_path).inputs["chunks"], FileValue)
 
@@ -1937,3 +1947,250 @@ def test_resume_unchanged_and_modified_slurm_spilled_ragged_input(
             parallel=False,
             storage="file_array",
         )
+
+
+def test_zarr_file_array_has_index_unresolved(tmp_path: Path) -> None:
+    """ZarrFileArray.has_index returns False while internal_shape is unresolved."""
+    pytest.importorskip("zarr")
+    from pipefunc.map._storage_array._zarr import ZarrFileArray
+
+    arr = ZarrFileArray(
+        tmp_path / "unresolved.zarr",
+        shape=(2,),
+        internal_shape=("?",),
+        shape_mask=(True, False),
+    )
+    assert arr.has_index(0) is False
+
+
+def test_run_info_ragged_meta_empty_and_dynamic_shape_propagation(tmp_path: Path) -> None:
+    """Plain RunInfo has empty ragged_meta; dynamic 2-D output propagates downstream ragged shapes."""
+    from pipefunc.map._run_info import _ragged_output_dependents
+
+    plain_dir = tmp_path / "plain"
+    plain_pipe = Pipeline([pipefunc(output_name="y", mapspec="x[i] -> y[i]")(lambda x: x + 1)])
+    plain_pipe.map({"x": [1, 2]}, run_folder=plain_dir, parallel=False)
+    assert RunInfo.load(plain_dir).ragged_meta == {}
+    assert _ragged_output_dependents(plain_pipe, "nonexistent") == ()
+
+    # Non-mapspec 2-D output with internal_shape=("?",) feeding regular + ragged consumers
+    @pipefunc(output_name="base", internal_shape=("?",))
+    def make_base(n: int) -> np.ndarray:
+        return np.arange(n * 3).reshape(n, 3)
+
+    @pipefunc(output_name="reg", mapspec="base[i] -> reg[i]")
+    def sum_row(base: np.ndarray) -> int:
+        return int(np.sum(base))
+
+    @pipefunc(output_name="chunks", mapspec="base[i] -> chunks[i, j*]")
+    def split_row(base: np.ndarray) -> list[int]:
+        return [int(v) for v in base[:2]]
+
+    dyn_dir = tmp_path / "dyn"
+    dyn_pipe = Pipeline([make_base, sum_row, split_row])
+    res = dyn_pipe.map({"n": 2}, run_folder=dyn_dir, parallel=False, storage="file_array")
+    assert res["reg"].output.tolist() == [3, 12]
+    assert res["chunks"].output.to_list() == [[0, 1], [3, 4]]
+
+
+def test_validate_resume_ragged_layout_errors() -> None:
+    """Direct validation checks for root and persisted resume ragged layouts."""
+    from pipefunc.map._mapspec import RaggedArrayMeta
+    from pipefunc.map._ragged import RaggedLayout
+    from pipefunc.map._run_info import (
+        _validate_persisted_resume_layout,
+        _validate_root_resume_layout,
+    )
+
+    base = RaggedLayout.from_lengths(("i",), (2,), "j", [1, 2])
+    root_cases = [
+        ({}, "missing from previous run"),
+        ({"chunks": RaggedLayout.from_lengths(("k",), (2,), "j", [1, 2])}, "parent_axes"),
+        ({"chunks": RaggedLayout.from_lengths(("i",), (3,), "j", [1, 1, 1])}, "parent_shape"),
+        ({"chunks": RaggedLayout.from_lengths(("i",), (2,), "m", [1, 2])}, "Ragged axis"),
+        ({"chunks": RaggedLayout.from_lengths(("i",), (2,), "j", [2, 1])}, "offsets"),
+    ]
+    for old_layouts, match in root_cases:
+        with pytest.raises(ValueError, match=match):
+            _validate_root_resume_layout("chunks", base, old_layouts)
+
+    meta = RaggedArrayMeta("chunks", ("i",), "j", (), (), ("i", "j"))
+    persisted_cases: list[tuple[RaggedLayout, dict[str, RaggedArrayMeta], dict[str, Any], str]] = [
+        (base, {}, {}, "Unexpected ragged layout"),
+        (
+            RaggedLayout.from_lengths(("k",), (2,), "j", [1, 2]),
+            {"chunks": meta},
+            {},
+            "parent_axes",
+        ),
+        (
+            RaggedLayout.from_lengths(("i",), (2,), "m", [1, 2]),
+            {"chunks": meta},
+            {},
+            "Ragged axis",
+        ),
+        (base, {"chunks": meta}, {"chunks": (3, "?")}, "parent_shape"),
+    ]
+    for old_layout, rmeta, lshapes, match in persisted_cases:
+        with pytest.raises(ValueError, match=match):
+            _validate_persisted_resume_layout("chunks", old_layout, rmeta, lshapes)
+
+    # Missing logical_shape entry is a clean no-op
+    _validate_persisted_resume_layout("chunks", base, {"chunks": meta}, {})
+
+
+def test_resume_mixed_producer_complete_and_staged_error_parent(tmp_path: Path) -> None:
+    """Resuming a completed mixed producer (with/without results) and a staged error parent."""
+    # 1. Completed mixed producer resumed with return_results=True and return_results=False
+    mixed_dir = tmp_path / "mixed"
+    calls = [0]
+
+    @pipefunc(output_name=("chunks", "count"), mapspec="x[i] -> chunks[i, j*], count[i]")
+    def split_and_count(x: int) -> tuple[list[int], int]:
+        calls[0] += 1
+        return list(range(x)), x
+
+    mixed_pipe = Pipeline([split_and_count])
+    res1 = mixed_pipe.map({"x": [1, 3]}, run_folder=mixed_dir, parallel=False, storage="file_array")
+    assert calls[0] == 2
+    assert res1["chunks"].output.to_list() == [[0], [0, 1, 2]]
+    assert res1["count"].output.tolist() == [1, 3]
+
+    calls[0] = 0
+    res2 = mixed_pipe.map(
+        {"x": [1, 3]},
+        run_folder=mixed_dir,
+        resume=True,
+        parallel=False,
+        storage="file_array",
+        return_results=True,
+    )
+    assert calls[0] == 0
+    assert res2["chunks"].output.to_list() == [[0], [0, 1, 2]]
+    assert res2["count"].output.tolist() == [1, 3]
+
+    res3 = mixed_pipe.map(
+        {"x": [1, 3]},
+        run_folder=mixed_dir,
+        resume=True,
+        parallel=False,
+        storage="file_array",
+        return_results=False,
+    )
+    assert calls[0] == 0
+    assert res3 == {}
+
+    # 2. Staged error parent in args.existing on producer resume
+    staged_dir = tmp_path / "staged_err"
+    abort_second = [True]
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def fail_then_abort(x: int) -> list[int]:
+        if x == 0:
+            msg = "parent 0 error"
+            raise ValueError(msg)
+        if abort_second[0]:
+            raise KeyboardInterrupt
+        return [x, x + 1]
+
+    err_pipe = Pipeline([fail_then_abort])
+    with pytest.raises(KeyboardInterrupt):
+        err_pipe.map(
+            {"x": [0, 1]},
+            run_folder=staged_dir,
+            parallel=False,
+            storage="file_array",
+            error_handling="continue",
+            return_results=False,
+        )
+
+    abort_second[0] = False
+    res_err = err_pipe.map(
+        {"x": [0, 1]},
+        run_folder=staged_dir,
+        resume=True,
+        parallel=False,
+        storage="file_array",
+        error_handling="continue",
+        return_results=False,
+    )
+    assert res_err == {}
+    ra = load_outputs("chunks", run_folder=staged_dir)
+    assert ra.layout.error_parents == (0,)
+    assert isinstance(ra.flat_data[0], ErrorSnapshot)
+    assert ra[1].tolist() == [1, 2]
+
+
+def test_resume_producer_parent_shape_mismatch_and_consumer_existing_shape_recovery(
+    tmp_path: Path,
+) -> None:
+    """Recomputed producer rejects changed parent_shape; consumer resolves '?' from existing."""
+    # 1. Producer parent_shape mismatch when recomputing dynamic non-mapspec input
+    mismatch_dir = tmp_path / "mismatch"
+
+    @pipefunc(output_name="xs", internal_shape=("?",))
+    def make_xs(n: int) -> list[int]:
+        return list(range(1, n + 1))
+
+    @pipefunc(output_name="chunks", mapspec="xs[i] -> chunks[i, j*]")
+    def expand(xs: int) -> list[int]:
+        return [xs]
+
+    @pipefunc(output_name="out", mapspec="chunks[i, j*] -> out[i, j*]")
+    def inc(chunks: int) -> int:
+        return chunks + 1
+
+    pipe1 = Pipeline([make_xs, expand, inc])
+    storage_cfg: dict[str | tuple[str, ...], str] = {
+        "xs": "dict",
+        "chunks": "dict",
+        "out": "file_array",
+    }
+    pipe1.map({"n": 2}, run_folder=mismatch_dir, parallel=False, storage=storage_cfg)
+    (mismatch_dir / "outputs" / "xs.cloudpickle").unlink()
+    with pytest.raises(ValueError, match="does not match persisted parent shape"):
+        pipe1.map(
+            {"n": 3},
+            run_folder=mismatch_dir,
+            resume=True,
+            resume_validation="skip",
+            parallel=False,
+            storage=storage_cfg,
+        )
+
+    # 2. Consumer crash-recovery resolves internal_shape='?' from args.existing when missing fails
+    rec_dir = tmp_path / "recover"
+    crash_first = [True]
+
+    @pipefunc(output_name="out", mapspec="chunks[i, j*] -> out[i, j*, p]", internal_shape="?")
+    def dyn_consume(chunks: int) -> np.ndarray:
+        if chunks == 2:
+            if crash_first[0]:
+                raise KeyboardInterrupt
+            msg = "fail on 2"
+            raise ValueError(msg)
+        return np.array([chunks, chunks + 10])
+
+    pipe2 = Pipeline([dyn_consume])
+    ra_in = _ra([[1, 2]])
+    with pytest.raises(KeyboardInterrupt):
+        pipe2.map(
+            {"chunks": ra_in},
+            run_folder=rec_dir,
+            parallel=False,
+            storage="file_array",
+            error_handling="continue",
+        )
+    crash_first[0] = False
+    res_rec = pipe2.map(
+        {"chunks": ra_in},
+        run_folder=rec_dir,
+        resume=True,
+        parallel=False,
+        storage="file_array",
+        error_handling="continue",
+    )
+    out_ra = res_rec["out"].output
+    assert out_ra.flat_data.shape == (2, 2)
+    assert out_ra.flat_data[0].tolist() == [1, 11]
+    assert isinstance(out_ra.flat_data[1, 0], ErrorSnapshot)

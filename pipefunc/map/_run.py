@@ -2087,17 +2087,11 @@ def _raise_and_set_error_snapshot(
     kwargs: dict[str, Any],
     *,
     index: int | None = None,
-    run_info: RunInfo | None = None,
     process_index: functools.partial[tuple[Any, ...]] | None = None,
 ) -> None:
     if index is not None:
-        if process_index is not None:
-            kwargs = _select_kwargs_for_process_index(process_index, index)
-        else:
-            assert run_info is not None, "run_info required when index is provided"
-            shape = run_info.resolved_shapes[func.output_name]
-            mask = run_info.shape_masks[func.output_name]
-            kwargs = _select_kwargs(func, kwargs, shape, mask, index)
+        assert process_index is not None, "process_index required when index is provided"
+        kwargs = _select_kwargs_for_process_index(process_index, index)
     handle_pipefunc_error(exc, func, kwargs)
 
 
@@ -2106,7 +2100,6 @@ def _result(
     func: PipeFunc,
     kwargs: dict[str, Any],
     index: int | None = None,
-    run_info: RunInfo | None = None,
     process_index: functools.partial[tuple[Any, ...]] | None = None,
 ) -> Any:
     if isinstance(x, Future):
@@ -2118,7 +2111,6 @@ def _result(
                 func,
                 kwargs,
                 index=index,
-                run_info=run_info,
                 process_index=process_index,
             )
             raise  # pragma: no cover
@@ -2131,7 +2123,6 @@ async def _result_async(
     func: PipeFunc,
     kwargs: dict[str, Any],
     index: int | None = None,
-    run_info: RunInfo | None = None,
     process_index: functools.partial[tuple[Any, ...]] | None = None,
 ) -> Any:
     try:
@@ -2142,7 +2133,6 @@ async def _result_async(
             func,
             kwargs,
             index=index,
-            run_info=run_info,
             process_index=process_index,
         )
         raise  # pragma: no cover
@@ -2189,7 +2179,6 @@ def _process_task(
                     func,
                     kwargs,
                     representative_index,
-                    run_info,
                     task.args.process_index,
                 ),
             )
@@ -2210,7 +2199,7 @@ def _process_task(
         )
     else:
         assert isinstance(task, _SingleTask)
-        r = _result(task.value, func, kwargs, run_info=run_info)
+        r = _result(task.value, func, kwargs)
         output = _dump_single_output(func, r, store, run_info)
 
     if return_results:
@@ -2259,7 +2248,6 @@ async def _process_task_async(
                     func,
                     kwargs,
                     representative_index,
-                    run_info,
                     task.args.process_index,
                 )
             else:
@@ -2268,7 +2256,6 @@ async def _process_task_async(
                     func,
                     kwargs,
                     representative_index,
-                    run_info,
                     task.args.process_index,
                 )
             chunk_outputs_list.append(outputs)
@@ -2290,7 +2277,7 @@ async def _process_task_async(
     else:
         assert isinstance(task, _SingleTask)
         assert isinstance(task.value, Future)
-        r = await _result_async(task.value, loop, func, kwargs, run_info=run_info)
+        r = await _result_async(task.value, loop, func, kwargs)
         output = _dump_single_output(func, r, store, run_info)
     if return_results:
         assert output is not None

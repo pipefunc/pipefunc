@@ -6,20 +6,25 @@ import importlib.util
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from pipefunc import Pipeline, RaggedArray, pipefunc
 from pipefunc.map import RunInfo, load_dataframe, load_xarray_dataset
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytest.importorskip("xarray")
+pytest.importorskip("pandas")
+
+import pandas as pd
+
 from pipefunc.map.xarray import (
     _dataset_to_dataframe,
     load_xarray,
     xarray_dataset_from_results,
     xarray_dataset_to_dataframe,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 has_polars = importlib.util.find_spec("polars") is not None
 _BACKENDS = ["pandas", *(["polars"] if has_polars else [])]
@@ -986,3 +991,213 @@ def test_polars_without_pyarrow_cross_and_outer_joins(monkeypatch: pytest.Monkey
     assert len(pl_same) == 3
     assert pl_same.filter(pl.col("v") == 5)["chunks"].to_list() == [None]
     assert pl_same.filter(pl.col("v") == 6)["chunks"].to_list() == [20, 20]
+
+
+def test_xarray_domain_registry_and_missing_or_non_mapspec_ragged_deps() -> None:
+    """Domain coord collision loop, load_intermediate=False, and non-mapspec RaggedArray dep."""
+    import xarray as xr
+
+    from pipefunc.map.xarray import (
+        _RAGGED_DOMAINS_ATTR,
+        _RaggedDomain,
+        _RaggedDomainRegistry,
+    )
+
+    # 1. _RaggedDomainRegistry.register_coord collision + while loop
+    reg = _RaggedDomainRegistry()
+    d1 = _RaggedDomain("i_j", ("i",), "j", (2,), (np.array([0, 1]),), np.array([0, 0]))
+    d2 = _RaggedDomain("i_j#2", ("i",), "j", (2,), (np.array([0, 1]),), np.array([0, 0]))
+    assert reg.register_coord(d1, "x#2", "j") == "x#2"
+    assert reg.register_coord(d1, "x", "j") == "x"
+    assert reg.register_coord(d2, "x", "j") == "x#3"
+
+    # 2. _xarray_ragged skips intermediate regular dependency when load_intermediate=False
+    @pipefunc(output_name="y", internal_shape=(2,))
+    def make_y() -> list[int]:
+        return [10, 20]
+
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_c(x: int) -> list[int]:
+        return [x]
+
+    @pipefunc(output_name="out", mapspec="chunks[i, j*], y[i] -> out[i, j*]")
+    def add_y(chunks: int, y: int) -> int:
+        return chunks + y
+
+    res_inter = _map_dict(Pipeline([make_y, make_c, add_y]), {"x": [1, 2]})
+    ds_no_inter = res_inter.to_xarray(load_intermediate=False)
+    assert "out" in ds_no_inter.data_vars
+
+    # 3. _xarray handles non-mapspec intermediate returning a RaggedArray
+    @pipefunc(output_name="ra")
+    def make_ra(n: int) -> RaggedArray:
+        return RaggedArray.from_lists([[1, 2], [3]][:n])
+
+    @pipefunc(output_name="lens", mapspec="ra[i] -> lens[i]")
+    def row_len(ra: np.ndarray) -> int:
+        return len(ra)
+
+    res_ra = _map_dict(Pipeline([make_ra, row_len]), {"n": 2})
+    ds_ra = res_ra.to_xarray(load_intermediate=True)
+    assert ds_ra["lens"].to_numpy().tolist() == [2, 1]
+
+    # 4. _get_ragged_domains ignores non-_RaggedDomain attr entries
+    plain_ds = xr.Dataset({"v": ("i", [1, 2])}, coords={"i": [0, 1]})
+    plain_ds.attrs[_RAGGED_DOMAINS_ATTR] = {"bad": "not_a_domain"}
+    df_plain = xarray_dataset_to_dataframe(plain_ds)
+    assert df_plain["v"].tolist() == [1, 2]
+
+
+def test_xarray_to_dataframe_dropped_pos_coords_tuple_coords_and_var_collision() -> None:
+    """Fallback pos coords, extra-dim tuple coords, parent-coord/var collision, and scalar paths."""
+    import xarray as xr
+
+    from pipefunc.map.xarray import _POS_COORD_PREFIX, _RAGGED_ORIG_DIMS_ATTR
+
+    # 1. Extra-dim tuple coord ("a:b") on ragged consumer + regular output
+    @pipefunc(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
+    def make_chunks(x: int) -> list[int]:
+        return [x] * x
+
+    @pipefunc(output_name="reg", mapspec="x[i] -> reg[i]")
+    def double_x(x: int) -> int:
+        return x * 2
+
+    @pipefunc(output_name="out", mapspec="chunks[i, j*], a[k], b[k] -> out[i, j*, k]")
+    def combine(chunks: int, a: int, b: int) -> int:
+        return chunks + a + b
+
+    @pipefunc(output_name="scalar")
+    def make_scalar() -> int:
+        return 7
+
+    pipe = Pipeline([make_chunks, double_x, combine, make_scalar])
+    ds = _map_dict(pipe, {"x": [1, 2], "a": [10, 20], "b": [100, 200]}).to_xarray()
+    df = xarray_dataset_to_dataframe(ds)
+    assert {"a", "b", "out", "reg", "scalar"} <= set(df.columns)
+
+    # 2. Dropped __pipefunc_pos__* coords hit regular & ragged fallback branches
+    pos_coords = [c for c in ds.coords if str(c).startswith(_POS_COORD_PREFIX)]
+    ds_no_pos = ds.drop_vars(pos_coords)
+    df_no_pos = xarray_dataset_to_dataframe(ds_no_pos)
+    assert len(df_no_pos) == len(df)
+
+    # Also test ragged dim length mismatch when pos coord is missing (non-resolvable ragged dim)
+    ds_no_pos_sliced = ds_no_pos.isel({"i:j*": [0]})
+    df_no_pos_sliced = xarray_dataset_to_dataframe(ds_no_pos_sliced)
+    assert len(df_no_pos_sliced) >= 1
+
+    # 3. Data var colliding with parent coord name on different dims -> '_coord' suffix
+    ds_rag_only = ds[["out"]].assign(x=("k", [5, 6]))
+    df_coll = xarray_dataset_to_dataframe(ds_rag_only)
+    assert "x_coord" in df_coll.columns
+    assert "x" in df_coll.columns
+
+    # 4. _ragged_dataset_to_dataframe with scalar-only data vars (groups == [])
+    rag_pos = [
+        c for c in ds.coords if str(c).startswith(_POS_COORD_PREFIX) and "i:j*" in ds.coords[c].dims
+    ]
+    ds_scalar_with_domain = xr.Dataset(
+        {"scalar": ds["scalar"]},
+        coords={c: ds.coords[c] for c in rag_pos},
+        attrs=dict(ds.attrs),
+    )
+    df_sc = xarray_dataset_to_dataframe(ds_scalar_with_domain)
+    assert df_sc.to_dict(orient="list") == {"scalar": [7]}
+
+    # 5. Non-ragged path drops residual __pipefunc_pos__* and handles 0-D ds with scalar coords
+    ds_0d_with_coords = ds[["reg"]].isel(i=0)
+    df_0d = xarray_dataset_to_dataframe(ds_0d_with_coords)
+    assert df_0d["reg"].tolist() == [2]
+    assert df_0d["x"].tolist() == [1]
+
+    # 6. Missing _RAGGED_ORIG_DIMS_ATTR fallback during collapsed-dim restoration
+    ds_no_orig = ds.copy(deep=True)
+    ds_no_orig["reg"].attrs.pop(_RAGGED_ORIG_DIMS_ATTR, None)
+    df_collapsed = xarray_dataset_to_dataframe(ds_no_orig.isel(i=0))
+    assert len(df_collapsed) >= 1
+
+
+def test_xarray_to_dataframe_parent_remap_partial_empty_and_scalar_coord() -> None:
+    """Exercise _remap_parent_indices (mixed/empty/partial) and _apply_parent_coords edge cases."""
+
+    # 1. 2-D parent ragged + 2-D regular coords (numeric & object) sliced along one parent axis
+    @pipefunc(output_name="chunks", mapspec="a[i], b[k] -> chunks[i, k, j*]")
+    def make_grid_chunks(a: int, b: str) -> list[int]:
+        return [a] if (a == 10 and b == "u") or (a == 20 and b == "v") else []
+
+    @pipefunc(output_name="grid", mapspec="mat[i, k] -> grid[i, k]")
+    def use_grid(mat: int) -> int:
+        return mat * 2
+
+    pipe_num = Pipeline([make_grid_chunks, use_grid])
+    ds = _map_dict(
+        pipe_num,
+        {"a": [10, 20], "b": ["u", "v"], "mat": np.array([[1, 2], [3, 4]])},
+    ).to_xarray()
+    # Add a 0-D scalar user coord (hits `not axis_keys`)
+    ds = ds.assign_coords(tag=42)
+
+    # Slice i=[1] while ragged dim still contains i=0 and i=1 -> partial remap (numeric)
+    df_partial = xarray_dataset_to_dataframe(ds.isel(i=[1]))
+    assert len(df_partial) >= 2
+    assert df_partial["mat"].isna().any()
+
+    # Same partial remap with object-dtype 2-D coord
+    @pipefunc(output_name="grid_s", mapspec="lbl[i, k] -> grid_s[i, k]")
+    def use_lbl(lbl: str) -> int:
+        return len(lbl)
+
+    ds_obj = _map_dict(
+        Pipeline([make_grid_chunks, use_lbl]),
+        {
+            "a": [10, 20],
+            "b": ["u", "v"],
+            "lbl": np.array([["aa", "bb"], ["cc", "dd"]], dtype=object),
+        },
+    ).to_xarray()
+    df_obj_partial = xarray_dataset_to_dataframe(ds_obj.isel(i=[1]))
+    assert df_obj_partial["lbl"].isna().any()
+
+    # Ragged entries only at i=0, sliced to i=[1] with grid dropped -> all out-of-slice remap
+    ds_only_i0 = _map_dict(
+        pipe_num,
+        {"a": [10, 30], "b": ["u", "v"], "mat": np.array([[1, 2], [3, 4]])},
+    ).to_xarray()
+    df_oob = xarray_dataset_to_dataframe(ds_only_i0.isel(i=[1]).drop_vars(["grid"]))
+    assert len(df_oob) == 1
+
+    # 2. Outer join of non-empty regular frame (on i) with empty ragged+extra-dim frame (on i, k)
+    # -> k pos column is all-NaN in merged df, hitting `if not valid.any(): continue`
+    @pipefunc(output_name="empty_c", mapspec="x[i] -> empty_c[i, j*]")
+    def make_empty(x: int) -> list[int]:
+        return []
+
+    @pipefunc(output_name="out", mapspec="empty_c[i, j*], w[k] -> out[i, j*, k]")
+    def use_empty(empty_c: int, w: int) -> int:
+        return empty_c + w
+
+    @pipefunc(output_name="reg", mapspec="x[i] -> reg[i]")
+    def keep_x(x: int) -> int:
+        return x
+
+    ds_empty_extra = _map_dict(
+        Pipeline([make_empty, use_empty, keep_x]),
+        {"x": [1, 2], "w": [10, 20]},
+    ).to_xarray()
+    df_empty_extra = xarray_dataset_to_dataframe(ds_empty_extra)
+    assert df_empty_extra["reg"].tolist() == [1, 2]
+
+
+@pytest.mark.skipif(not has_polars, reason="polars not installed")
+def test_polars_without_pyarrow_mixed_object_typeerror_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Object column causing pl.Series TypeError falls back to dtype=pl.Object."""
+    from pipefunc.map.xarray import _ragged_pandas_to_polars
+
+    pl = _block_pyarrow(monkeypatch)
+    df = pd.DataFrame({"mixed": pd.Series(["text", 1, None], dtype=object)})
+    pl_df = _ragged_pandas_to_polars(df)
+    assert pl_df["mixed"].dtype == pl.Object
+    assert pl_df["mixed"].to_list() == ["text", 1, None]

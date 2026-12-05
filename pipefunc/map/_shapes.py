@@ -87,11 +87,9 @@ def normalize_ragged_inputs(
     pipeline: Pipeline,
     inputs: dict[str, Any],
     *,
-    ragged_meta: dict[str, RaggedArrayMeta] | None = None,
+    ragged_meta: dict[str, RaggedArrayMeta],
 ) -> tuple[dict[str, Any], dict[str, RaggedLayout]]:
     """Normalize root ragged inputs into ``RaggedArray`` instances and return their layouts."""
-    if ragged_meta is None:
-        ragged_meta = analyze_pipeline_ragged_meta(pipeline, inputs)
     if not ragged_meta:
         return inputs, {}
 

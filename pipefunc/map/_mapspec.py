@@ -271,14 +271,6 @@ class MapSpec:
         """Names of outputs that do not have a ragged axis."""
         return tuple(o.name for o in self.outputs if not o.ragged_axes)
 
-    def output_spec(self, name: str) -> ArraySpec:
-        """Return the ``ArraySpec`` for a given output name."""
-        for o in self.outputs:
-            if o.name == name:
-                return o
-        msg = f"Output '{name}' not found in MapSpec `{self}`."
-        raise KeyError(msg)
-
     @functools.cached_property
     def external_indices(self) -> tuple[str, ...]:
         """Output indices that are shared with the input indices."""

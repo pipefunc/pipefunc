@@ -230,12 +230,12 @@ def read_unresolved_ragged_slice(
         if not is_ext and raw_d == "?":
             if _is_int_index(k):
                 clamped_key[ax] = 0
-                if arr.shape[ax] == 0:
-                    expand_axes.append(ax)
             elif isinstance(k, np.ndarray) and np.issubdtype(k.dtype, np.integer):
                 clamped_key[ax] = np.zeros_like(k)
-                if arr.shape[ax] == 0:
-                    expand_axes.append(ax)
+            else:
+                continue
+            if arr.shape[ax] == 0:
+                expand_axes.append(ax)
 
     if expand_axes:
         new_shape = tuple(1 if i in expand_axes else s for i, s in enumerate(arr.shape))

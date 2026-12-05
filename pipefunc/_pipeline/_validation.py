@@ -57,33 +57,12 @@ def validate_consistent_defaults(
                 raise ValueError(msg)
 
 
-def _infer_ragged_meta_from_graph(graph: nx.DiGraph) -> dict[str, RaggedArrayMeta] | None:
-    mapspecs = [
-        node.mapspec
-        for node in graph.nodes
-        if isinstance(node, PipeFunc) and node.mapspec is not None
-    ]
-    if not any(ms.has_ragged for ms in mapspecs):
-        return None
-    from pipefunc.map._mapspec import analyze_ragged_mapspecs
-
-    produced = {
-        name
-        for node in graph.nodes
-        if isinstance(node, PipeFunc)
-        for name in at_least_tuple(node.output_name)
-    }
-    return analyze_ragged_mapspecs(mapspecs, produced_names=produced)
-
-
 def validate_consistent_type_annotations(
     graph: nx.DiGraph,
     *,
     ragged_meta: dict[str, RaggedArrayMeta] | None = None,
 ) -> None:
     """Check that the type annotations for shared arguments are consistent."""
-    if ragged_meta is None:
-        ragged_meta = _infer_ragged_meta_from_graph(graph)
     for node in graph.nodes:
         if not isinstance(node, PipeFunc):
             continue

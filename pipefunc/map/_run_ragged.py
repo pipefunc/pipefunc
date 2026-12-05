@@ -18,7 +18,7 @@ from pipefunc._utils import at_least_tuple, prod
 from pipefunc.cache import HybridCache, compute_function_hash, to_hashable
 from pipefunc.helpers import FileValue
 
-from ._mapspec import ArraySpec, MapSpec, RaggedArrayMeta, _shape_to_key, array_shape
+from ._mapspec import ArraySpec, MapSpec, RaggedArrayMeta, _shape_to_key
 from ._ragged import (
     RaggedArray,
     RaggedLayout,
@@ -317,44 +317,25 @@ def _output_from_ragged_task(
 
 def _logical_shape_for_input(
     name: str,
-    kwargs: dict[str, Any],
     run_info: RunInfo,
 ) -> ShapeTuple:
-    sh = run_info.resolved_shapes.get(name)
+    sh = run_info.resolved_shapes[name]
     if name in run_info.ragged_layouts and name in run_info.ragged_meta:
         in_meta = run_info.ragged_meta[name]
         in_layout = run_info.ragged_layouts[name]
-        if sh is not None and len(sh) == 1 + len(in_meta.extra_axes):
-            extra_dims: ShapeTuple = sh[1:]
-        else:
-            raw = kwargs[name]
-            if isinstance(raw, FileValue):
-                raw = raw.load()
-            if isinstance(raw, RaggedArray):
-                extra_dims = tuple(int(s) for s in raw.flat_data.shape[1:])
-            else:
-                assert isinstance(raw, StorageBase)
-                extra_dims = (*raw.shape[1:], *raw.internal_shape)
-        return logical_shape_for_ragged(in_meta, in_layout.parent_shape, extra_dims)
-    if sh is not None:
-        return sh
-    raw = kwargs[name]
-    if isinstance(raw, StorageBase):
-        if raw.full_shape_is_resolved():
-            return raw.full_shape
-        return (*raw.shape, *raw.internal_shape)
-    return array_shape(raw, name)
+        assert len(sh) == 1 + len(in_meta.extra_axes)
+        return logical_shape_for_ragged(in_meta, in_layout.parent_shape, sh[1:])
+    return sh
 
 
 def _mapspec_input_logical_shapes(
     ms: MapSpec,
-    kwargs: dict[str, Any],
     run_info: RunInfo,
 ) -> dict[str, ShapeTuple]:
     logical: dict[str, ShapeTuple] = {}
     for spec in ms.inputs:
         if spec.name not in logical:
-            logical[spec.name] = _logical_shape_for_input(spec.name, kwargs, run_info)
+            logical[spec.name] = _logical_shape_for_input(spec.name, run_info)
     return logical
 
 
@@ -871,7 +852,7 @@ def _prepare_submit_ragged_producer(
     primary_meta = run_info.ragged_meta[primary.name]
     parent_axes = primary_meta.parent_axes
     ragged_axis = primary_meta.ragged_axis
-    input_logical = _mapspec_input_logical_shapes(ms, kwargs, run_info)
+    input_logical = _mapspec_input_logical_shapes(ms, run_info)
     raw_parent_shape = tuple(resolve_axis_in_mapspec(ms, ax, input_logical) for ax in parent_axes)
     if not shape_is_resolved(raw_parent_shape):
         msg = f"Cannot resolve parent shape {raw_parent_shape} for ragged producer `{ms}`."
@@ -1419,7 +1400,7 @@ def _prepare_submit_ragged_consumer(
         context=str(ms),
     )
 
-    input_logical = _mapspec_input_logical_shapes(ms, kwargs, run_info)
+    input_logical = _mapspec_input_logical_shapes(ms, run_info)
     raw_extra_dims = tuple(
         resolve_axis_in_mapspec(ms, ax, input_logical) for ax in primary_meta.extra_external_axes
     )
@@ -1544,7 +1525,6 @@ def _try_resolve_consumer_array_shape(
     arr: StorageBase,
     out_i: int,
     outputs_list: list[list[Any]],
-    existing: list[int],
 ) -> None:
     """Resolve ``arr.internal_shape`` strictly from real non-error outputs (never guessing)."""
     if not shape_is_resolved(arr.internal_shape):
@@ -1555,14 +1535,6 @@ def _try_resolve_consumer_array_shape(
                 _maybe_set_internal_shape(candidate, arr)
                 resolved = True
                 break
-        if not resolved:
-            for index in existing:
-                if arr.has_index(index):
-                    candidate = arr.get_from_index(index)
-                    if not _is_error_snapshot(candidate):
-                        _maybe_set_internal_shape(candidate, arr)
-                        resolved = True
-                        break
         if not resolved:
             return
     arr._is_resolved = False
@@ -1680,7 +1652,7 @@ def _output_from_ragged_consumer_task(
     result_objects: list[RaggedArray] = []
 
     for out_i, (name, arr) in enumerate(zip(output_names, arrays)):
-        _try_resolve_consumer_array_shape(arr, out_i, outputs_list, args.existing)
+        _try_resolve_consumer_array_shape(arr, out_i, outputs_list)
         if arr.full_shape_is_resolved():
             ra = _finalize_resolved_ragged_consumer_output(
                 func,

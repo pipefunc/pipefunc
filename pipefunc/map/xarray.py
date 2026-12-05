@@ -375,10 +375,11 @@ def _axes_match(
     dep_axes: tuple[str, ...],
     mapped_axes: tuple[str | None, ...] | None,
 ) -> bool:
-    if mapped_axes is None or len(dep_axes) > len(mapped_axes):
-        return False
-    return mapped_axes[: len(dep_axes)] == dep_axes and all(
-        a is None for a in mapped_axes[len(dep_axes) :]
+    return (
+        mapped_axes is not None
+        and len(dep_axes) <= len(mapped_axes)
+        and mapped_axes[: len(dep_axes)] == dep_axes
+        and all(a is None for a in mapped_axes[len(dep_axes) :])
     )
 
 
@@ -588,8 +589,6 @@ def _split_tuple_columns(
     cols = [c for c in df.columns if ":" in c] if tuple_cols is None else tuple_cols
     taken = set(protected or ()) | set(result_df.columns)
     for col in cols:
-        if col not in result_df.columns:
-            continue
         for i, new_col in enumerate(col.split(":")):
             need_disambig = protected is not None and new_col in protected
             target = _unique_name(new_col, taken, "_coord") if need_disambig else new_col
