@@ -16,6 +16,8 @@ from pipefunc.typing import (
 )
 
 if TYPE_CHECKING:
+    from pipefunc.map._ragged import RaggedInfo
+
     from ._types import OUTPUT_TYPE
 
 
@@ -74,6 +76,8 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                     # NOTE: We cannot verify the type hints because the output
                     # might be any iterable instead of an Array as returned by
                     # a map operation.
+                    continue
+                if _is_whole_ragged_consumer(node, dep, parameter_name):
                     continue
                 output_type = output_types[parameter_name]
                 if (
@@ -149,3 +153,64 @@ def validate_unique_output_names(
             if name in at_least_tuple(other):
                 msg = f"The function with output name `{name!r}` already exists in the pipeline (`{func}`)."
                 raise ValueError(msg)
+
+
+def _is_whole_ragged_consumer(f_out: PipeFunc, f_in: PipeFunc, parameter_name: str) -> bool:
+    if f_out.mapspec is None or parameter_name not in f_out.mapspec.output_names:
+        return False
+    spec = next(s for s in f_out.mapspec.outputs if s.name == parameter_name)
+    return spec.ragged_axis is not None and (
+        f_in.mapspec is None or parameter_name not in f_in.mapspec.input_names
+    )
+
+
+def validate_ragged_mapspecs(functions: list[PipeFunc]) -> None:
+    """Validate pipeline-level rules (P1-P6) for ragged arrays."""
+    from pipefunc.map._ragged import ragged_info
+
+    info = ragged_info([f.mapspec for f in functions if f.mapspec is not None])
+    if not info:
+        return
+    output_to_func = {name: f for f in functions for name in at_least_tuple(f.output_name)}
+    for f in functions:
+        if f.mapspec is not None:
+            _validate_ragged_func(f, info, output_to_func)
+
+
+def _validate_ragged_func(
+    f: PipeFunc,
+    info: dict[str, RaggedInfo],
+    output_to_func: dict[OUTPUT_TYPE, PipeFunc],
+) -> None:
+    assert f.mapspec is not None
+    if (
+        f.resources_scope == "map"
+        and callable(f.resources)
+        and any(p in info for p in f.parameters)
+    ):
+        msg = (
+            f"Callable map-scope `resources` is not supported on `{f.__name__}` with ragged inputs."
+        )
+        raise NotImplementedError(msg)
+    if f.internal_shape is not None and any(o.ragged_axis is not None for o in f.mapspec.outputs):
+        msg = f"`internal_shape` is not supported on ragged function `{f.__name__}`."
+        raise ValueError(msg)
+    has_starred = any(s.ragged_axis is not None for s in f.mapspec.inputs)
+    for spec in f.mapspec.inputs:
+        if spec.ragged_axis is not None:
+            if spec.name in output_to_func:
+                if output_to_func[spec.name].mapspec is None:
+                    msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{output_to_func[spec.name].__name__}`."
+                    raise ValueError(msg)
+            elif spec.ragged_axis != spec.rank - 1:
+                msg = f"Root ragged input `{spec.name}` cannot have trailing axes (`{spec}`)."
+                raise NotImplementedError(msg)
+        elif spec.name in info:
+            if has_starred:
+                msg = f"`{f.__name__}` cannot combine a ragged mapped input with reduced `{spec}`."
+                raise NotImplementedError(msg)
+            if any(a is None for a in spec.axes[: info[spec.name].n_parents]):
+                msg = (
+                    f"Partial parent slice `{spec}` on ragged array `{spec.name}` is not supported."
+                )
+                raise NotImplementedError(msg)

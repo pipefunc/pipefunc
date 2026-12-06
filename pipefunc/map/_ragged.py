@@ -5,18 +5,22 @@ from __future__ import annotations
 import math
 import os
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
 
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
     import numpy.typing as npt
 
+    from pipefunc._pipeline._types import OUTPUT_TYPE
+
+    from ._mapspec import MapSpec
+    from ._types import ShapeTuple
 
 _ERROR_TYPES = (ErrorSnapshot, PropagatedErrorSnapshot)
 
@@ -326,3 +330,68 @@ def _values_equal(a: np.ndarray, b: np.ndarray) -> bool:
             return False
     return True
 
+
+class RaggedInfo(NamedTuple):
+    source: str
+    n_parents: int
+    rows: bool
+
+
+def ragged_info(mapspecs: Sequence[MapSpec]) -> dict[str, RaggedInfo]:
+    """Map every ragged array name to its layout source, parent count, and storage mode."""
+    info: dict[str, RaggedInfo] = {}
+    for spec in mapspecs:
+        group = spec.ragged_group
+        if group is None:
+            continue
+        n = len(group) - 1
+        ins = [x.name for x in spec.inputs if x.ragged_axis is not None]
+        for name in ins:
+            info.setdefault(name, RaggedInfo(name, n, rows=False))
+        outs = [x.name for x in spec.outputs if x.ragged_axis is not None]
+        source = info[ins[0]].source if ins else outs[0]
+        for name in outs:
+            info[name] = RaggedInfo(source, n, rows=not ins)
+    return info
+
+
+def view_shapes(
+    spec: MapSpec,
+    shapes: dict[OUTPUT_TYPE, ShapeTuple],
+    info: dict[str, RaggedInfo],
+    layouts: dict[str, RaggedLayout],
+) -> dict[str, ShapeTuple]:
+    """Return input shapes for ragged and parent-joined inputs in ``spec.lowered`` coordinates."""
+
+    def _dims(name: str) -> tuple[ShapeTuple, int | Literal["?"]]:
+        source = info[name].source
+        layout = layouts.get(source)
+        return (layout.parent_shape, layout.total) if layout is not None else (shapes[source], "?")
+
+    out: dict[str, ShapeTuple] = {}
+    group = spec.ragged_group
+    consumer = group is not None and not spec.is_ragged_producer
+    parents = set(group[:-1]) if consumer and group is not None else set()
+    parent_dims, total = (
+        _dims(next(x.name for x in spec.inputs if x.ragged_axis is not None))
+        if consumer
+        else ((), "?")
+    )
+    for x in spec.inputs:
+        if x.name in info:
+            p_shape, tot = _dims(x.name)
+            trailing = () if info[x.name].rows else tuple(shapes[x.name][1:])
+            flat_form = consumer and x.ragged_axis is not None
+            out[x.name] = (tot, *trailing) if flat_form else (*p_shape, tot, *trailing)
+        elif parents & set(x.axes):
+            assert group is not None
+            x.validate(shapes[x.name])
+            for axis, dim in zip(x.axes, shapes[x.name]):
+                if axis in parents:
+                    expected = parent_dims[group.index(axis)]
+                    if dim != "?" and expected not in ("?", dim):
+                        msg = f"Dimension mismatch for `{x.name}` along `{axis}`: expected {expected}, got {dim}."
+                        raise ValueError(msg)
+            rest = tuple(d for a, d in zip(x.axes, shapes[x.name]) if a not in parents)
+            out[x.name] = (total, *rest)
+    return out
