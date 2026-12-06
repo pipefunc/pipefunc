@@ -4,6 +4,7 @@ from contextlib import suppress as _suppress
 
 from ._load import load_all_outputs, load_dataframe, load_outputs, load_xarray_dataset
 from ._mapspec import MapSpec
+from ._ragged import RaggedArray
 from ._run import run_map, run_map_async
 from ._run_info import RunInfo
 from ._storage_array._base import StorageBase, register_storage, storage_registry
@@ -14,6 +15,7 @@ __all__ = [
     "DictArray",
     "FileArray",
     "MapSpec",
+    "RaggedArray",
     "RunInfo",
     "SharedMemoryDictArray",
     "StorageBase",

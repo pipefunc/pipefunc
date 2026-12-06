@@ -6,12 +6,14 @@ from pipefunc._pipeline._base import Pipeline
 from pipefunc._variant_pipeline import VariantPipeline
 from pipefunc._version import __version__
 from pipefunc.exceptions import ErrorSnapshot
+from pipefunc.map._ragged import RaggedArray
 
 __all__ = [
     "ErrorSnapshot",
     "NestedPipeFunc",
     "PipeFunc",
     "Pipeline",
+    "RaggedArray",
     "VariantPipeline",
     "__version__",
     "cache",
