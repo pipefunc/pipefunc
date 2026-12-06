@@ -47,8 +47,9 @@ class RaggedView:
         return {**self.__dict__, "_last": None}
 
     def _row(self, p: int) -> Any:
-        if self._last is not None and self._last[0] == p:
-            return self._last[1]
+        last = self._last
+        if last is not None and last[0] == p:
+            return last[1]
         idx = tuple(int(i) for i in np.unravel_index(p, self.layout.parent_shape))
         row = self.source[idx]
         self._last = (p, row)

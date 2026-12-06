@@ -1676,19 +1676,57 @@ def test_starred_input_from_non_ragged_wildcard_mapspec_output_rejected() -> Non
         Pipeline([_prod, _cons])
 
 
-def test_manual_mapspec_mutation_and_validate_refreshes_ragged_cache() -> None:
+def test_manual_mapspec_mutation_and_validate_refreshes_ragged_cache(tmp_path: Path) -> None:
     @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i]")
     def _f(x: int) -> list[int]:
         return list(range(x))
 
+    old_folder = tmp_path / "old_rect"
+    new_folder = tmp_path / "new_ragged"
     p = Pipeline([_f])
     assert not p._has_ragged_mapspecs
+    p.map({"x": [2, 0, 1]}, run_folder=old_folder, parallel=False, storage="file_array")
+    assert p.mapspecs_as_strings == ["x[i] -> c[i]"]
+
     p["c"].mapspec = MapSpec.from_string("x[i] -> c[i, j*]")
     p.validate()
     assert p._has_ragged_mapspecs
-    res = p.map({"x": [2, 0, 1]}, parallel=False, storage="dict")
+    assert p.mapspecs_as_strings == ["x[i] -> c[i, j*]"]
+
+    res = p.map({"x": [2, 0, 1]}, run_folder=new_folder, parallel=False, storage="file_array")
     assert isinstance(res["c"].output, RaggedArray)
     assert res["c"].output.to_list() == [[0, 1], [], [0]]
+    assert RunInfo.load(new_folder).mapspecs_as_strings == ["x[i] -> c[i, j*]"]
+    loaded = load_outputs("c", run_folder=new_folder)
+    assert isinstance(loaded, RaggedArray)
+    assert loaded == res["c"].output
+
+    with pytest.raises(ValueError, match="`MapSpec`s do not match"):
+        p.map(
+            {"x": [2, 0, 1]},
+            run_folder=old_folder,
+            resume=True,
+            parallel=False,
+            storage="file_array",
+        )
+
+
+def test_ragged_view_concurrent_thread_pool_elementwise() -> None:
+    @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _make_rows(x: int) -> list[int]:
+        return [x] * 256
+
+    @pipefunc_decorator(output_name="y", mapspec="c[i, j*] -> y[i, j*]")
+    def _identity(c: int) -> int:
+        return c
+
+    p = Pipeline([_make_rows, _identity])
+    x_vals = list(range(64))
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        res = p.map({"x": x_vals}, executor=ex, storage="dict")
+    out = res["y"].output
+    assert isinstance(out, RaggedArray)
+    assert out.to_list() == [[v] * 256 for v in x_vals]
 
 
 def test_ragged_array_subclass_rejected_for_reducer_only_auto_subpipeline() -> None:
