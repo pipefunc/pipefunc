@@ -28,11 +28,6 @@ def test_adaptive_run(full_output: bool):
         {"a": (0, 10)},
         full_output=full_output,
     )
-    adaptive.runner.simple(learner_1d, npoints_goal=10)
-    assert len(learner_1d.data) == 10
-    inner = learner_1d.learner if full_output else learner_1d
-    assert isinstance(inner, adaptive.Learner1D)
-
     learner_2d = to_adaptive_learner(
         pipeline,
         "e",
@@ -40,11 +35,6 @@ def test_adaptive_run(full_output: bool):
         {"a": (0, 10), "b": (0, 10)},
         full_output=full_output,
     )
-    adaptive.runner.simple(learner_2d, npoints_goal=10)
-    assert len(learner_2d.data) == 10
-    inner = learner_2d.learner if full_output else learner_2d
-    assert isinstance(inner, adaptive.Learner2D)
-
     learner_3d = to_adaptive_learner(
         pipeline,
         "e",
@@ -52,16 +42,23 @@ def test_adaptive_run(full_output: bool):
         {"a": (0, 10), "b": (0, 10), "x": (0, 10)},
         full_output=full_output,
     )
-    adaptive.runner.simple(learner_3d, npoints_goal=10)
-    assert len(learner_3d.data) == 10
+
+    for learner, learner_type in (
+        (learner_1d, adaptive.Learner1D),
+        (learner_2d, adaptive.Learner2D),
+        (learner_3d, adaptive.LearnerND),
+    ):
+        adaptive.runner.simple(learner, npoints_goal=10)
+        assert len(learner.data) == 10
+        if full_output:
+            assert isinstance(learner, adaptive.DataSaver)
+            assert isinstance(learner.learner, learner_type)
+            assert learner.extra_data
+        else:
+            assert isinstance(learner, learner_type)
 
     assert pipeline.cache is not None
     assert len(pipeline.cache.cache) > 10
-
-    if full_output:
-        assert learner_1d.extra_data
-        assert learner_2d.extra_data
-        assert learner_3d.extra_data
 
 
 def test_different_output_and_adaptive_name():
@@ -83,6 +80,7 @@ def test_different_output_and_adaptive_name():
         adaptive_dimensions={"a": (0, 10), "b": (0, 10)},
         full_output=True,
     )
+    assert isinstance(learner_2d, adaptive.DataSaver)
     adaptive.runner.simple(learner_2d, npoints_goal=10)
     assert len(learner_2d.data) == 10
     assert len(learner_2d.extra_data) == 10
