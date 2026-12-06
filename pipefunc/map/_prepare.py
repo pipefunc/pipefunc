@@ -80,13 +80,12 @@ def prepare_run(
     validate_consistent_axes(pipeline.mapspecs(ordered=False))
     if fixed_indices is not None:
         reject_ragged(pipeline.mapspecs(ordered=False), "`fixed_indices`")
-    if internal_shapes:
+    if internal_shapes and pipeline._has_ragged_mapspecs:
         ragged = ragged_info(pipeline.mapspecs())
-        for key in internal_shapes:
-            for name in at_least_tuple(key):
-                if name in ragged:
-                    msg = f"`internal_shapes` is not supported for ragged array `{name}`."
-                    raise ValueError(msg)
+        for name in (n for key in internal_shapes for n in at_least_tuple(key)):
+            if name in ragged:
+                msg = f"`internal_shapes` is not supported for ragged array `{name}`."
+                raise ValueError(msg)
     _validate_fixed_indices(fixed_indices, inputs, pipeline)
     chunksizes = _expand_output_name_in_chunksizes(pipeline, chunksizes)
     run_info = RunInfo.create(

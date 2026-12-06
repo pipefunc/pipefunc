@@ -761,9 +761,10 @@ def _select_kwargs(
     shape_mask: tuple[bool, ...],
     index: int,
 ) -> dict[str, Any]:
-    assert func.mapspec is not None
+    mapspec = func.mapspec
+    assert mapspec is not None
     external_shape = external_shape_from_mask(shape, shape_mask)
-    input_keys = func.mapspec.lowered.input_keys(external_shape, index)  # type: ignore[arg-type]
+    input_keys = mapspec.lowered.input_keys(external_shape, index)  # type: ignore[arg-type]
     normalized_keys = {k: v[0] if len(v) == 1 else v for k, v in input_keys.items()}
     selected = {k: v[normalized_keys[k]] if k in normalized_keys else v for k, v in kwargs.items()}
     _load_data(selected)
@@ -1178,7 +1179,8 @@ def _update_array(
     # If the data can be written during the function call inside the executor (e.g., a file array),
     # we dump it in the executor. Otherwise, we dump it in the main process during the result array update.
     # We do this to offload the I/O and serialization overhead to the executor process if possible.
-    assert isinstance(func.mapspec, MapSpec)
+    mapspec = func.mapspec
+    assert isinstance(mapspec, MapSpec)
 
     output_key = None
     has_dumped = False
@@ -1194,7 +1196,7 @@ def _update_array(
         if force_dump or (array.dump_in_subprocess ^ in_post_process):
             if output_key is None:  # Only calculate the output key if needed
                 external_shape = external_shape_from_mask(shape, shape_mask)
-                output_key = func.mapspec.lowered.output_key(external_shape, index)  # type: ignore[arg-type]
+                output_key = mapspec.lowered.output_key(external_shape, index)  # type: ignore[arg-type]
             array.dump(output_key, _output)
             has_dumped = True
     return has_dumped
@@ -1318,7 +1320,7 @@ def _default_process_pool_executor() -> ProcessPoolExecutor:
     return ProcessPoolExecutor()
 
 
-@dataclass
+@dataclass(slots=True)
 class _MapSpecArgs:
     process_index: functools.partial[tuple[Any, ...]]
     existing: list[int]
@@ -1349,11 +1351,6 @@ def _prepare_submit_map_spec(
         if _should_scan_map_error_info(func, run_info.error_handling)
         else None
     )
-    postprocess, lengths = (
-        prepare_producer(func.mapspec, shape, mask, run_info)
-        if func.mapspec.is_ragged_producer
-        else (None, None)
-    )
     process_index = functools.partial(
         _run_iteration_and_process,
         func=func,
@@ -1365,8 +1362,11 @@ def _prepare_submit_map_spec(
         error_handling=run_info.error_handling,
         map_error_info=map_error_info,
         return_results=return_results,
-        postprocess=postprocess,
     )
+    lengths = None
+    if run_info.ragged and func.mapspec.is_ragged_producer:
+        postprocess, lengths = prepare_producer(func.mapspec, shape, mask, run_info)
+        process_index = functools.partial(process_index, postprocess=postprocess)
     fixed_mask = _mask_fixed_axes(fixed_indices, func.mapspec, shape, mask)
     existing, missing = _existing_and_missing_indices(arrays, fixed_mask)  # type: ignore[arg-type]
     _update_status_if_needed(status, existing, missing)
@@ -1978,13 +1978,14 @@ def _output_from_mapspec_task(
         for name in at_least_tuple(func.output_name)
     )
 
+    lengths = args.lengths
     first = True
     for index, outputs in zip(indices, outputs_list):
         if first:
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
-        if args.lengths is not None:
-            args.lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
+        if lengths is not None:
+            lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
         _update_result_array(args.result_arrays, index, outputs, shape, args.mask, func)
         _update_array(func, arrays, shape, args.mask, index, outputs, in_post_process=True)
 
@@ -1994,8 +1995,8 @@ def _output_from_mapspec_task(
         if first:
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
-        if args.lengths is not None:
-            args.lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
+        if lengths is not None:
+            lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
         _update_result_array(args.result_arrays, index, outputs, shape, args.mask, func)
 
     if not args.missing and not args.existing:  # shape variable does not exist
@@ -2007,8 +2008,8 @@ def _output_from_mapspec_task(
     result = (
         None if args.result_arrays is None else tuple(x.reshape(shape) for x in args.result_arrays)
     )
-    if func.mapspec.lowered is not func.mapspec:  # type: ignore[union-attr]
-        return finish_ragged(func, run_info, store, args.lengths, args.mask, shape, result)
+    if run_info.ragged and func.mapspec.lowered is not func.mapspec:  # type: ignore[union-attr]
+        return finish_ragged(func, run_info, store, lengths, args.mask, shape, result)
     return result
 
 

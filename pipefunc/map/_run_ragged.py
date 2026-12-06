@@ -68,11 +68,8 @@ class RaggedView:
     def materialize(self) -> RaggedArray:
         if self.rows:
             return RaggedArray.from_rows(self.source.to_array())
-        values = (
-            np.ma.getdata(self.source.to_array())
-            if hasattr(self.source, "to_array")
-            else self.source
-        )
+        src = self.source
+        values = np.ma.getdata(src.to_array()) if hasattr(src, "to_array") else src
         return RaggedArray._from_layout(values, self.layout)
 
 
@@ -175,19 +172,15 @@ def prepare_producer(
     """Create the row postprocessor and per-parent length buffer for a ragged producer."""
     positions = tuple(k for k, o in enumerate(mapspec.outputs) if o.ragged_axis is not None)
     source = mapspec.outputs[positions[0]].name
-    ext_shape = tuple(int(d) for d in external_shape_from_mask(shape, mask))
     prev = run_info.ragged_layouts.get(source)
-    if prev is not None and prev.parent_shape != ext_shape:
-        msg = f"The ragged layout of `{source}` changed since the previous run; use `resume=False`."
-        raise ValueError(msg)
-    expected_lengths = None if prev is None else prev.lengths.ravel()
     post = functools.partial(
         rows_postprocess,
         positions=positions,
-        expected_lengths=expected_lengths,
+        expected_lengths=None if prev is None else prev.lengths.ravel(),
         source=source,
     )
-    return post, np.zeros(math.prod(ext_shape), dtype=np.int64)
+    n_parents = math.prod(int(d) for d in external_shape_from_mask(shape, mask))
+    return post, np.zeros(n_parents, dtype=np.int64)
 
 
 def row_length(mapspec: MapSpec, outputs: Sequence[Any]) -> int:
@@ -213,11 +206,10 @@ def finish_ragged(
     if lengths is not None:
         layout = RaggedLayout.from_lengths(external_shape_from_mask(shape, mask), lengths)  # type: ignore[arg-type]
         run_info.register_ragged_layout(source, layout, store)
-        if result is None:
-            return None
-        return tuple(RaggedArray.from_rows(r) if k in ragged else r for k, r in enumerate(result))
     if result is None:
         return None
+    if lengths is not None:
+        return tuple(RaggedArray.from_rows(r) if k in ragged else r for k, r in enumerate(result))
     layout = run_info.ragged_layouts[source]
     return tuple(
         RaggedArray._from_layout(r, layout) if k in ragged else r for k, r in enumerate(result)

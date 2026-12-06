@@ -10,7 +10,7 @@ import itertools
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -96,6 +96,17 @@ class ArraySpec:
     def ragged_axis(self) -> int | None:
         """Return the axis index of the ragged axis, or ``None``."""
         return self._ragged_axis
+
+    def __setstate__(self, state: list[Any]) -> None:
+        name, axes, *rest = state
+        ragged_axis = (
+            rest[0]
+            if rest
+            else next((k for k, a in enumerate(axes) if a and a.endswith("*")), None)
+        )
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "axes", axes)
+        object.__setattr__(self, "_ragged_axis", ragged_axis)
 
     def __str__(self) -> str:
         indices = (":" if x is None else x for x in self.axes)

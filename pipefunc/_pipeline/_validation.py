@@ -77,7 +77,11 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                     # might be any iterable instead of an Array as returned by
                     # a map operation.
                     continue
-                if _is_whole_ragged_consumer(node, dep, parameter_name):
+                if (
+                    node.mapspec is not None
+                    and node.mapspec.ragged_group is not None
+                    and _is_whole_ragged_consumer(node, dep, parameter_name)
+                ):
                     continue
                 output_type = output_types[parameter_name]
                 if (
@@ -156,8 +160,7 @@ def validate_unique_output_names(
 
 
 def _is_whole_ragged_consumer(f_out: PipeFunc, f_in: PipeFunc, parameter_name: str) -> bool:
-    if f_out.mapspec is None or parameter_name not in f_out.mapspec.output_names:
-        return False
+    assert f_out.mapspec is not None
     spec = next(s for s in f_out.mapspec.outputs if s.name == parameter_name)
     return spec.ragged_axis is not None and (
         f_in.mapspec is None or parameter_name not in f_in.mapspec.input_names
@@ -166,8 +169,6 @@ def _is_whole_ragged_consumer(f_out: PipeFunc, f_in: PipeFunc, parameter_name: s
 
 def validate_ragged_mapspecs(functions: list[PipeFunc]) -> None:
     """Validate pipeline-level rules (P1-P6) for ragged arrays."""
-    if not any(f.mapspec is not None and f.mapspec.ragged_group is not None for f in functions):
-        return
     from pipefunc.map._ragged import ragged_info
 
     info = ragged_info([f.mapspec for f in functions if f.mapspec is not None])

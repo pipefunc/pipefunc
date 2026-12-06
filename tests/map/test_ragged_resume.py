@@ -13,6 +13,7 @@ import pytest
 from pipefunc import Pipeline, pipefunc
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 from pipefunc.map import RaggedArray, load_all_outputs, load_outputs
+from pipefunc.map._ragged import RaggedLayout
 from pipefunc.map._run_info import RunInfo
 
 if TYPE_CHECKING:
@@ -510,3 +511,175 @@ def test_load_outputs_unresolved_ragged_storage_shape_raises_value_error(tmp_pat
     # Root layout exists on disk, but `emb` storage shape is still unresolved -> ValueError (not AssertionError)
     with pytest.raises(ValueError, match="incomplete run"):
         load_outputs("emb", run_folder=rf)
+
+
+@pytest.mark.parametrize("new_n", [1, 3], ids=["truncate", "expand"])
+def test_refused_resume_dynamic_parent_preserves_run_info_and_outputs(
+    tmp_path: Path,
+    new_n: int,
+) -> None:
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
+    def _gen(n: int) -> list[int]:
+        return [i + 1 for i in range(n)]
+
+    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _split(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
+    def _inc(c: int) -> int:
+        return c + 10
+
+    p = Pipeline([_gen, _split, _inc])
+    rf = tmp_path / f"dyn_preserve_{new_n}"
+    p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
+
+    before_json = (rf / "run_info.json").read_bytes()
+    assert load_outputs("c", run_folder=rf).to_list() == [[0], [0, 1]]
+    assert load_outputs("d", run_folder=rf).to_list() == [[10], [10, 11]]
+
+    # Delete ONLY dynamic parent output; keep producer & consumer cells intact.
+    (rf / "outputs" / "x.cloudpickle").unlink()
+
+    with pytest.raises(ValueError, match="use `resume=False`"):
+        p.map(
+            {"n": new_n},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+
+    assert (rf / "run_info.json").read_bytes() == before_json
+    assert not (rf / "outputs" / "x.cloudpickle").exists()
+    assert load_outputs("c", run_folder=rf).to_list() == [[0], [0, 1]]
+    assert load_outputs("d", run_folder=rf).to_list() == [[10], [10, 11]]
+
+
+def test_refused_resume_static_parent_preserves_run_info_and_outputs(tmp_path: Path) -> None:
+    p = Pipeline([_split_by_len, _double_cell])
+    rf = tmp_path / "static_preserve"
+    p.map({"x": [1, 2]}, run_folder=rf, parallel=False, storage="file_array")
+    before_json = (rf / "run_info.json").read_bytes()
+
+    with pytest.raises(ValueError, match="Shapes do not match previous run"):
+        p.map(
+            {"x": [1]},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+
+    assert (rf / "run_info.json").read_bytes() == before_json
+    assert load_outputs("c", run_folder=rf).to_list() == [[10], [20, 21]]
+
+
+def test_refused_resume_ragged_parent_rank_mismatch(tmp_path: Path) -> None:
+    p = Pipeline([_split_by_len, _double_cell])
+    rf = tmp_path / "rank_mismatch"
+    p.map({"x": [1, 2]}, run_folder=rf, parallel=False, storage="file_array")
+    before_json = (rf / "run_info.json").read_bytes()
+
+    # Overwrite saved layout with wrong parent_shape rank (2, 1) instead of (2,)
+    RaggedLayout.from_lengths((2, 1), [1, 2]).save(rf / "ragged_layouts" / "c.npz")
+
+    with pytest.raises(ValueError, match="use `resume=False`"):
+        p.map(
+            {"x": [1, 2]},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+
+    assert (rf / "run_info.json").read_bytes() == before_json
+
+
+def test_valid_resume_dynamic_parent_cached_and_skip_new_input(tmp_path: Path) -> None:
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
+    def _gen(n: int) -> list[int]:
+        return [i + 1 for i in range(n)]
+
+    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _split(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
+    def _inc(c: int, offset: int = 10) -> int:
+        return c + offset
+
+    p = Pipeline([_gen, _split, _inc])
+    rf = tmp_path / "dyn_valid"
+    p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
+    assert not (rf / "inputs" / "offset.cloudpickle").exists()
+
+    # Case 1: keep x.cloudpickle intact, delete d -> resume resolves all shapes via cached x
+    shutil.rmtree(rf / "outputs" / "d")
+    res1 = p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array", resume=True)
+    assert res1["d"].output.to_list() == [[10], [10, 11]]
+    assert RunInfo.load(rf).resolved_shapes["d"] == (3,)
+
+    # Case 2: resume_validation="skip" with new input `offset` flushes inputs/defaults on valid resume
+    shutil.rmtree(rf / "outputs" / "d")
+    res2 = p.map(
+        {"n": 2, "offset": 100},
+        run_folder=rf,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+        resume_validation="skip",
+    )
+    assert res2["d"].output.to_list() == [[100], [100, 101]]
+    assert (rf / "inputs" / "offset.cloudpickle").exists()
+    assert RunInfo.load(rf).inputs["offset"] == 100
+    assert load_outputs("d", run_folder=rf).to_list() == [[100], [100, 101]]
+
+
+def test_refused_resume_two_dynamic_parents_preserves_run_info_until_all_validated(
+    tmp_path: Path,
+) -> None:
+    @pipefunc(output_name="x1", mapspec="... -> x1[i]", internal_shape="?")
+    def _gen1(n1: int) -> list[int]:
+        return [i + 1 for i in range(n1)]
+
+    @pipefunc(output_name="x2", mapspec="... -> x2[k]", internal_shape="?")
+    def _gen2(n2: int) -> list[int]:
+        return [k + 1 for k in range(n2)]
+
+    @pipefunc(output_name="c", mapspec="x1[i], x2[k] -> c[i, k, j*]")
+    def _split2d(x1: int, x2: int) -> list[int]:
+        return [x1 * 10 + x2] * x1
+
+    p = Pipeline([_gen1, _gen2, _split2d])
+    rf = tmp_path / "dyn_2d"
+    p.map({"n1": 2, "n2": 2}, run_folder=rf, parallel=False, storage="file_array")
+    before_json = (rf / "run_info.json").read_bytes()
+
+    # Keep x1 intact (resolves first!), delete x2, resume with changed n2=3 -> must refuse without touching disk
+    (rf / "outputs" / "x2.cloudpickle").unlink()
+    with pytest.raises(ValueError, match="use `resume=False`"):
+        p.map(
+            {"n1": 2, "n2": 3},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+    assert (rf / "run_info.json").read_bytes() == before_json
+    assert RunInfo.load(rf).inputs["n2"] == 2
+    assert not (rf / "outputs" / "x2.cloudpickle").exists()
+
+    # Valid resume with matching n2=2 completes and flushes cleanly
+    res = p.map(
+        {"n1": 2, "n2": 2},
+        run_folder=rf,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+    )
+    assert res["c"].output.shape == (2, 2, None)

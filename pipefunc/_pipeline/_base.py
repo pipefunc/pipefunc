@@ -1631,6 +1631,12 @@ class Pipeline:
         return [str(mapspec) for mapspec in self.mapspecs(ordered=True)]
 
     @functools.cached_property
+    def _has_ragged_mapspecs(self) -> bool:
+        return any(
+            f.mapspec is not None and f.mapspec.ragged_group is not None for f in self.functions
+        )
+
+    @functools.cached_property
     def mapspec_dimensions(self: Pipeline) -> dict[str, int]:
         """Return the number of dimensions for each array parameter in the pipeline."""
         return mapspec_dimensions(self.mapspecs())
@@ -1664,7 +1670,8 @@ class Pipeline:
                 )
                 raise ValueError(msg)
         validate_consistent_axes(self.mapspecs(ordered=False))
-        validate_ragged_mapspecs(self.sorted_functions)
+        if self._has_ragged_mapspecs:
+            validate_ragged_mapspecs(self.sorted_functions)
         self._autogen_mapspec_axes()
 
     @functools.cached_property

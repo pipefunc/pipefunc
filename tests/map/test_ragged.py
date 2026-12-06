@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import copyreg
+import io
 import pickle
 import re
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+import cloudpickle
 import numpy as np
 import pytest
 
@@ -1075,6 +1078,8 @@ def test_runtime_guards_fixed_indices_internal_shapes_defaults_bounds_layouts_an
         p.map({"x": [2, 1]}, internal_shapes={"chunks": (3,)}, parallel=False, storage="dict")
     with pytest.raises(ValueError, match="internal_shapes"):
         p.map({"x": [2, 1]}, internal_shapes={"emb": "?"}, parallel=False, storage="dict")
+    res_ok = p.map({"x": [2, 1]}, internal_shapes={"s": ()}, parallel=False, storage="dict")
+    assert res_ok["s"].output.tolist() == [42.0, 10.5]
 
     # Ragged root from default or bound value rejected
     @pipefunc_decorator(output_name="y", mapspec="docs[i, j*] -> y[i, j*]")
@@ -1249,6 +1254,11 @@ def test_reducer_only_auto_subpipeline_with_ragged_array_rejected() -> None:
     assert res["whole"].output == 3
 
 
+@pipefunc_decorator(output_name="y")
+def _inc_scalar(x: int) -> int:
+    return x + 1
+
+
 def test_multi_ragged_output_partial_picker_failure_continue_mode() -> None:
     @pipefunc_decorator(output_name=("a", "b"), mapspec="x[i] -> a[i, j*], b[i, j*]")
     def _partial_tuple(x: int) -> tuple[Any, ...]:
@@ -1283,3 +1293,58 @@ def test_multi_ragged_output_partial_picker_failure_continue_mode() -> None:
     assert isinstance(res["ea"].output[1][0], PropagatedErrorSnapshot)
     assert isinstance(res["eb"].output[1][0], PropagatedErrorSnapshot)
     assert isinstance(res["sb"].output[1], PropagatedErrorSnapshot)
+
+
+def _legacy_pickle_dumps(obj: Any, protocol: int = pickle.HIGHEST_PROTOCOL) -> bytes:
+    """Serialize `obj` with pre-change `ArraySpec` state (`[name, axes]`)."""
+
+    class _LegacyPickler(pickle.Pickler):
+        def reducer_override(self, item: object) -> Any:
+            if isinstance(item, ArraySpec):
+                state = [item.name, item.axes]
+                if protocol < 2:
+                    return (copyreg._reconstructor, (ArraySpec, object, None), state)  # type: ignore[attr-defined]
+                return (copyreg.__newobj__, (ArraySpec,), state)  # type: ignore[attr-defined]
+            return NotImplemented
+
+    buf = io.BytesIO()
+    _LegacyPickler(buf, protocol=protocol).dump(obj)
+    return buf.getvalue()
+
+
+def test_legacy_arrayspec_pickle_without_ragged_axis_slot() -> None:
+    specs = [
+        ArraySpec("x", ("i",)),
+        ArraySpec("x", ("i", None)),
+        ArraySpec("c", ("i", "j*")),
+    ]
+    for orig in specs:
+        for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+            # 1. Pre-change ArraySpec state (`[name, axes]`) across all pickle protocols
+            legacy = pickle.loads(_legacy_pickle_dumps(orig, protocol=proto))  # noqa: S301
+            assert legacy == orig
+            assert legacy.ragged_axis == orig.ragged_axis
+            assert legacy.indices == orig.indices
+            assert legacy.rank == orig.rank
+            assert str(legacy) == str(orig)
+
+            # 2. Current round-trip pickle (`[name, axes, _ragged_axis]`) across all protocols
+            rt = pickle.loads(pickle.dumps(orig, protocol=proto))  # noqa: S301
+            assert rt == orig
+            assert rt.ragged_axis == orig.ragged_axis
+
+        # 3. copy, deepcopy, and cloudpickle round-trips
+        for copied in (
+            copy.copy(orig),
+            copy.deepcopy(orig),
+            cloudpickle.loads(cloudpickle.dumps(orig)),
+        ):
+            assert copied == orig
+            assert copied.ragged_axis == orig.ragged_axis
+
+    # 4. Full pre-change non-ragged Pipeline pickle executes `.map()` cleanly
+    p = Pipeline([(_inc_scalar, "x[i] -> y[i]")])
+    for proto in (0, pickle.HIGHEST_PROTOCOL):
+        restored = pickle.loads(_legacy_pickle_dumps(p, protocol=proto))  # noqa: S301
+        res = restored.map({"x": [1, 2, 3]}, parallel=False, storage="dict")
+        assert res["y"].output.tolist() == [2, 3, 4]

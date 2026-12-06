@@ -72,22 +72,18 @@ def map_shapes(
     pipeline: Pipeline,
     inputs: dict[str, Any],
     internal_shapes: UserShapeDict | None = None,
-    *,
-    has_ragged: bool | None = None,
 ) -> Shapes:
     if internal_shapes is None:
         internal_shapes = {}
     internal = {k: at_least_tuple(v) for k, v in internal_shapes.items()}
     shapes: dict[OUTPUT_TYPE, ShapeTuple] = {}
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]] = {}
-    mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
-    if has_ragged is None:
-        has_ragged = any(
-            f.mapspec is not None and f.mapspec.ragged_group is not None for f in mapspec_funcs
-        )
+    has_ragged = pipeline._has_ragged_mapspecs
     input_shapes, input_masks = _input_shapes_and_masks(pipeline, inputs, has_ragged=has_ragged)
     shapes.update(input_shapes)
     masks.update(input_masks)
+
+    mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
 
     ragged: tuple[dict[str, RaggedInfo], dict[str, RaggedLayout]] | None = None
     if has_ragged:
