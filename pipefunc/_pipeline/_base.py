@@ -1654,7 +1654,6 @@ class Pipeline:
         {method}`~Pipeline.update_defaults`. Should be called manually after e.g.,
         manually updating `pipeline.validate_type_annotations` or changing some other attributes.
         """
-        self._clear_internal_cache()
         validate_scopes(self.functions)
         validate_consistent_defaults(self.functions, output_to_func=self.output_to_func)
         self._validate_mapspec()
@@ -1663,6 +1662,14 @@ class Pipeline:
 
     def _validate_mapspec(self) -> None:
         """Validate the MapSpecs for all functions in the pipeline."""
+        for name in (
+            "_has_ragged_mapspecs",
+            "mapspecs_as_strings",
+            "mapspec_names",
+            "mapspec_dimensions",
+            "mapspec_axes",
+        ):
+            self.__dict__.pop(name, None)
         for f in self.functions:
             if f.mapspec and at_least_tuple(f.output_name) != f.mapspec.output_names:
                 msg = (
