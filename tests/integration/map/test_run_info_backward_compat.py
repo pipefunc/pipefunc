@@ -42,10 +42,22 @@ def test_run_info_loads_missing_error_handling(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file permission bits required")
-def test_run_info_dump_respects_umask_and_preserves_mode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", [0o600, 0o664])
+def test_run_info_dump_respects_umask_and_preserves_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+) -> None:
     @pipefunc(output_name="y")
     def double(x: int) -> int:
         return 2 * x
+
+    written_modes: list[int] = []
+    dump = json.dump
+
+    def record_mode(data: object, f: TextIO, *, indent: int) -> None:
+        written_modes.append(stat.S_IMODE(os.fstat(f.fileno()).st_mode))
+        dump(data, f, indent=indent)
 
     path = RunInfo.path(tmp_path)
     previous_umask = os.umask(0o022)
@@ -53,9 +65,11 @@ def test_run_info_dump_respects_umask_and_preserves_mode(tmp_path: Path) -> None
         Pipeline([double]).map({"x": 2}, run_folder=tmp_path, parallel=False)
         assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
-        path.chmod(0o664)
+        path.chmod(mode)
+        monkeypatch.setattr(json, "dump", record_mode)
         RunInfo.load(tmp_path)
-        assert stat.S_IMODE(path.stat().st_mode) == 0o664
+        assert written_modes == [mode]
+        assert stat.S_IMODE(path.stat().st_mode) == mode
     finally:
         os.umask(previous_umask)
 

@@ -205,12 +205,17 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
+        existing_mode = None
+        with suppress(FileNotFoundError):
+            existing_mode = stat.S_IMODE(path.stat().st_mode)
         tmp_path = directory / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        fd = os.open(tmp_path, flags, 0o666 if existing_mode is None else existing_mode)
         try:
-            with tmp_path.open("w") as f:
+            with os.fdopen(fd, "w") as f:
+                if existing_mode is not None:
+                    tmp_path.chmod(existing_mode)  # Restore bits masked by the umask.
                 json.dump(data, f, indent=4)
-            with suppress(FileNotFoundError):
-                tmp_path.chmod(stat.S_IMODE(path.stat().st_mode))
             tmp_path.replace(path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
