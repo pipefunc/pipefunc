@@ -146,6 +146,8 @@ class RunInfo(_RunInfoRaggedState):
         if has_ragged:
             object.__setattr__(run_info, "ragged", ragged)
             object.__setattr__(run_info, "ragged_layouts", layouts)
+            if old_layouts:
+                run_info._resolve_unresolved(None)
             if run_folder is not None:
                 object.__setattr__(run_info, "run_folder", run_folder)
                 if run_info._has_unresolved_ragged_parent(old_layouts):
@@ -333,7 +335,7 @@ class RunInfo(_RunInfoRaggedState):
 
     def _resolve_unresolved(
         self,
-        store: dict[str, StoreType],
+        store: dict[str, StoreType] | None,
         *,
         resolved: tuple[str, tuple[int, ...]] | None = None,
         force_dump: bool = False,
@@ -366,7 +368,7 @@ class RunInfo(_RunInfoRaggedState):
             self.resolved_shapes[name] = new_shape
             if shape_is_resolved(new_shape):
                 has_updated = True
-            if not isinstance(name, tuple):
+            if store is not None and not isinstance(name, tuple):
                 _update_shape_in_store(new_shape, mask, store, name)
         if self._defer_init_dump:
             if not self._has_unresolved_ragged_parent(self.ragged_layouts):

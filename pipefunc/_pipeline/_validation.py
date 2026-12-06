@@ -187,7 +187,7 @@ def _validate_ragged_func(
     if (
         f.resources_scope == "map"
         and callable(f.resources)
-        and any(p in info for p in f.parameters)
+        and any(p in info and p not in f._bound for p in f.parameters)
     ):
         msg = (
             f"Callable map-scope `resources` is not supported on `{f.__name__}` with ragged inputs."

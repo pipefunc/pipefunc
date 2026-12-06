@@ -10,7 +10,7 @@ from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
 from ._mapspec import validate_consistent_axes
 from ._progress import init_tracker
-from ._ragged import ragged_info
+from ._ragged import RaggedArray, ragged_info
 from ._result import ResultDict
 from ._run_info import RunInfo
 from ._run_ragged import reject_ragged
@@ -71,9 +71,19 @@ def prepare_run(
     inputs = pipeline._flatten_scopes(inputs)
     output_names = ensure_output_names_set(output_names)
     if auto_subpipeline or output_names is not None:
+        orig_ragged = ragged_info(pipeline.mapspecs()) if pipeline._has_ragged_mapspecs else None
         subpipeline = pipeline.subpipeline(set(inputs), output_names)
         subpipeline.cache = pipeline.cache
         pipeline = subpipeline
+        if orig_ragged:
+            sub_ragged = ragged_info(pipeline.mapspecs()) if pipeline._has_ragged_mapspecs else {}
+            root_args = set(pipeline.topological_generations.root_args)
+            inputs = {
+                k: RaggedArray.from_nested(v, orig_ragged[k].n_parents)
+                if k in orig_ragged and k not in sub_ragged and k in root_args
+                else v
+                for k, v in inputs.items()
+            }
     executor = _expand_output_name_in_executor(pipeline, executor)
     validate_slurm_executor(executor, in_async)
     _validate_complete_inputs(pipeline, inputs)

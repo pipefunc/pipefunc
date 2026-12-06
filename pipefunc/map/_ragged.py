@@ -113,10 +113,21 @@ class RaggedLayout:
         return f"RaggedLayout(parent_shape={self.parent_shape}, total={self.total})"
 
 
+def _unwrap_masked(x: np.ndarray) -> np.ndarray:
+    if isinstance(x, np.ma.MaskedArray):
+        if np.ma.is_masked(x):
+            msg = "Masked arrays with masked entries are not supported in ragged rows."
+            raise ValueError(msg)
+        return np.ma.getdata(x)
+    return x
+
+
 def as_row(x: Any) -> Any:
     """Canonicalize a single ragged producer row for storage."""
-    if isinstance(x, _ERROR_TYPES) or (isinstance(x, np.ndarray) and x.ndim >= 1):
+    if isinstance(x, _ERROR_TYPES):
         return x
+    if isinstance(x, np.ndarray) and x.ndim >= 1:
+        return _unwrap_masked(x)
     if isinstance(x, list | tuple):
         row = np.empty(len(x), dtype=object)
         for k, v in enumerate(x):
@@ -141,6 +152,7 @@ class RaggedArray:
             arr = values if isinstance(values, np.ndarray) else np.asarray(values)
         except ValueError:
             arr = as_row(values)
+        arr = _unwrap_masked(arr)
         if arr.ndim < 1 or arr.shape[0] != layout.total:
             msg = f"`values` must be >= 1-D with first axis {layout.total}, got {arr.shape}."
             raise ValueError(msg)
@@ -307,7 +319,10 @@ def _values_equal(a: np.ndarray, b: np.ndarray) -> bool:
     if object not in (a.dtype, b.dtype):
         ak, bk = a.dtype.kind, b.dtype.kind
         nan_ok = ak in "fcMm" and (bk in "fc" if ak in "fc" else bk == ak)
-        return bool(np.array_equal(a, b, equal_nan=nan_ok))
+        try:
+            return bool(np.array_equal(a, b, equal_nan=nan_ok))
+        except TypeError:
+            return False
     for x, y in zip(a.flat, b.flat):
         if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
             if not (

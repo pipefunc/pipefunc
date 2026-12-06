@@ -111,6 +111,8 @@ def wrap_inputs(func: PipeFunc, kwargs: dict[str, Any], run_info: RunInfo) -> No
             msg = f"Ragged inputs of `{func.output_name}` do not share the same layout."
             raise ValueError(msg)
     for p, value in list(kwargs.items()):
+        if p in func._bound:
+            continue
         if p in info:
             lay = run_info.ragged_layouts[info[p].source]
             source = value.values if isinstance(value, RaggedArray) else value

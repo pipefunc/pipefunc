@@ -430,12 +430,17 @@ def test_mapspec_ragged_parsing_properties_and_lowering() -> None:
         (
             "s[k], a[i, j*] -> o[k, i, j*]",
             NotImplementedError,
-            "same parent axes|leading broadcast",
+            "leading broadcast axes are not supported",
         ),
         ("a[i, j*] -> o[i, j*, m]", NotImplementedError, "Internal axes after ragged axis"),
         ("a[i, j*] -> o[i]", NotImplementedError, "must start with ragged group"),
-        # Existing output checks preserved for multi-output
-        ("x[i] -> a[i], b[:]", ValueError, "no ':'"),
+        # Existing output checks preserved for multi-output + ragged ':' outputs rejected
+        ("x[i] -> a[:], b[i]", ValueError, "no ':'"),
+        ("x[i] -> a[i], b[:]", ValueError, "identical indices"),
+        ("x[i] -> c[i, j*], n[i, :]", NotImplementedError, "Unsupported ragged producer output"),
+        ("x[i] -> c[i, j*, :]", NotImplementedError, "Unsupported ragged producer output"),
+        ("a[i, j*] -> o[i, j*, :]", NotImplementedError, "Internal axes after ragged axis"),
+        ("a[i, j*] -> o[i, :]", NotImplementedError, "must start with ragged group"),
         ("a[i, j*], s[k] -> e1[i, j*, k], e2[i, j*]", ValueError, "identical indices"),
         ("c[i, j*], meta[i] -> d[i, j*, i]", ValueError, "Repeated axis"),
         ("a[i, i, j*] -> b[i, i, j*]", ValueError, "Repeated axis"),
@@ -1154,26 +1159,49 @@ def test_add_mapspec_axis_rejected_without_mutation() -> None:
 
 def test_xarray_and_dataframe_guards(tmp_path: Path) -> None:
     pytest.importorskip("xarray")
+    from pipefunc.map.xarray import load_xarray
+
     p = Pipeline([_split, _embed, _sum_row])
-    res = p.map({"x": [2, 0, 1]}, run_folder=tmp_path, parallel=False, storage="file_array")
+    rf = tmp_path / "ragged"
+    res = p.map({"x": [2, 0, 1]}, run_folder=rf, parallel=False, storage="file_array")
 
     pattern = re.compile(r"xarray/dataframe conversion is not supported.*ragged")
     with pytest.raises(NotImplementedError, match=pattern):
         res.to_xarray()
     with pytest.raises(NotImplementedError, match=pattern):
-        load_xarray_dataset(run_folder=tmp_path)
+        load_xarray_dataset(run_folder=rf)
+
+    # Equal-length rows still rejected by load_xarray
+    rf_eq = tmp_path / "equal_len"
+    p.map({"x": [2, 2]}, run_folder=rf_eq, parallel=False, storage="file_array")
+    with pytest.raises(NotImplementedError, match=pattern):
+        load_xarray("emb", p.mapspecs(), {"x": [2, 2]}, run_folder=rf_eq)
+
+    # return_results=False on annotated ragged consumer raises NotImplementedError (not KeyError)
+    rf_empty = tmp_path / "no_results"
+    empty_res = p.map(
+        {"x": [2, 2]},
+        run_folder=rf_empty,
+        parallel=False,
+        storage="file_array",
+        return_results=False,
+    )
+    with pytest.raises(NotImplementedError, match=pattern):
+        empty_res.to_xarray()
 
     pytest.importorskip("pandas")
     with pytest.raises(NotImplementedError, match=pattern):
         res.to_dataframe()
     with pytest.raises(NotImplementedError, match=pattern):
-        load_dataframe(run_folder=tmp_path)
+        empty_res.to_dataframe()
+    with pytest.raises(NotImplementedError, match=pattern):
+        load_dataframe(run_folder=rf)
 
     if pytest.importorskip("polars"):
         with pytest.raises(NotImplementedError, match=pattern):
             res.to_dataframe(backend="polars")
         with pytest.raises(NotImplementedError, match=pattern):
-            load_dataframe(run_folder=tmp_path, backend="polars")
+            load_dataframe(run_folder=rf, backend="polars")
 
 
 def test_adaptive_create_learners_guard(tmp_path: Path) -> None:
@@ -1348,3 +1376,251 @@ def test_legacy_arrayspec_pickle_without_ragged_axis_slot() -> None:
         restored = pickle.loads(_legacy_pickle_dumps(p, protocol=proto))  # noqa: S301
         res = restored.map({"x": [1, 2, 3]}, parallel=False, storage="dict")
         assert res["y"].output.tolist() == [2, 3, 4]
+
+
+def test_non_ragged_multi_output_with_slice_preserved() -> None:
+    @pipefunc_decorator(output_name=("a", "b"), mapspec="x[i] -> a[i], b[i, :]")
+    def _pair(x: int) -> tuple[int, list[int]]:
+        return x, [x, x + 1]
+
+    p = Pipeline([_pair])
+    res = p.map({"x": [1, 2, 3]}, parallel=False, storage="dict")
+    assert res["a"].output.tolist() == [1, 2, 3]
+    assert [row.tolist() if isinstance(row, np.ndarray) else row for row in res["b"].output] == [
+        [1, 2],
+        [2, 3],
+        [3, 4],
+    ]
+
+
+def test_masked_array_rows_rejected_and_unmasked_normalized(tmp_path: Path) -> None:
+    masked = np.ma.array([5, 99], mask=[False, True])
+    unmasked = np.ma.array([5, 99], mask=[False, False])
+
+    with pytest.raises(ValueError, match="Masked arrays with masked entries"):
+        as_row(masked)
+    with pytest.raises(ValueError, match="Masked arrays with masked entries"):
+        RaggedArray.from_nested([masked])
+    with pytest.raises(ValueError, match="Masked arrays with masked entries"):
+        RaggedArray(masked, [2])
+
+    # Producer returning masked row must fail BEFORE writing to file_array storage
+    @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _bad_masked(x: int) -> np.ma.MaskedArray:
+        return np.ma.array([x, 99], mask=[False, True])
+
+    rf = tmp_path / "masked_clean"
+    with pytest.raises(ValueError, match="Masked arrays with masked entries"):
+        Pipeline([_bad_masked]).map(
+            {"x": [1, 2]},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+        )
+    assert not list((rf / "outputs" / "c").glob("*.pickle"))
+
+    # Unmasked MaskedArray normalized to plain ndarray consistently everywhere
+    ra_init = RaggedArray(unmasked, [2])
+    assert type(ra_init.values) is np.ndarray
+    ra_nested = RaggedArray.from_nested([unmasked, np.ma.array([7], mask=[False])])
+    assert type(ra_nested.values) is np.ndarray
+    assert ra_nested.to_list() == [[5, 99], [7]]
+
+    seen_types: list[type[Any]] = []
+
+    @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _good_masked(x: int) -> np.ma.MaskedArray:
+        return np.ma.array([x, x + 1], mask=[False, False])
+
+    @pipefunc_decorator(output_name="e", mapspec="c[i, j*] -> e[i, j*]")
+    def _elem(c: int) -> int:
+        seen_types.append(type(c))
+        assert not isinstance(c, np.ma.MaskedArray)
+        assert c is not np.ma.masked
+        return int(c) * 10
+
+    @pipefunc_decorator(output_name="whole")
+    def _whole(c: RaggedArray) -> tuple[bool, list[Any]]:
+        return (type(c.values) is np.ndarray, c.to_list())
+
+    rf_ok = tmp_path / "unmasked_ok"
+    res = Pipeline([_good_masked, _elem, _whole]).map(
+        {"x": [1, 5]},
+        run_folder=rf_ok,
+        parallel=False,
+        storage="file_array",
+    )
+    assert type(res["c"].output.values) is np.ndarray
+    assert res["c"].output.to_list() == [[1, 2], [5, 6]]
+    assert res["e"].output.to_list() == [[10, 20], [50, 60]]
+    assert res["whole"].output == (True, [[1, 2], [5, 6]])
+    loaded = load_outputs("c", run_folder=rf_ok)
+    assert type(loaded.values) is np.ndarray
+    assert loaded == res["c"].output
+
+
+def test_mixed_output_producer_followed_by_reducer() -> None:
+    @pipefunc_decorator(output_name=("c", "n"), mapspec="x[i] -> c[i, j*], n[i]")
+    def _prod(x: int) -> tuple[list[int], int]:
+        return list(range(x)), x
+
+    @pipefunc_decorator(output_name="s", mapspec="c[i, :], n[i] -> s[i]")
+    def _reduce(c: np.ndarray, n: int) -> int:
+        return int(np.asarray(c).sum()) + n * 100
+
+    p = Pipeline([_prod, _reduce])
+    res = p.map({"x": [0, 2, 3]}, parallel=False, storage="dict")
+    assert res["c"].output.to_list() == [[], [0, 1], [0, 1, 2]]
+    assert res["n"].output.tolist() == [0, 2, 3]
+    assert res["s"].output.tolist() == [0, 201, 303]
+
+    # Unmapped multi-output function with only one sliced consumer still autogenerates cleanly
+    @pipefunc_decorator(output_name=("a", "b"))
+    def _gen_pair(k: int) -> tuple[np.ndarray, np.ndarray]:
+        return np.ones((k, 2), dtype=int), np.zeros((k, 2), dtype=int)
+
+    @pipefunc_decorator(output_name="row_sum", mapspec="a[i, :] -> row_sum[i]")
+    def _sum_a(a: np.ndarray) -> int:
+        return int(np.asarray(a).sum())
+
+    p_auto = Pipeline([_gen_pair, _sum_a])
+    assert p_auto.mapspecs_as_strings == [
+        "... -> a[i, unnamed_0], b[i, unnamed_0]",
+        "a[i, :] -> row_sum[i]",
+    ]
+    res_auto = p_auto.map({"k": 2}, internal_shapes={"a": (2, 2)}, parallel=False, storage="dict")
+    assert res_auto["row_sum"].output.tolist() == [2, 2]
+
+
+def test_subpipeline_normalizes_ragged_root_for_whole_array_and_rejects_reducer(
+    tmp_path: Path,
+) -> None:
+    @pipefunc_decorator(output_name="e", mapspec="docs[i, j*] -> e[i, j*]")
+    def _e(docs: int) -> int:
+        return docs * 2
+
+    @pipefunc_decorator(output_name="whole")
+    def _whole(docs: RaggedArray, offset: int = 0) -> tuple[bool, list[Any], int]:
+        return (isinstance(docs, RaggedArray), docs.to_list(), offset)
+
+    p = Pipeline([_e, _whole])
+    raw_inputs: dict[str, Any] = {"docs": [[1, 2], [], [3]], "offset": 5}
+    res_list = p.map(raw_inputs, output_names="whole", parallel=False, storage="dict")
+    assert res_list["whole"].output == (True, [[1, 2], [], [3]], 5)
+    assert isinstance(raw_inputs["docs"], list)  # caller dict not mutated
+
+    ra = RaggedArray.from_nested([[1, 2], [], [3]])
+    res_ra = p.map({"docs": ra, "offset": 5}, output_names="whole", parallel=False, storage="dict")
+    assert res_ra["whole"].output == (True, [[1, 2], [], [3]], 5)
+
+    # Resume works cleanly with output_names="whole"
+    rf = tmp_path / "whole_resume"
+    p.map(raw_inputs, output_names="whole", run_folder=rf, parallel=False, storage="file_array")
+    res_resume = p.map(
+        {"docs": ra, "offset": 5},
+        output_names="whole",
+        run_folder=rf,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+    )
+    assert res_resume["whole"].output == (True, [[1, 2], [], [3]], 5)
+
+    # Reducer-only auto_subpipeline STILL raises NotImplementedError for both RaggedArray and list
+    @pipefunc_decorator(output_name="s", mapspec="chunks[i, :] -> s[i]")
+    def _red(chunks: np.ndarray) -> int:
+        return int(sum(chunks))
+
+    @pipefunc_decorator(output_name="t", mapspec="chunks[i, :] -> t[i, k*]")
+    def _rechunk(chunks: np.ndarray) -> list[int]:
+        return list(chunks)
+
+    p_red = Pipeline([_split, _red])
+    for bad_chunks in (RaggedArray.from_nested([[1, 2], [3]]), [[1, 2], [3]], [[1, 2], [3, 4]]):
+        with pytest.raises(NotImplementedError, match="non-starred mapspec input"):
+            p_red.map(
+                {"chunks": bad_chunks},
+                auto_subpipeline=True,
+                parallel=False,
+                storage="dict",
+            )
+
+    p_rechunk = Pipeline([_split, _rechunk])
+    with pytest.raises(NotImplementedError, match="non-starred mapspec input"):
+        p_rechunk.map(
+            {"chunks": [[1, 2], [3]]},
+            auto_subpipeline=True,
+            parallel=False,
+            storage="dict",
+        )
+
+
+def test_locally_bound_param_sharing_ragged_name_skipped() -> None:
+    @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _prod(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc_decorator(output_name="bound_scalar", bound={"c": 100})
+    def _bound_scalar(c: int) -> int:
+        return c + 1
+
+    @pipefunc_decorator(
+        output_name="bound_mapped",
+        mapspec="z[i] -> bound_mapped[i]",
+        bound={"c": 100},
+        resources=lambda _kw: Resources(cpus=1),
+        resources_scope="map",
+    )
+    def _bound_mapped(z: int, c: int) -> int:
+        return z + c
+
+    p = Pipeline([_prod, _bound_scalar, _bound_mapped])
+    res = p.map({"x": [1, 2], "z": [10, 20]}, parallel=False, storage="dict")
+    assert res["c"].output.to_list() == [[0], [0, 1]]
+    assert res["bound_scalar"].output == 101
+    assert res["bound_mapped"].output.tolist() == [110, 120]
+
+    # Bound ragged root on starred mapspec input is STILL rejected
+    with pytest.raises(ValueError, match="bound arguments"):
+
+        @pipefunc_decorator(
+            output_name="e",
+            mapspec="docs[i, j*] -> e[i, j*]",
+            bound={"docs": [[1, 2]]},
+        )
+        def _bound_root(docs: int) -> int:
+            return docs
+
+    # Default ragged root with unrelated locally-bound function is STILL rejected
+    @pipefunc_decorator(output_name="e2", mapspec="docs[i, j*] -> e2[i, j*]")
+    def _default_root(docs: Any = ((1, 2),)) -> int:
+        return int(docs)
+
+    @pipefunc_decorator(output_name="b2", bound={"docs": 50})
+    def _bound_other(docs: int) -> int:
+        return docs
+
+    with pytest.raises(NotImplementedError, match="defaults and bound values"):
+        Pipeline([_default_root, _bound_other]).map({}, parallel=False, storage="dict")
+
+    # Providing `docs` in inputs works cleanly while `_bound_other` keeps its bound scalar
+    res2 = Pipeline([_default_root, _bound_other]).map(
+        {"docs": [[1, 2], []]},
+        parallel=False,
+        storage="dict",
+    )
+    assert res2["e2"].output.to_list() == [[1, 2], []]
+    assert res2["b2"].output == 50
+
+
+def test_ragged_array_equality_structured_dtypes() -> None:
+    dt_x = np.dtype([("x", "i4")])
+    dt_y = np.dtype([("y", "i4")])
+    a1 = RaggedArray(np.array([(1,), (2,)], dtype=dt_x), [2])
+    a2 = RaggedArray(np.array([(1,), (2,)], dtype=dt_x), [2])
+    a3 = RaggedArray(np.array([(1,), (3,)], dtype=dt_x), [2])
+    b = RaggedArray(np.array([(1,), (2,)], dtype=dt_y), [2])
+
+    assert a1 == a2
+    assert a1 != a3
+    assert a1 != b

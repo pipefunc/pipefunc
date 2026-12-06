@@ -180,11 +180,9 @@ class MapSpec:
     def __post_init__(self) -> None:
         has_ragged = False
         for o in self.outputs:
-            if None in o.axes:
-                msg = "Output array must have all axes indexed (no ':')."
-                raise ValueError(msg)
             if o._ragged_axis is not None:
                 has_ragged = True
+                break
         if not has_ragged:
             for x in self.inputs:
                 if x._ragged_axis is not None:
@@ -201,11 +199,14 @@ class MapSpec:
             )
             output_indices = {i for x in self.outputs for i in x.indices}
         else:
-            first_axes = self.outputs[0].axes
+            if None in self.outputs[0].axes:
+                msg = "Output array must have all axes indexed (no ':')."
+                raise ValueError(msg)
+            first_indices = self.outputs[0].indices
             same_outputs = len(self.outputs) == 1 or all(
-                x.axes == first_axes for x in self.outputs[1:]
+                x.indices == first_indices for x in self.outputs[1:]
             )
-            output_indices = set(first_axes)  # type: ignore[arg-type]
+            output_indices = set(first_indices)
 
         if not same_outputs:
             msg = "All output arrays must have identical indices."
@@ -219,7 +220,10 @@ class MapSpec:
         starred = [x for x in (*self.inputs, *self.outputs) if x._ragged_axis is not None]
         groups = {x.axes[: x.ragged_axis + 1] for x in starred if x.ragged_axis is not None}
         if len(groups) > 1:
-            msg = "All ragged arrays in a MapSpec must share the same parent axes and ragged axis."
+            msg = (
+                "All ragged arrays in a MapSpec must share the same parent axes and ragged axis "
+                "(leading broadcast axes are not supported)."
+            )
             raise NotImplementedError(msg)
         group = next(iter(groups))
         parents, star = group[:-1], group[-1]

@@ -31,7 +31,8 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
 
     Allows loading outputs even from partial runs that failed.
     Map results are returned as `numpy.masked_array`s where missing values
-    are masked.
+    are masked. Ragged outputs are returned as `RaggedArray`s and raise
+    `ValueError` if incomplete.
 
     Parameters
     ----------
@@ -81,7 +82,8 @@ def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
 
     Allows loading outputs even from partial runs that failed.
     Map results are returned as `numpy.masked_array`s where missing values
-    are masked.
+    are masked. Ragged outputs are returned as `RaggedArray`s and raise
+    `ValueError` if incomplete.
 
     Parameters
     ----------

@@ -44,7 +44,7 @@ def embed(chunks: str, scale: int) -> int:
 
 @pipefunc(output_name="summary", mapspec="emb[i, :, k] -> summary[i, k]")
 def summarize(emb: np.ndarray) -> int:
-    return int(np.sum(emb))
+    return int(np.asarray(emb).sum())
 
 pipeline = Pipeline([split_doc, embed, summarize])
 results = pipeline.map({"doc": ["hello world", "", "ragged arrays"], "scale": [1, 10]})
@@ -91,7 +91,9 @@ Ragged pipelines work across all six storage backends (`dict`, `file_array`,
 `shared_memory_dict`, `zarr_file_array`, `zarr_memory`, `zarr_shared_memory`), sequential
 and parallel executors (thread/process pools), `chunksizes`, `map_async`,
 generation and eager scheduling, `cache=True`, progress tracking, `resume=True`,
-`load_outputs`, `load_all_outputs`, and `ResultDict.type_cast`.
+`load_outputs`, `load_all_outputs`, and `ResultDict.type_cast` (loading
+incomplete ragged outputs via `load_outputs` or `load_all_outputs` raises
+`ValueError`).
 
 Layouts are persisted under `<run_folder>/ragged_layouts/<name>.npz`. With
 `error_handling="continue"`, a failed parent is stored as a length-1 row holding
@@ -114,7 +116,7 @@ reducers, and whole-array functions.
 | Zero-parent ragged (`c[j*]`), repeated axes on starred arrays (`d[i, j*, i]`), plain `j` mixed with `j*`, or non-mapspec ragged source | `ValueError` |
 | Ragged roots with trailing axes, from defaults / bound values, or reducer-only `auto_subpipeline` with `RaggedArray` | `NotImplementedError` |
 | Mismatched layouts in one consumer, mismatched multi-output lengths, non-sequence producer rows | `ValueError` / `TypeError` |
-| `to_xarray`, `to_dataframe`, `load_xarray_dataset`, `load_dataframe`, `adaptive.create_learners` | `NotImplementedError` |
+| `to_xarray`, `to_dataframe`, `load_xarray`, `load_xarray_dataset`, `load_dataframe`, `adaptive.create_learners` | `NotImplementedError` |
 | `Pipeline.add_mapspec_axis` or callable map-scope `resources` on ragged pipelines | `NotImplementedError` |
-| `resume=True` when a producer layout changes, or `load_outputs` on an incomplete ragged run | `ValueError` |
+| `resume=True` when a producer layout changes, or `load_outputs` / `load_all_outputs` on incomplete ragged outputs | `ValueError` |
 | `RaggedArray` slicing, Pydantic `RaggedArray` JSON payloads, `to_awkward` | Not provided in v1 |

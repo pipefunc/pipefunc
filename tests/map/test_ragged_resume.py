@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -683,3 +683,90 @@ def test_refused_resume_two_dynamic_parents_preserves_run_info_until_all_validat
         resume=True,
     )
     assert res["c"].output.shape == (2, 2, None)
+
+
+@pytest.mark.parametrize("storage", ["file_array", "zarr_file_array"])
+def test_unstarted_map_async_resume_preserves_readable_outputs(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    if storage == "zarr_file_array":
+        pytest.importorskip("zarr")
+
+    calls = {"c": 0, "d": 0}
+
+    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _prod(x: int) -> list[int]:
+        calls["c"] += 1
+        return list(range(x))
+
+    @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
+    def _cons(c: int) -> int:
+        calls["d"] += 1
+        return c * 10 + 1
+
+    p = Pipeline([_prod, _cons])
+    rf = tmp_path / f"unstarted_{storage}"
+    inputs = {"x": [2, 0, 1]}
+    res1 = p.map(inputs, run_folder=rf, parallel=False, storage=storage)
+    assert calls == {"c": 3, "d": 3}
+
+    # Prepare resume run without starting it, discard handle, then immediately load_outputs("d")
+    _unstarted = p.map_async(inputs, run_folder=rf, storage=storage, resume=True, start=False)
+    assert load_outputs("d", run_folder=rf) == res1["d"].output
+    assert RunInfo.load(rf).resolved_shapes["d"] == (3,)
+
+    # Subsequent valid resume still reuses all cached outputs cleanly
+    res2 = p.map(inputs, run_folder=rf, parallel=False, storage=storage, resume=True)
+    assert res2["d"].output == res1["d"].output
+    assert calls == {"c": 3, "d": 3}
+
+
+def test_unstarted_map_async_resume_dynamic_parent_preserves_disk(tmp_path: Path) -> None:
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
+    def _gen(n: int) -> list[int]:
+        return [i + 1 for i in range(n)]
+
+    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _split(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
+    def _inc(c: int) -> int:
+        return c + 10
+
+    p = Pipeline([_gen, _split, _inc])
+    rf = tmp_path / "unstarted_dyn"
+    p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
+    before_json = (rf / "run_info.json").read_bytes()
+
+    _unstarted = p.map_async(
+        {"n": 2},
+        run_folder=rf,
+        storage="file_array",
+        resume=True,
+        start=False,
+    )
+    assert (rf / "run_info.json").read_bytes() == before_json
+    assert load_outputs("d", run_folder=rf).to_list() == [[10], [10, 11]]
+
+    # Subsequent valid resume completes cleanly
+    res = p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array", resume=True)
+    assert res["d"].output.to_list() == [[10], [10, 11]]
+
+
+def test_resume_rejects_changed_structured_dtype_root_input(tmp_path: Path) -> None:
+    @pipefunc(output_name="y", mapspec="docs[i, j*] -> y[i, j*]")
+    def _read_field(docs: Any) -> int:
+        return int(docs[0])
+
+    p = Pipeline([_read_field])
+    rf = tmp_path / "struct_resume"
+    ra_x = RaggedArray(np.array([(1,), (2,)], dtype=[("x", "i4")]), [2])
+    ra_y = RaggedArray(np.array([(1,), (2,)], dtype=[("y", "i4")]), [2])
+
+    res1 = p.map({"docs": ra_x}, run_folder=rf, parallel=False, storage="file_array")
+    assert res1["y"].output.to_list() == [[1, 2]]
+
+    with pytest.raises(ValueError, match="do not match previous run"):
+        p.map({"docs": ra_y}, run_folder=rf, parallel=False, storage="file_array", resume=True)
