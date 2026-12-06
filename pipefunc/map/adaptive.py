@@ -26,6 +26,7 @@ from ._run import (
     run_map,
 )
 from ._run_info import RunInfo
+from ._run_ragged import reject_ragged
 from ._shapes import external_shape_from_mask, map_shapes
 from ._storage_array._base import iterate_shape_indices
 
@@ -249,6 +250,7 @@ def create_learners(
         ``split_independent_axes`` is ``False``, then the only key is ``None``.
 
     """
+    reject_ragged(pipeline.mapspecs(ordered=False), "`create_learners`")
     run_info = RunInfo.create(
         run_folder,
         pipeline,

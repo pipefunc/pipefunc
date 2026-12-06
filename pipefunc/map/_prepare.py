@@ -10,8 +10,10 @@ from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
 from ._mapspec import validate_consistent_axes
 from ._progress import init_tracker
+from ._ragged import ragged_info
 from ._result import ResultDict
 from ._run_info import RunInfo
+from ._run_ragged import reject_ragged
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -76,6 +78,15 @@ def prepare_run(
     validate_slurm_executor(executor, in_async)
     _validate_complete_inputs(pipeline, inputs)
     validate_consistent_axes(pipeline.mapspecs(ordered=False))
+    if fixed_indices is not None:
+        reject_ragged(pipeline.mapspecs(ordered=False), "`fixed_indices`")
+    if internal_shapes:
+        ragged = ragged_info(pipeline.mapspecs())
+        for key in internal_shapes:
+            for name in at_least_tuple(key):
+                if name in ragged:
+                    msg = f"`internal_shapes` is not supported for ragged array `{name}`."
+                    raise ValueError(msg)
     _validate_fixed_indices(fixed_indices, inputs, pipeline)
     chunksizes = _expand_output_name_in_chunksizes(pipeline, chunksizes)
     run_info = RunInfo.create(

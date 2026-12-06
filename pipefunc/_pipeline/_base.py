@@ -47,6 +47,7 @@ from pipefunc.map._run import AsyncMap, run_map, run_map_async
 from pipefunc.map._run_eager import run_map_eager
 from pipefunc.map._run_eager_async import run_map_eager_async
 from pipefunc.map._run_info import _handle_cleanup_deprecation
+from pipefunc.map._run_ragged import reject_ragged
 from pipefunc.resources import Resources
 
 from ._autodoc import PipelineDocumentation, format_pipeline_docs
@@ -1761,6 +1762,7 @@ class Pipeline:
             Can be a comma-separated string to add multiple axes at once.
 
         """
+        reject_ragged(self.mapspecs(ordered=False), "`add_mapspec_axis`")
         self._autogen_mapspec_axes()
         for p in parameter:
             add_mapspec_axis(p, dims={}, axis=axis, functions=self.sorted_functions)

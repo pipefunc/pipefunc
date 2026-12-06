@@ -97,11 +97,15 @@ def _maybe_ndarray_type_annotation_from_mapspec(
     array_spec = _select_array_spec(parameter_name, mapspecs)
     if array_spec is None:
         return type_annotation
+    ndim = len(array_spec.axes)
+    list_type = _nested_list_type(ndim, type_annotation)
+    if any(
+        s.ragged_axis is not None for m in mapspecs for s in m.inputs if s.name == parameter_name
+    ):
+        return list_type
     from pydantic import AfterValidator
     from pydantic.functional_serializers import PlainSerializer
 
-    ndim = len(array_spec.axes)
-    list_type = _nested_list_type(ndim, type_annotation)
     return Annotated[
         list_type,
         AfterValidator(_nd_array_with_ndim(ndim)),

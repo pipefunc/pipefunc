@@ -17,6 +17,7 @@ from pipefunc._utils import infer_shape
 from ._load import load_outputs, maybe_load_data
 from ._mapspec import MapSpec, mapspec_axes, trace_dependencies
 from ._run_info import RunInfo
+from ._run_ragged import reject_ragged
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -188,6 +189,7 @@ def _xarray_dataset(
     load_intermediate: bool = True,
 ) -> xr.Dataset:
     """Load the xarray dataset."""
+    reject_ragged(mapspecs, "xarray/dataframe conversion")
     mapspec_output_names = [n for ms in mapspecs for n in ms.output_names if n in output_names]
     single_output_names = [n for n in output_names if n not in mapspec_output_names]
     data_arrays = {
