@@ -8,7 +8,7 @@ import pytest
 
 from pipefunc import Pipeline, pipefunc
 from pipefunc.map import load_all_outputs, load_outputs
-from pipefunc.map._run import run_map
+from pipefunc.map._run import AsyncMap, run_map
 from pipefunc.map._run_eager import run_map_eager
 from pipefunc.typing import Array
 
@@ -158,6 +158,44 @@ def test_eager_scheduler_with_mapspec(tmp_path: Path):
     # Verify results are also saved to disk
     assert load_outputs("sum", run_folder=run_folder) == 30
     assert load_outputs("values", run_folder=run_folder).tolist() == [2, 4, 6, 8, 10]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("resume", [False, True], ids=["empty-input", "fully-cached"])
+async def test_eager_scheduler_with_no_chunks(
+    tmp_path: Path,
+    run_async: bool,
+    resume: bool,
+) -> None:
+    calls: list[int] = []
+
+    @pipefunc(output_name="values", mapspec="x[i] -> values[i]")
+    def tracked_double(x: int) -> int:
+        calls.append(x)
+        return 2 * x
+
+    pipeline = Pipeline([tracked_double, sum_values])
+    inputs = {"x": [1, 2] if resume else []}
+    if resume:
+        pipeline.map(inputs, run_folder=tmp_path, parallel=False)
+        calls.clear()
+
+    run = pipeline.map_async if run_async else pipeline.map
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        result = run(
+            inputs,
+            run_folder=tmp_path,
+            resume=resume,
+            executor=executor,
+            scheduling_strategy="eager",
+        )
+        if isinstance(result, AsyncMap):
+            result = await result.task
+
+    assert calls == []
+    assert result["values"].output.tolist() == ([2, 4] if resume else [])
+    assert result["sum"].output == (6 if resume else 0)
 
 
 # Test with multiple outputs

@@ -4,12 +4,14 @@ import json
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pytest
 
 from pipefunc import Pipeline, pipefunc
 from pipefunc.map._run_info import RunInfo
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import TextIO
 
 
 def test_run_info_loads_missing_error_handling(tmp_path: Path) -> None:
@@ -35,3 +37,31 @@ def test_run_info_loads_missing_error_handling(tmp_path: Path) -> None:
     run_info = RunInfo.load(tmp_path)
 
     assert run_info.error_handling == "raise"
+
+
+def test_run_info_interrupted_dump_preserves_previous_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @pipefunc(output_name="y")
+    def double(x: int) -> int:
+        return 2 * x
+
+    Pipeline([double]).map({"x": 2}, run_folder=tmp_path, parallel=False)
+    run_info = RunInfo.load(tmp_path)
+    path = RunInfo.path(tmp_path)
+    previous = path.read_bytes()
+
+    def interrupted_dump(_data: object, f: TextIO, *, indent: int) -> None:
+        f.write('{"inputs": ')
+        msg = "interrupted JSON write"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dump", interrupted_dump)
+        with pytest.raises(OSError, match="interrupted JSON write"):
+            run_info.dump()
+
+    assert path.read_bytes() == previous
+    assert not list(tmp_path.glob("*.tmp"))
+    assert RunInfo.load(tmp_path) == run_info

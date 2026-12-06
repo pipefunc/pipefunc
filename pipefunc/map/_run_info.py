@@ -183,7 +183,8 @@ class RunInfo:
         if self.run_folder is None:
             return
         path = self.path(self.run_folder)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        directory = path.parent
+        directory.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
         del data["inputs"]  # Cannot serialize inputs
         del data["defaults"]  # or defaults
@@ -200,8 +201,16 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
-        with path.open("w") as f:
-            json.dump(data, f, indent=4)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=directory, suffix=".tmp", delete=False) as f:
+                tmp_path = Path(f.name)
+                json.dump(data, f, indent=4)
+            tmp_path.replace(path)
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls: type[RunInfo], run_folder: str | Path) -> RunInfo:
