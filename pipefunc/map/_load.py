@@ -13,6 +13,7 @@ from pipefunc._utils import (
 )
 from pipefunc.helpers import FileValue
 
+from ._ragged import RaggedArray
 from ._result import DirectValue
 from ._run_info import RunInfo
 from ._shapes import shape_is_resolved
@@ -60,8 +61,6 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
 
 
 def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
-    from ._ragged import RaggedArray
-
     info = run_info.ragged[name]
     layout = run_info.ragged_layouts.get(info.source)
     if layout is None or not shape_is_resolved(run_info.resolved_shapes[name]):

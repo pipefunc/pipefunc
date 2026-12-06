@@ -191,13 +191,13 @@ class MapSpec:
 
         input_indices: set[str] = {index for x in self.inputs for index in x.indices}
         if has_ragged:
-            self._validate_ragged(input_indices)
+            output_indices = {i for x in self.outputs for i in x.indices}
+            self._validate_ragged(input_indices, output_indices)
             first_nr = tuple(ax for ax in self.outputs[0].indices if not ax.endswith("*"))
             same_outputs = all(
                 tuple(ax for ax in x.indices if not ax.endswith("*")) == first_nr
                 for x in self.outputs[1:]
             )
-            output_indices = {i for x in self.outputs for i in x.indices}
         else:
             if None in self.outputs[0].axes:
                 msg = "Output array must have all axes indexed (no ':')."
@@ -216,9 +216,12 @@ class MapSpec:
             msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
             raise ValueError(msg)
 
-    def _validate_ragged(self, input_indices: set[str]) -> None:
-        starred = [x for x in (*self.inputs, *self.outputs) if x._ragged_axis is not None]
-        groups = {x.axes[: x.ragged_axis + 1] for x in starred if x.ragged_axis is not None}
+    def _validate_ragged(self, input_indices: set[str], output_indices: set[str]) -> None:
+        groups = {
+            x.axes[: x._ragged_axis + 1]
+            for x in (*self.inputs, *self.outputs)
+            if x._ragged_axis is not None
+        }
         if len(groups) > 1:
             msg = (
                 "All ragged arrays in a MapSpec must share the same parent axes and ragged axis "
@@ -229,11 +232,10 @@ class MapSpec:
         parents, star = group[:-1], group[-1]
         assert star is not None
         base = star[:-1]
-        all_axes = {ax for x in (*self.inputs, *self.outputs) for ax in x.indices}
-        if base in all_axes:
+        if base in input_indices or base in output_indices:
             msg = f"Ragged axis '{star}' cannot also be used as regular axis '{base}'."
             raise ValueError(msg)
-        if all(x.ragged_axis is None for x in self.inputs):
+        if self.is_ragged_producer:
             if not set(parents).issubset(input_indices):
                 msg = f"Ragged producer `{self}` must bind all parent axes {parents} from inputs."
                 raise NotImplementedError(msg)

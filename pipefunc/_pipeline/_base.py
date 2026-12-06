@@ -1672,7 +1672,7 @@ class Pipeline:
                 raise ValueError(msg)
         validate_consistent_axes(self.mapspecs(ordered=False))
         if self._has_ragged_mapspecs:
-            validate_ragged_mapspecs(self.sorted_functions)
+            validate_ragged_mapspecs(self.sorted_functions, self.output_to_func)
         self._autogen_mapspec_axes()
 
     @functools.cached_property

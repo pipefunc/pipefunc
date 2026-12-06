@@ -38,6 +38,7 @@ def load_xarray(
     load_intermediate: bool = True,
 ) -> xr.DataArray:
     """Load and represent the data as an `xarray.DataArray`."""
+    reject_ragged(mapspecs, "xarray/dataframe conversion")
     return _xarray(
         output_name,
         mapspecs,
@@ -109,7 +110,6 @@ def _xarray(
     load_intermediate: bool = True,
 ) -> xr.DataArray:
     """Load and represent the data as an `xarray.DataArray`."""
-    reject_ragged(mapspecs, "xarray/dataframe conversion")
     all_dependencies = trace_dependencies(mapspecs)
     target_dependencies = all_dependencies.get(output_name, {})
     axes_mapping = mapspec_axes(mapspecs)

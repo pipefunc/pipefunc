@@ -36,7 +36,7 @@ class RaggedLayout:
         if not shape or any(d < 0 for d in shape):
             msg = f"Invalid `parent_shape`: {shape}."
             raise ValueError(msg)
-        if raw.ndim != 1 or raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        if raw.ndim != 1 or not np.issubdtype(raw.dtype, np.integer):
             msg = "`offsets` must be a 1-D integer array."
             raise ValueError(msg)
         arr = np.array(raw, dtype=np.int64, copy=True)
@@ -50,7 +50,7 @@ class RaggedLayout:
     @classmethod
     def from_lengths(cls, parent_shape: tuple[int, ...], lengths: npt.ArrayLike) -> RaggedLayout:
         arr = np.asarray(lengths)
-        if arr.size > 0 and (arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer)):
+        if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
             msg = f"`lengths` must contain integers, got dtype {arr.dtype}."
             raise TypeError(msg)
         int_lengths = arr.astype(np.int64, copy=False).ravel()
@@ -92,7 +92,7 @@ class RaggedLayout:
     @classmethod
     def load(cls, path: Path) -> RaggedLayout:
         with np.load(path) as data:
-            return cls(tuple(int(d) for d in data["parent_shape"]), data["offsets"])
+            return cls(data["parent_shape"], data["offsets"])
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RaggedLayout):
@@ -390,22 +390,20 @@ def view_shapes(
         return (layout.parent_shape, layout.total) if layout is not None else (shapes[source], "?")
 
     out: dict[str, ShapeTuple] = {}
-    group = spec.ragged_group
-    consumer = group is not None and not spec.is_ragged_producer
-    parents = set(group[:-1]) if consumer and group is not None else set()
+    group = None if spec.is_ragged_producer else spec.ragged_group
+    parents = set(group[:-1]) if group is not None else set()
     parent_dims, total = (
         _dims(next(x.name for x in spec.inputs if x.ragged_axis is not None))
-        if consumer
+        if group is not None
         else ((), "?")
     )
     for x in spec.inputs:
-        if x.name in info:
+        if (rinfo := info.get(x.name)) is not None:
             p_shape, tot = _dims(x.name)
-            trailing = () if info[x.name].rows else tuple(shapes[x.name][1:])
-            flat_form = consumer and x.ragged_axis is not None
+            trailing = () if rinfo.rows else tuple(shapes[x.name][1:])
+            flat_form = x.ragged_axis is not None
             out[x.name] = (tot, *trailing) if flat_form else (*p_shape, tot, *trailing)
-        elif parents & set(x.axes):
-            assert group is not None
+        elif group is not None and parents & set(x.axes):
             validate_parent_dims(x, shapes[x.name], group, parent_dims)
             rest = tuple(d for a, d in zip(x.axes, shapes[x.name]) if a not in parents)
             out[x.name] = (total, *rest)
@@ -427,3 +425,19 @@ def validate_parent_dims(
             if dim != "?" and expected not in ("?", dim):
                 msg = f"Dimension mismatch for `{spec.name}` along `{axis}`: expected {expected}, got {dim}."
                 raise ValueError(msg)
+
+
+def layout_changed_error(source: str) -> ValueError:
+    """Return the standard error when a ragged layout changes during resume."""
+    msg = f"The ragged layout of `{source}` changed since the previous run; use `resume=False`."
+    return ValueError(msg)
+
+
+def require_ragged_root(name: str, inputs: dict[str, Any]) -> None:
+    """Raise ``NotImplementedError`` if a ragged root input is omitted from ``inputs``."""
+    if name not in inputs:
+        msg = (
+            f"Ragged root input `{name}` must be provided in `inputs` "
+            "(defaults and bound values are not supported)."
+        )
+        raise NotImplementedError(msg)

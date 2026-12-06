@@ -22,7 +22,13 @@ from pipefunc.helpers import FileArray, FileValue
 
 from ._adaptive_scheduler_slurm_executor import is_slurm_executor
 from ._mapspec import MapSpec
-from ._ragged import RaggedArray, RaggedLayout, ragged_info
+from ._ragged import (
+    RaggedArray,
+    RaggedLayout,
+    layout_changed_error,
+    ragged_info,
+    require_ragged_root,
+)
 from ._result import DirectValue
 from ._shapes import (
     external_shape_from_mask,
@@ -150,7 +156,7 @@ class RunInfo(_RunInfoRaggedState):
                 run_info._resolve_unresolved(None)
             if run_folder is not None:
                 object.__setattr__(run_info, "run_folder", run_folder)
-                if run_info._has_unresolved_ragged_parent(old_layouts):
+                if run_info._has_unresolved_ragged_parent():
                     object.__setattr__(run_info, "_defer_init_dump", True)
                 else:
                     run_info.__post_init__()
@@ -326,11 +332,11 @@ class RunInfo(_RunInfoRaggedState):
         self.ragged_layouts[name] = layout
         self._resolve_unresolved(store, force_dump=not existed)
 
-    def _has_unresolved_ragged_parent(self, layouts: dict[str, RaggedLayout]) -> bool:
+    def _has_unresolved_ragged_parent(self) -> bool:
         return any(
             not shape_is_resolved(self.resolved_shapes[name])
             for name, rinfo in self.ragged.items()
-            if rinfo.rows and rinfo.source in layouts
+            if rinfo.rows and rinfo.source in self.ragged_layouts
         )
 
     def _resolve_unresolved(
@@ -371,7 +377,7 @@ class RunInfo(_RunInfoRaggedState):
             if store is not None and not isinstance(name, tuple):
                 _update_shape_in_store(new_shape, mask, store, name)
         if self._defer_init_dump:
-            if not self._has_unresolved_ragged_parent(self.ragged_layouts):
+            if not self._has_unresolved_ragged_parent():
                 object.__setattr__(self, "_defer_init_dump", False)
                 self.__post_init__()
         elif has_updated:
@@ -593,7 +599,7 @@ def _compare_to_previous_run_info(
     internal_shapes: UserShapeDict | None = None,
     resume_validation: Literal["auto", "strict", "skip"] = "auto",
     error_handling: Literal["raise", "continue"] = "raise",
-    ragged_layouts: dict[str, RaggedLayout] | None = None,
+    ragged_layouts: dict[str, RaggedLayout] = _EMPTY_LAYOUTS,
 ) -> dict[str, RaggedLayout]:  # pragma: no cover
     if not RunInfo.path(run_folder).is_file():
         return {}
@@ -623,22 +629,22 @@ def _compare_to_previous_run_info(
     if shapes != old.shapes:
         msg = "Shapes do not match previous run, cannot use `resume=True`."
         raise ValueError(msg)
-    if ragged_layouts:
-        for name, layout in ragged_layouts.items():
-            if old.ragged_layouts.get(name) != layout:
-                msg = f"Ragged layout for `{name}` does not match previous run, cannot use `resume=True`."
-                raise ValueError(msg)
+    for name, layout in ragged_layouts.items():
+        if old.ragged_layouts.get(name) != layout:
+            msg = (
+                f"Ragged layout for `{name}` does not match previous run, cannot use `resume=True`."
+            )
+            raise ValueError(msg)
 
-    # Skip input/default validation if requested
-    if resume_validation == "skip":
-        return old.ragged_layouts
-
-    # Validate inputs
-    if not _validate_dict_equality("inputs", inputs, old.inputs, resume_validation, verbose=True):
-        return old.ragged_layouts
-
-    # Validate defaults
-    _validate_dict_equality("defaults", pipeline.defaults, old.defaults, resume_validation)
+    # Validate inputs and defaults unless skipped
+    if resume_validation != "skip" and _validate_dict_equality(
+        "inputs",
+        inputs,
+        old.inputs,
+        resume_validation,
+        verbose=True,
+    ):
+        _validate_dict_equality("defaults", pipeline.defaults, old.defaults, resume_validation)
     return old.ragged_layouts
 
 
@@ -657,11 +663,7 @@ def _check_ragged_parent_shape(
     if len(ext) != len(prev.parent_shape) or any(
         d not in ("?", p) for d, p in zip(ext, prev.parent_shape)
     ):
-        msg = (
-            f"The ragged layout of `{rinfo.source}` changed since the previous run; "
-            "use `resume=False`."
-        )
-        raise ValueError(msg)
+        raise layout_changed_error(rinfo.source)
 
 
 def _raise_non_starred_ragged(name: str) -> NoReturn:
@@ -695,12 +697,7 @@ def _normalize_ragged_inputs(
     for name, item in info.items():
         if name in pipeline.all_output_names:
             continue
-        if name not in normalized:
-            msg = (
-                f"Ragged root input `{name}` must be provided in `inputs` "
-                "(defaults and bound values are not supported)."
-            )
-            raise NotImplementedError(msg)
+        require_ragged_root(name, normalized)
         arr = RaggedArray.from_nested(normalized[name], parent_ndim=item.n_parents)
         normalized[name] = arr
         layouts[name] = arr.layout

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -17,6 +18,8 @@ from pipefunc.map._ragged import RaggedLayout
 from pipefunc.map._run_info import RunInfo
 
 if TYPE_CHECKING:
+    from concurrent.futures import Executor
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
 
@@ -71,6 +74,21 @@ def _double_cell(c: int) -> int:
     return c * 2
 
 
+@pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
+def _gen_dyn(n: int) -> list[int]:
+    return [i + 1 for i in range(n)]
+
+
+@pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
+def _split_range(x: int) -> list[int]:
+    return list(range(x))
+
+
+@pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
+def _inc10(c: int) -> int:
+    return c + 10
+
+
 # ===========================================================================
 # 1. error_handling="continue" tests
 # ===========================================================================
@@ -116,7 +134,7 @@ def test_continue_failed_parent_and_failed_element_propagation(
     assert isinstance(res["s_prod"].output[1], PropagatedErrorSnapshot)
     assert res["s_prod"].output[2] == 93
 
-    # Whole-array consumers are skipped with PropagatedErrorSnapshot (Gap G2)
+    # Whole-array consumers are skipped with PropagatedErrorSnapshot
     assert isinstance(res["whole_emb"].output, PropagatedErrorSnapshot)
     assert isinstance(res["whole_chunks"].output, PropagatedErrorSnapshot)
 
@@ -371,7 +389,7 @@ def test_load_outputs_incomplete_run_raises_value_error(tmp_path: Path) -> None:
         load_outputs("chunks", run_folder=rf)
     chunk_file.write_bytes(chunk_backup)
 
-    # 3. Missing layout file -> ValueError ("layout missing") for both producer and consumer
+    # 3. Missing layout file -> ValueError ("incomplete run") for both producer and consumer
     (rf / "ragged_layouts" / "chunks.npz").unlink()
     with pytest.raises(ValueError, match="incomplete run"):
         load_outputs("chunks", run_folder=rf)
@@ -444,39 +462,23 @@ def test_refused_producer_resume_does_not_mutate_storage(
     for f in (rf / "outputs" / "c").glob("*pickle"):
         f.unlink()
 
-    def _run_resume() -> None:
-        if mode == "thread":
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                p.map(
-                    {"x": [2, 0]},
-                    run_folder=rf,
-                    executor=ex,
-                    storage="file_array",
-                    resume=True,
-                    resume_validation="skip",
-                )
-        elif mode == "process":
-            with ProcessPoolExecutor(max_workers=2) as ex:
-                p.map(
-                    {"x": [2, 0]},
-                    run_folder=rf,
-                    executor=ex,
-                    storage="file_array",
-                    resume=True,
-                    resume_validation="skip",
-                )
-        else:
-            p.map(
-                {"x": [2, 0]},
-                run_folder=rf,
-                parallel=False,
-                storage=storage,
-                resume=True,
-                resume_validation="skip",
-            )
-
-    with pytest.raises(ValueError, match="use `resume=False`"):
-        _run_resume()
+    cm: AbstractContextManager[Executor | None] = (
+        ThreadPoolExecutor(max_workers=2)
+        if mode == "thread"
+        else ProcessPoolExecutor(max_workers=2)
+        if mode == "process"
+        else contextlib.nullcontext()
+    )
+    with pytest.raises(ValueError, match="use `resume=False`"), cm as ex:
+        p.map(
+            {"x": [2, 0]},
+            run_folder=rf,
+            parallel=ex is not None,
+            executor=ex,
+            storage=storage,
+            resume=True,
+            resume_validation="skip",
+        )
 
     # Incompatible rows [20, 21] and [] must NEVER be written to storage
     assert list((rf / "outputs" / "c").glob("*pickle")) == []
@@ -534,19 +536,7 @@ def test_refused_resume_dynamic_parent_preserves_run_info_and_outputs(
     tmp_path: Path,
     new_n: int,
 ) -> None:
-    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
-    def _gen(n: int) -> list[int]:
-        return [i + 1 for i in range(n)]
-
-    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
-    def _split(x: int) -> list[int]:
-        return list(range(x))
-
-    @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
-    def _inc(c: int) -> int:
-        return c + 10
-
-    p = Pipeline([_gen, _split, _inc])
+    p = Pipeline([_gen_dyn, _split_range, _inc10])
     rf = tmp_path / f"dyn_preserve_{new_n}"
     p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
 
@@ -616,19 +606,11 @@ def test_refused_resume_ragged_parent_rank_mismatch(tmp_path: Path) -> None:
 
 
 def test_valid_resume_dynamic_parent_cached_and_skip_new_input(tmp_path: Path) -> None:
-    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
-    def _gen(n: int) -> list[int]:
-        return [i + 1 for i in range(n)]
-
-    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
-    def _split(x: int) -> list[int]:
-        return list(range(x))
-
     @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
     def _inc(c: int, offset: int = 10) -> int:
         return c + offset
 
-    p = Pipeline([_gen, _split, _inc])
+    p = Pipeline([_gen_dyn, _split_range, _inc])
     rf = tmp_path / "dyn_valid"
     p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
     assert not (rf / "inputs" / "offset.cloudpickle").exists()
@@ -739,19 +721,7 @@ def test_unstarted_map_async_resume_preserves_readable_outputs(
 
 
 def test_unstarted_map_async_resume_dynamic_parent_preserves_disk(tmp_path: Path) -> None:
-    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
-    def _gen(n: int) -> list[int]:
-        return [i + 1 for i in range(n)]
-
-    @pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
-    def _split(x: int) -> list[int]:
-        return list(range(x))
-
-    @pipefunc(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
-    def _inc(c: int) -> int:
-        return c + 10
-
-    p = Pipeline([_gen, _split, _inc])
+    p = Pipeline([_gen_dyn, _split_range, _inc10])
     rf = tmp_path / "unstarted_dyn"
     p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
     before_json = (rf / "run_info.json").read_bytes()

@@ -10,7 +10,7 @@ from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
 from ._mapspec import validate_consistent_axes
 from ._progress import init_tracker
-from ._ragged import RaggedArray, RaggedInfo, ragged_info
+from ._ragged import RaggedArray, RaggedInfo, ragged_info, require_ragged_root
 from ._result import ResultDict
 from ._run_info import RunInfo
 from ._run_ragged import reject_ragged
@@ -222,17 +222,12 @@ def _normalize_dropped_ragged_inputs(
     inputs: dict[str, Any],
     orig_ragged: dict[str, RaggedInfo],
 ) -> dict[str, Any]:
-    sub_ragged = ragged_info(pipeline.mapspecs()) if pipeline._has_ragged_mapspecs else {}
+    sub_ragged = ragged_info(pipeline.mapspecs())
     root_args = set(pipeline.topological_generations.root_args)
     if not (dropped := {k for k in orig_ragged if k not in sub_ragged and k in root_args}):
         return inputs
     for k in dropped:
-        if k not in inputs:
-            msg = (
-                f"Ragged root input `{k}` must be provided in `inputs` "
-                "(defaults and bound values are not supported)."
-            )
-            raise NotImplementedError(msg)
+        require_ragged_root(k, inputs)
     return {
         k: RaggedArray.from_nested(v, orig_ragged[k].n_parents) if k in dropped else v
         for k, v in inputs.items()

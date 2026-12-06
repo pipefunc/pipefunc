@@ -10,7 +10,14 @@ import numpy as np
 
 from pipefunc._utils import at_least_tuple
 
-from ._ragged import _ERROR_TYPES, RaggedArray, RaggedLayout, as_row, validate_parent_dims
+from ._ragged import (
+    _ERROR_TYPES,
+    RaggedArray,
+    RaggedLayout,
+    as_row,
+    layout_changed_error,
+    validate_parent_dims,
+)
 from ._shapes import external_shape_from_mask
 
 if TYPE_CHECKING:
@@ -40,13 +47,12 @@ class RaggedView:
         return {**self.__dict__, "_last": None}
 
     def _row(self, p: int) -> Any:
-        last = self._last
-        if last is None or last[0] != p:
-            idx = tuple(int(i) for i in np.unravel_index(p, self.layout.parent_shape))
-            row = self.source[idx]
-            self._last = (p, row)
-            return row
-        return last[1]
+        if self._last is not None and self._last[0] == p:
+            return self._last[1]
+        idx = tuple(int(i) for i in np.unravel_index(p, self.layout.parent_shape))
+        row = self.source[idx]
+        self._last = (p, row)
+        return row
 
     def __getitem__(self, key: Any) -> Any:
         key = key if isinstance(key, tuple) else (key,)
@@ -99,32 +105,25 @@ def wrap_inputs(func: PipeFunc, kwargs: dict[str, Any], run_info: RunInfo) -> No
     info = run_info.ragged
     spec = func.mapspec
     by_name = {x.name: x for x in spec.inputs} if spec is not None else {}
-    group = spec.ragged_group if spec is not None else None
-    consumer = group is not None and spec is not None and not spec.is_ragged_producer
+    group = None if spec is None or spec.is_ragged_producer else spec.ragged_group
     layout: RaggedLayout | None = None
-    if consumer:
-        assert spec is not None
-        sources = {info[x.name].source for x in spec.inputs if x.ragged_axis is not None}
+    if group is not None:
+        sources = {info[x.name].source for x in by_name.values() if x.ragged_axis is not None}
         layouts = [run_info.ragged_layouts[s] for s in sources]
         layout = layouts[0]
         if any(lay != layout for lay in layouts[1:]):
             msg = f"Ragged inputs of `{func.output_name}` do not share the same layout."
             raise ValueError(msg)
-    for p, value in list(kwargs.items()):
+    for p, value in kwargs.items():
         if p in func._bound:
             continue
-        if p in info:
-            lay = run_info.ragged_layouts[info[p].source]
+        if (rinfo := info.get(p)) is not None:
+            lay = run_info.ragged_layouts[rinfo.source]
             source = value.values if isinstance(value, RaggedArray) else value
-            flat = consumer and p in by_name and by_name[p].ragged_axis is not None
-            view = RaggedView(source, lay, rows=info[p].rows, flat=flat)
+            flat = p in by_name and by_name[p].ragged_axis is not None
+            view = RaggedView(source, lay, rows=rinfo.rows, flat=flat)
             kwargs[p] = view if p in by_name else view.materialize()
-        elif (
-            consumer
-            and p in by_name
-            and group is not None
-            and set(group[:-1]) & set(by_name[p].axes)
-        ):
+        elif group is not None and p in by_name and set(group[:-1]) & set(by_name[p].axes):
             assert layout is not None
             validate_parent_dims(
                 by_name[p],
@@ -160,8 +159,7 @@ def rows_postprocess(
             raise ValueError(msg)
         length = next(iter(lengths))
     if expected_lengths is not None and length != int(expected_lengths[index]):
-        msg = f"The ragged layout of `{source}` changed since the previous run; use `resume=False`."
-        raise ValueError(msg)
+        raise layout_changed_error(source)
     return tuple(out)
 
 

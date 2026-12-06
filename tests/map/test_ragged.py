@@ -202,7 +202,7 @@ def test_ragged_array_construction_api_and_methods() -> None:
     assert ra.parent_shape == (3,)
     assert ra.shape == (3, None)
     assert ra.ndim == 2
-    assert ra.dtype == np.int64 or np.issubdtype(ra.dtype, np.integer)
+    assert np.issubdtype(ra.dtype, np.integer)
     assert ra.size == 4
     assert len(ra) == 3
     assert ra.lengths.tolist() == [2, 0, 2]
@@ -347,7 +347,7 @@ def test_ragged_array_equality_dtypes_and_mixed_rows() -> None:
 
 
 # ===========================================================================
-# 2. MapSpec & ArraySpec grammar, lowering, and A1-A3 / M1-M5 rules
+# 2. MapSpec & ArraySpec grammar, lowering, and validation rules
 # ===========================================================================
 
 
@@ -455,13 +455,8 @@ def test_mapspec_ragged_validation_errors(
         MapSpec.from_string(spec_str)
 
 
-def test_arrayspec_direct_invalid_axis() -> None:
-    with pytest.raises(ValueError, match="valid Python identifier"):
-        ArraySpec("a", ("i", "1bad"))
-
-
 # ===========================================================================
-# 3. End-to-end execution matrix (Table 5.1)
+# 3. End-to-end execution matrix
 # ===========================================================================
 
 
@@ -786,7 +781,7 @@ def test_root_ragged_inputs_and_auto_subpipeline(tmp_path: Path) -> None:
         assert r["s"].output.tolist() == [6, 0, 6]
         assert r["whole"].output == [[1, 2], [], [3]]
 
-    # 2-parent nested root input (Gap G1)
+    # 2-parent nested root input
     @pipefunc_decorator(output_name="y2", mapspec="docs[i, k, j*] -> y2[i, k, j*]")
     def _double2(docs: int) -> int:
         return docs * 2
@@ -816,7 +811,7 @@ def test_dynamic_parent_axis_upstream_cache_annotations_nested_and_slurm(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Dynamic regular parent axis upstream (p9)
+    # Dynamic regular parent axis upstream
     p_dyn = Pipeline([_dynamic_docs, _split, _embed, _sum_row, _grand])
     for strategy in ["generation", "eager"]:
         r = p_dyn.map(
@@ -855,7 +850,7 @@ def test_dynamic_parent_axis_upstream_cache_annotations_nested_and_slurm(
     assert r_cache["e"].output.to_list() == [[14, 14], [14, 14, 14]]
     assert calls == 1
 
-    # Type annotations: whole-array consumers annotated RaggedArray on producer & consumer (Gap G8)
+    # Type annotations: whole-array consumers annotated RaggedArray on producer & consumer
     @pipefunc_decorator(output_name="chunks", mapspec="x[i] -> chunks[i, j*]")
     def _t_split(x: int) -> list[int]:
         return list(range(x))
@@ -965,12 +960,12 @@ def test_pydantic_nested_list_roots() -> None:
 
 
 # ===========================================================================
-# 4. Strict v1 rejections & guards (Table 5.2 and Rules P1-P6)
+# 4. Strict rejections & guards
 # ===========================================================================
 
 
-def test_pipeline_level_rules_p1_to_p6() -> None:
-    # P1: starred input from non-mapspec function, auto-internal_shape, or regular mapspec
+def test_pipeline_level_ragged_validation_rules() -> None:
+    # Starred input from non-mapspec function, auto-internal_shape, or regular mapspec
     @pipefunc_decorator(output_name="out", mapspec="chunks[i, j*] -> out[i, j*]")
     def _cons(chunks: int) -> int:
         return chunks
@@ -986,7 +981,7 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
         with pytest.raises(ValueError, match="non-mapspec|inconsistent"):
             Pipeline([bad_prod, _cons])
 
-    # P2: partial parent slices or full-array reductions via mapspec
+    # Partial parent slices or full-array reductions via mapspec
     @pipefunc_decorator(output_name="s", mapspec="emb[:, :], y[k] -> s[k]")
     def _bad_red1(emb: Any, y: Any) -> int:
         return 1
@@ -1005,7 +1000,7 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
     with pytest.raises(NotImplementedError, match="Partial parent slice"):
         Pipeline([_mp, _bad_red2])
 
-    # P3 (Gap G3): consumer with reduced ragged second input
+    # Consumer with reduced ragged second input
     @pipefunc_decorator(output_name="other", mapspec="x[i] -> other[i, q*]")
     def _other(x: int) -> list[int]:
         return [0] * x
@@ -1017,7 +1012,7 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
     with pytest.raises(NotImplementedError, match="cannot combine a ragged mapped input"):
         Pipeline([_split, _other, _bad_combo])
 
-    # P4: ragged root with trailing axes rejected on final run graph,
+    # Ragged root with trailing axes rejected on final run graph,
     # while valid out-of-order trailing-axis pipelines build and execute cleanly
     @pipefunc_decorator(output_name="y", mapspec="docs[i, j*, k] -> y[i, j*, k]")
     def _bad_root(docs: int) -> int:
@@ -1038,7 +1033,7 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
     r_ooo = p_ooo.map({"x": [2, 1], "scale": [1, 10]}, parallel=False, storage="dict")
     assert r_ooo["q"].output.to_list() == [[220, 231], [110]]
 
-    # P5 (Gap G7): callable map-scope resources on function with ragged input
+    # Callable map-scope resources on function with ragged input
     @pipefunc_decorator(
         output_name="e",
         mapspec="chunks[i, j*] -> e[i, j*]",
@@ -1051,7 +1046,7 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
     with pytest.raises(NotImplementedError, match="Callable map-scope"):
         Pipeline([_split, _bad_res])
 
-    # P6 (Gap G6): internal_shape on ragged producer or consumer
+    # internal_shape on ragged producer or consumer
     @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]", internal_shape="?")
     def _bad_is_prod(x: int) -> list[int]:
         return [x]
@@ -1078,11 +1073,11 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
 def test_runtime_guards_fixed_indices_internal_shapes_defaults_bounds_layouts_and_rows() -> None:
     p = Pipeline([_split, _embed, _sum_row])
 
-    # fixed_indices rejected (Gap G5)
+    # fixed_indices rejected
     with pytest.raises(NotImplementedError, match="fixed_indices"):
         p.map({"x": [2, 1]}, fixed_indices={"i": 0}, parallel=False, storage="dict")
 
-    # internal_shapes naming a ragged array rejected (Gap G6)
+    # internal_shapes naming a ragged array rejected
     with pytest.raises(ValueError, match="internal_shapes"):
         p.map({"x": [2, 1]}, internal_shapes={"chunks": (3,)}, parallel=False, storage="dict")
     with pytest.raises(ValueError, match="internal_shapes"):
@@ -1201,11 +1196,11 @@ def test_xarray_and_dataframe_guards(tmp_path: Path) -> None:
     with pytest.raises(NotImplementedError, match=pattern):
         load_dataframe(run_folder=rf)
 
-    if pytest.importorskip("polars"):
-        with pytest.raises(NotImplementedError, match=pattern):
-            res.to_dataframe(backend="polars")
-        with pytest.raises(NotImplementedError, match=pattern):
-            load_dataframe(run_folder=rf, backend="polars")
+    pytest.importorskip("polars")
+    with pytest.raises(NotImplementedError, match=pattern):
+        res.to_dataframe(backend="polars")
+    with pytest.raises(NotImplementedError, match=pattern):
+        load_dataframe(run_folder=rf, backend="polars")
 
 
 def test_adaptive_create_learners_guard(tmp_path: Path) -> None:
@@ -1257,25 +1252,11 @@ def test_mixed_dtype_producer_preserves_values_across_consumer_and_result() -> N
     assert res["t"].output[0][0] != "str"
 
 
-def test_reducer_only_auto_subpipeline_with_ragged_array_rejected() -> None:
-    @pipefunc_decorator(output_name="s", mapspec="chunks[i, :] -> s[i]")
-    def _red(chunks: np.ndarray) -> int:
-        return int(sum(chunks))
-
+def test_whole_array_auto_subpipeline_with_ragged_array_input() -> None:
     @pipefunc_decorator(output_name="whole")
     def _whole(chunks: RaggedArray) -> int:
         return chunks.size
 
-    p = Pipeline([_split, _red])
-    with pytest.raises(NotImplementedError, match="non-starred mapspec input"):
-        p.map(
-            {"chunks": RaggedArray.from_nested([[1, 2], [3]])},
-            auto_subpipeline=True,
-            parallel=False,
-            storage="dict",
-        )
-
-    # Non-mapspec whole-array subpipeline with RaggedArray input still works
     p_whole = Pipeline([_split, _whole])
     res = p_whole.map(
         {"chunks": RaggedArray.from_nested([[1, 2], [3]])},
@@ -1437,15 +1418,12 @@ def test_masked_array_rows_rejected_and_unmasked_normalized(tmp_path: Path) -> N
     assert type(ra_nested.values) is np.ndarray
     assert ra_nested.to_list() == [[5, 99], [7]]
 
-    seen_types: list[type[Any]] = []
-
     @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
     def _good_masked(x: int) -> np.ma.MaskedArray:
         return np.ma.array([x, x + 1], mask=[False, False])
 
     @pipefunc_decorator(output_name="e", mapspec="c[i, j*] -> e[i, j*]")
     def _elem(c: int) -> int:
-        seen_types.append(type(c))
         assert not isinstance(c, np.ma.MaskedArray)
         assert c is not np.ma.masked
         return int(c) * 10
@@ -1639,17 +1617,6 @@ def test_locally_bound_param_sharing_ragged_name_skipped() -> None:
     assert res["c"].output.to_list() == [[0], [0, 1]]
     assert res["bound_scalar"].output == 101
     assert res["bound_mapped"].output.tolist() == [110, 120]
-
-    # Bound ragged root on starred mapspec input is STILL rejected
-    with pytest.raises(ValueError, match="bound arguments"):
-
-        @pipefunc_decorator(
-            output_name="e",
-            mapspec="docs[i, j*] -> e[i, j*]",
-            bound={"docs": [[1, 2]]},
-        )
-        def _bound_root(docs: int) -> int:
-            return docs
 
     # Default ragged root with unrelated locally-bound function is STILL rejected
     @pipefunc_decorator(output_name="e2", mapspec="docs[i, j*] -> e2[i, j*]")

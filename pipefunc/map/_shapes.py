@@ -20,29 +20,25 @@ class Shapes(NamedTuple):
     masks: dict[OUTPUT_TYPE, tuple[bool, ...]]
 
 
+def _ragged_or_array_shape(value: Any, name: str) -> tuple[int, ...]:
+    return (value.layout.total,) if isinstance(value, RaggedArray) else array_shape(value, name)
+
+
 def _input_shapes_and_masks(
     pipeline: Pipeline,
     inputs: dict[str, Any],
     *,
-    has_ragged: bool = False,
+    has_ragged: bool,
 ) -> Shapes:
     input_parameters = set(pipeline.topological_generations.root_args)
     inputs_with_defaults = pipeline.defaults | inputs
+    shape_of = _ragged_or_array_shape if has_ragged else array_shape
     # The type of the shapes is `int | Literal["?"]` but we only use ints in this function
-    if has_ragged:
-        shapes: dict[OUTPUT_TYPE, ShapeTuple] = {
-            p: (inputs_with_defaults[p].layout.total,)
-            if isinstance(inputs_with_defaults[p], RaggedArray)
-            else array_shape(inputs_with_defaults[p], p)
-            for p in input_parameters
-            if p in pipeline.mapspec_names
-        }
-    else:
-        shapes = {
-            p: array_shape(inputs_with_defaults[p], p)
-            for p in input_parameters
-            if p in pipeline.mapspec_names
-        }
+    shapes: dict[OUTPUT_TYPE, ShapeTuple] = {
+        p: shape_of(inputs_with_defaults[p], p)
+        for p in input_parameters
+        if p in pipeline.mapspec_names
+    }
     masks = {name: len(shape) * (True,) for name, shape in shapes.items()}
     return Shapes(shapes, masks)
 
@@ -62,10 +58,8 @@ def shape_and_mask_from_mapspec(
     output_shapes = {p: internal_shapes[p] for p in mapspec.output_names if p in internal_shapes}
     if ragged is not None:
         input_shapes.update(view_shapes(mapspec, shapes, *ragged))
-        output_shape, mask = mapspec.lowered.shape(input_shapes, output_shapes)  # type: ignore[arg-type]
-    else:
-        output_shape, mask = mapspec.shape(input_shapes, output_shapes)  # type: ignore[arg-type]
-    return output_shape, mask
+        mapspec = mapspec.lowered
+    return mapspec.shape(input_shapes, output_shapes)  # type: ignore[arg-type]
 
 
 def map_shapes(
@@ -87,7 +81,7 @@ def map_shapes(
 
     ragged: tuple[dict[str, RaggedInfo], dict[str, RaggedLayout]] | None = None
     if has_ragged:
-        info = ragged_info([f.mapspec for f in mapspec_funcs if f.mapspec is not None])
+        info = ragged_info(pipeline.mapspecs())
         layouts = {
             n: inputs[n].layout for n in info if n in inputs and isinstance(inputs[n], RaggedArray)
         }

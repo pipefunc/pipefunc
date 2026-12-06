@@ -22,7 +22,7 @@ as splitting documents into variable numbers of chunks or detecting a variable
 number of objects per image are naturally **ragged**: each parent item produces
 a different number of elements.
 
-`pipefunc` v1 supports ragged arrays via the **`*` suffix** on a `mapspec` axis
+`pipefunc` supports ragged arrays via the **`*` suffix** on a `mapspec` axis
 (e.g. `chunks[i, j*]`) and the {class}`~pipefunc.RaggedArray` container.
 Everything left of `j*` is treated as a regular **parent axis**. Internally,
 ragged data uses a flat CSR representation (`values` + `int64` `offsets`) so
@@ -100,9 +100,9 @@ Layouts are persisted under `<run_folder>/ragged_layouts/<name>.npz`. With
 its `ErrorSnapshot`, allowing sentinel propagation into downstream consumers,
 reducers, and whole-array functions.
 
-## Supported Scope and v1 Limitations
+## Supported Scope and Limitations
 
-| Capability | Status in v1 |
+| Capability | Status |
 |---|---|
 | Single/multi-parent producers, empty rows, zero parents, equal-length multi-output, mixed `c[i, j*], n[i]` | Supported |
 | Elementwise consumers, equal-layout ragged zip, parent joins, trailing broadcasts, trailing reductions `o[i, j*, :] -> q[i, j*]` | Supported |
@@ -113,10 +113,10 @@ reducers, and whole-array functions.
 | Leading broadcast axes (`s[k], a[i, j*] -> o[k, i, j*]`) or internal axes after `*` | `NotImplementedError` |
 | Partial parent slices (`a[:, j*]`, `emb[:, :]`, `mp[i, :, :]`) or reduced ragged input in a ragged consumer | `NotImplementedError` |
 | Nested ragged axes (`a[i, j*, k*]`) or multiple ragged groups in one `mapspec` | `NotImplementedError` |
-| Zero-parent ragged (`c[j*]`), repeated axes on starred arrays (`d[i, j*, i]`), plain `j` mixed with `j*`, or non-mapspec ragged source | `ValueError` |
+| Zero-parent ragged (`c[j*]`), repeated axes on starred arrays (`d[i, j*, i]`), plain `j` mixed with `j*`, or non-mapspec ragged source or non-ragged mapspec output | `ValueError` |
 | Ragged roots with trailing axes, from defaults / bound values, or reducer-only `auto_subpipeline` with `RaggedArray` | `NotImplementedError` |
 | Mismatched layouts in one consumer, mismatched multi-output lengths, non-sequence producer rows | `ValueError` / `TypeError` |
 | `to_xarray`, `to_dataframe`, `load_xarray`, `load_xarray_dataset`, `load_dataframe`, `adaptive.create_learners` | `NotImplementedError` |
 | `Pipeline.add_mapspec_axis` or callable map-scope `resources` on ragged pipelines | `NotImplementedError` |
 | `resume=True` when a producer layout changes, or `load_outputs` / `load_all_outputs` on incomplete ragged outputs | `ValueError` |
-| `RaggedArray` slicing, Pydantic `RaggedArray` JSON payloads, `to_awkward` | Not provided in v1 |
+| `RaggedArray` slicing, Pydantic `RaggedArray` JSON payloads, `to_awkward` | Not currently provided |

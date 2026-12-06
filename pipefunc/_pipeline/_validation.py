@@ -16,8 +16,6 @@ from pipefunc.typing import (
 )
 
 if TYPE_CHECKING:
-    from pipefunc.map._ragged import RaggedInfo
-
     from ._types import OUTPUT_TYPE
 
 
@@ -167,39 +165,32 @@ def _is_whole_ragged_consumer(f_out: PipeFunc, f_in: PipeFunc, parameter_name: s
     )
 
 
-def validate_ragged_mapspecs(functions: list[PipeFunc]) -> None:
-    """Validate pipeline-level rules (P1-P6) for ragged arrays."""
+def validate_ragged_mapspecs(
+    functions: list[PipeFunc],
+    output_to_func: dict[OUTPUT_TYPE, PipeFunc],
+) -> None:
+    """Validate pipeline-level constraints on ragged sources, slices, resources, and internal shapes."""
     from pipefunc.map._ragged import ragged_info
 
     info = ragged_info([f.mapspec for f in functions if f.mapspec is not None])
-    output_to_func = {name: f for f in functions for name in at_least_tuple(f.output_name)}
     for f in functions:
-        if f.mapspec is not None:
-            _validate_ragged_func(f, info, output_to_func)
-
-
-def _validate_ragged_func(
-    f: PipeFunc,
-    info: dict[str, RaggedInfo],
-    output_to_func: dict[OUTPUT_TYPE, PipeFunc],
-) -> None:
-    assert f.mapspec is not None
-    if (
-        f.resources_scope == "map"
-        and callable(f.resources)
-        and any(p in info and p not in f._bound for p in f.parameters)
-    ):
-        msg = (
-            f"Callable map-scope `resources` is not supported on `{f.__name__}` with ragged inputs."
-        )
-        raise NotImplementedError(msg)
-    if f.internal_shape is not None and any(o.ragged_axis is not None for o in f.mapspec.outputs):
-        msg = f"`internal_shape` is not supported on ragged function `{f.__name__}`."
-        raise ValueError(msg)
-    has_starred = any(s.ragged_axis is not None for s in f.mapspec.inputs)
-    for spec in f.mapspec.inputs:
-        if spec.ragged_axis is not None:
-            if (src := output_to_func.get(spec.name)) is not None:
+        if (mapspec := f.mapspec) is None:
+            continue
+        if (
+            f.resources_scope == "map"
+            and callable(f.resources)
+            and any(p in info and p not in f._bound for p in f.parameters)
+        ):
+            msg = f"Callable map-scope `resources` is not supported on `{f.__name__}` with ragged inputs."
+            raise NotImplementedError(msg)
+        if f.internal_shape is not None and any(o.ragged_axis is not None for o in mapspec.outputs):
+            msg = f"`internal_shape` is not supported on ragged function `{f.__name__}`."
+            raise ValueError(msg)
+        has_starred = any(s.ragged_axis is not None for s in mapspec.inputs)
+        for spec in mapspec.inputs:
+            if spec.ragged_axis is not None:
+                if (src := output_to_func.get(spec.name)) is None:
+                    continue
                 if src.mapspec is None:
                     msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{src.__name__}`."
                     raise ValueError(msg)
@@ -210,12 +201,10 @@ def _validate_ragged_func(
                         f"`{src_out}` of `{src.__name__}`."
                     )
                     raise ValueError(msg)
-        elif spec.name in info:
-            if has_starred:
-                msg = f"`{f.__name__}` cannot combine a ragged mapped input with reduced `{spec}`."
-                raise NotImplementedError(msg)
-            if any(a is None for a in spec.axes[: info[spec.name].n_parents]):
-                msg = (
-                    f"Partial parent slice `{spec}` on ragged array `{spec.name}` is not supported."
-                )
-                raise NotImplementedError(msg)
+            elif (rinfo := info.get(spec.name)) is not None:
+                if has_starred:
+                    msg = f"`{f.__name__}` cannot combine a ragged mapped input with reduced `{spec}`."
+                    raise NotImplementedError(msg)
+                if any(a is None for a in spec.axes[: rinfo.n_parents]):
+                    msg = f"Partial parent slice `{spec}` on ragged array `{spec.name}` is not supported."
+                    raise NotImplementedError(msg)

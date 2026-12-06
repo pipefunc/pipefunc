@@ -1328,7 +1328,7 @@ class _MapSpecArgs:
     result_arrays: list[np.ndarray] | None
     mask: tuple[bool, ...]
     arrays: list[StorageBase]
-    lengths: npt.NDArray[np.int64] | None = None
+    lengths: npt.NDArray[np.int64] | None
 
 
 def _prepare_submit_map_spec(
@@ -2008,7 +2008,7 @@ def _output_from_mapspec_task(
     result = (
         None if args.result_arrays is None else tuple(x.reshape(shape) for x in args.result_arrays)
     )
-    if run_info.ragged and func.mapspec.lowered is not func.mapspec:  # type: ignore[union-attr]
+    if run_info.ragged and func.mapspec.ragged_group is not None:  # type: ignore[union-attr]
         return finish_ragged(func, run_info, store, lengths, args.mask, shape, result)
     return result
 

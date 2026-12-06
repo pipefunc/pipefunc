@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from pipefunc import Pipeline
-    from pipefunc.map._mapspec import ArraySpec, MapSpec
+    from pipefunc.map._mapspec import ArraySpec
 
 has_griffe = importlib.util.find_spec("griffe") is not None
 
@@ -43,8 +43,13 @@ def pipeline_to_pydantic(pipeline: Pipeline, model_name: str = "InputModel") -> 
     defaults = pipeline.defaults
     parameter_annotations = {}
     root_args = pipeline.root_args()
-    mapspecs = pipeline.mapspecs()
-    ragged_roots = {s.name for m in mapspecs for s in m.inputs if s.ragged_axis is not None}
+    first_specs: dict[str, ArraySpec] = {}
+    ragged_roots: set[str] = set()
+    for m in pipeline.mapspecs():
+        for s in m.inputs:
+            first_specs.setdefault(s.name, s)
+            if s.ragged_axis is not None:
+                ragged_roots.add(s.name)
     field_definitions = {}
     for p in root_args:
         for f in pipeline.functions:
@@ -65,9 +70,8 @@ def pipeline_to_pydantic(pipeline: Pipeline, model_name: str = "InputModel") -> 
     for p in root_args:
         type_annotation = parameter_annotations.get(p, Any)
         type_annotation = _maybe_ndarray_type_annotation_from_mapspec(
-            p,
+            first_specs.get(p),
             type_annotation,
-            mapspecs,
             is_ragged=p in ragged_roots,
         )
         description = None if doc is None else "\n".join(doc.parameters.get(p, []))
@@ -97,13 +101,11 @@ def maybe_pydantic_model_to_dict(x: dict[str, Any] | BaseModel) -> dict[str, Any
 
 
 def _maybe_ndarray_type_annotation_from_mapspec(
-    parameter_name: str,
+    array_spec: ArraySpec | None,
     type_annotation: Any,
-    mapspecs: list[MapSpec],
     *,
-    is_ragged: bool = False,
+    is_ragged: bool,
 ) -> Any:
-    array_spec = _select_array_spec(parameter_name, mapspecs)
     if array_spec is None:
         return type_annotation
     ndim = len(array_spec.axes)
@@ -145,14 +147,6 @@ def _nd_array_with_ndim(ndim: int) -> Callable[[Any], np.ndarray]:
         return arr
 
     return _as_ndarray
-
-
-def _select_array_spec(parameter_name: str, mapspecs: list[MapSpec]) -> ArraySpec | None:
-    for m in mapspecs:
-        for spec in m.inputs:
-            if spec.name == parameter_name:
-                return spec
-    return None
 
 
 def model_dump(model_instance: BaseModel) -> dict[str, Any]:
