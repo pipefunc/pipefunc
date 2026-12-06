@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
+import stat
 import tempfile
+import time
 import warnings
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -30,6 +34,7 @@ from ._storage_array._base import StorageBase, get_storage_class
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
+    from io import TextIOWrapper
 
     from pipefunc import Pipeline
     from pipefunc._pipeline._types import OUTPUT_TYPE
@@ -183,7 +188,8 @@ class RunInfo:
         if self.run_folder is None:
             return
         path = self.path(self.run_folder)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        directory = path.parent
+        directory.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
         del data["inputs"]  # Cannot serialize inputs
         del data["defaults"]  # or defaults
@@ -200,8 +206,25 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
-        with path.open("w") as f:
-            json.dump(data, f, indent=4)
+        existing_mode = None
+        with suppress(FileNotFoundError):
+            existing_mode = stat.S_IMODE(path.stat().st_mode)
+        tmp_path = directory / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        tmp_file: TextIOWrapper | int
+        if existing_mode is None:
+            tmp_file = tmp_path.open("x")
+        else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            tmp_file = os.open(tmp_path, flags, existing_mode)
+        try:
+            with os.fdopen(tmp_file, "w") if isinstance(tmp_file, int) else tmp_file as f:
+                if existing_mode is not None:
+                    tmp_path.chmod(existing_mode)  # Restore bits masked by the umask.
+                json.dump(data, f, indent=4)
+            tmp_path.replace(path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls: type[RunInfo], run_folder: str | Path) -> RunInfo:

@@ -1902,6 +1902,7 @@ def _update_status_if_needed(
 ) -> None:
     if status is not None and status.n_total is None:
         status.n_total = len(missing) + len(existing)
+        status._notify_updated()
 
 
 def _executor_for_func(
@@ -1954,6 +1955,7 @@ def _output_from_mapspec_task(
     func: PipeFunc,
     store: dict[str, StoreType],
     args: _MapSpecArgs,
+    indices: Iterable[int],
     outputs_list: list[list[Any]],
     run_info: RunInfo,
     return_results: bool,
@@ -1964,7 +1966,7 @@ def _output_from_mapspec_task(
     )
 
     first = True
-    for index, outputs in zip(args.missing, outputs_list):
+    for index, outputs in zip(indices, outputs_list):
         if first:
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
@@ -2098,6 +2100,7 @@ def _process_task(
             func,
             store,
             task.args,
+            itertools.chain.from_iterable(c.indices for c in task.chunk_tasks),
             chained_outputs_list,
             run_info,
             return_results,
@@ -2170,6 +2173,7 @@ async def _process_task_async(
             func,
             store,
             task.args,
+            itertools.chain.from_iterable(c.indices for c in task.chunk_tasks),
             chained_outputs_list,
             run_info,
             return_results,
