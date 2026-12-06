@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 import random
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -15,7 +15,7 @@ from pipefunc.map import load_dataframe, load_xarray_dataset
 from pipefunc.map._load import load_outputs
 from pipefunc.map._run_info import RunInfo
 from pipefunc.map._shapes import shape_is_resolved
-from pipefunc.map._storage_array._base import StorageBase
+from pipefunc.map._storage_array._base import StorageBase, get_storage_class
 from pipefunc.typing import Array  # noqa: TC001
 
 if TYPE_CHECKING:
@@ -655,3 +655,63 @@ def test_inhomogeneous_array(
     assert x[1] == ("foo",)
     assert y[0] == ("yo", ("lo",))
     assert y[1] == ("foo",)
+
+
+@pytest.fixture(params=["zarr_file_array", "zarr_memory", "zarr_shared_memory"])
+def zarr_storage(request: pytest.FixtureRequest) -> str:
+    pytest.importorskip("zarr")
+    return str(request.param)
+
+
+def test_zarr_dynamic_external_shape(tmp_path: Path, zarr_storage: str) -> None:
+    results = _pipeline("?").map({}, run_folder=tmp_path, parallel=False, storage=zarr_storage)
+    assert results["y"].output.tolist() == [0, 2, 4, 6]
+    assert load_outputs("y", run_folder=tmp_path).tolist() == [0, 2, 4, 6]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_zarr_dynamic_mapped_internal_shape(
+    tmp_path: Path,
+    zarr_storage: str,
+    parallel: bool,
+) -> None:
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i, j]", internal_shape="?")
+    def repeat(x: int) -> list[int]:
+        return [x, x + 1, x + 2]
+
+    @pipefunc(output_name="z", mapspec="y[i, j] -> z[i, j]")
+    def double(y: int) -> int:
+        return 2 * y
+
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        results = Pipeline([repeat, double]).map(
+            {"x": [1, 2]},
+            run_folder=tmp_path,
+            parallel=parallel,
+            executor=pool if parallel else None,
+            chunksizes=1,
+            storage=zarr_storage,
+        )
+    assert results["z"].output.tolist() == [[2, 4, 6], [4, 6, 8]]
+    assert load_outputs("y", run_folder=tmp_path).tolist() == [[1, 2, 3], [2, 3, 4]]
+
+
+def test_zarr_zero_length_internal_shape(tmp_path: Path, zarr_storage: str) -> None:
+    storage_class = get_storage_class(zarr_storage)
+    store = storage_class(tmp_path, shape=(2,), internal_shape=(0,), shape_mask=(True, False))
+    store.dump((0,), [])
+    assert store.to_array().shape == (2, 0)
+    assert store.mask_linear() == [False, True]
+
+
+def test_zarr_unresolved_shape_mask(tmp_path: Path, zarr_storage: str) -> None:
+    storage_class = get_storage_class(zarr_storage)
+    store = storage_class(tmp_path, shape=(2,), internal_shape=("?",), shape_mask=(True, False))
+    assert not store.has_index(0)
+    assert store.mask_linear() == [True, True]
+
+    store.internal_shape = (2,)
+    store.dump((0,), [1, 2])
+    assert store.has_index(0)
+    assert store.mask_linear() == [False, True]
+    assert store.get_from_index(0).tolist() == [1, 2]
