@@ -51,6 +51,7 @@ from ._mapspec import MapSpec, _shape_to_key
 from ._prepare import prepare_run
 from ._result import DirectValue, Result, ResultDict
 from ._run_info import _handle_cleanup_deprecation
+from ._run_ragged import finish_ragged, prepare_producer, row_length, wrap_inputs
 from ._shapes import external_shape_from_mask, internal_shape_from_mask, shape_is_resolved
 from ._storage_array._base import StorageBase, iterate_shape_indices, select_by_mask
 
@@ -728,6 +729,8 @@ def _func_kwargs(func: PipeFunc, run_info: RunInfo, store: dict[str, StoreType])
             # the checks in `run` and `_validate_complete_inputs`.
             msg = f"Parameter `{p}` not found in inputs, outputs, bound or defaults."
             raise ValueError(msg)
+    if run_info.ragged:
+        wrap_inputs(func, kwargs, run_info)
     return kwargs
 
 
@@ -760,7 +763,7 @@ def _select_kwargs(
 ) -> dict[str, Any]:
     assert func.mapspec is not None
     external_shape = external_shape_from_mask(shape, shape_mask)
-    input_keys = func.mapspec.input_keys(external_shape, index)  # type: ignore[arg-type]
+    input_keys = func.mapspec.lowered.input_keys(external_shape, index)  # type: ignore[arg-type]
     normalized_keys = {k: v[0] if len(v) == 1 else v for k, v in input_keys.items()}
     selected = {k: v[normalized_keys[k]] if k in normalized_keys else v for k, v in kwargs.items()}
     _load_data(selected)
@@ -1116,6 +1119,7 @@ def _run_iteration_and_process(
     map_error_info: dict[str, ErrorInfo] | None = None,
     return_results: bool = True,
     force_dump: bool = False,
+    postprocess: Callable[[tuple[Any, ...]], tuple[Any, ...]] | None = None,
 ) -> tuple[Any, ...]:
     if error_handling == "raise":
         # Hot-path for default raise mode: avoid continue-mode scaffolding.
@@ -1141,6 +1145,8 @@ def _run_iteration_and_process(
         ctx = ErrorContext(mode=error_handling, error_info=error_infos.element)
     output = _get_or_set_cache(func, selected_kwargs, cache, ctx, error_handling)
     outputs = _pick_output(func, output, error_handling)
+    if postprocess is not None:
+        outputs = postprocess(outputs)
     has_dumped = _update_array(
         func,
         arrays,
@@ -1188,7 +1194,7 @@ def _update_array(
         if force_dump or (array.dump_in_subprocess ^ in_post_process):
             if output_key is None:  # Only calculate the output key if needed
                 external_shape = external_shape_from_mask(shape, shape_mask)
-                output_key = func.mapspec.output_key(external_shape, index)  # type: ignore[arg-type]
+                output_key = func.mapspec.lowered.output_key(external_shape, index)  # type: ignore[arg-type]
             array.dump(output_key, _output)
             has_dumped = True
     return has_dumped
@@ -1320,6 +1326,7 @@ class _MapSpecArgs:
     result_arrays: list[np.ndarray] | None
     mask: tuple[bool, ...]
     arrays: list[StorageBase]
+    lengths: npt.NDArray[np.int64] | None = None
 
 
 def _prepare_submit_map_spec(
@@ -1342,6 +1349,11 @@ def _prepare_submit_map_spec(
         if _should_scan_map_error_info(func, run_info.error_handling)
         else None
     )
+    postprocess, lengths = (
+        prepare_producer(func.mapspec, shape, mask)
+        if func.mapspec.is_ragged_producer
+        else (None, None)
+    )
     process_index = functools.partial(
         _run_iteration_and_process,
         func=func,
@@ -1353,11 +1365,12 @@ def _prepare_submit_map_spec(
         error_handling=run_info.error_handling,
         map_error_info=map_error_info,
         return_results=return_results,
+        postprocess=postprocess,
     )
     fixed_mask = _mask_fixed_axes(fixed_indices, func.mapspec, shape, mask)
     existing, missing = _existing_and_missing_indices(arrays, fixed_mask)  # type: ignore[arg-type]
     _update_status_if_needed(status, existing, missing)
-    return _MapSpecArgs(process_index, existing, missing, result_arrays, mask, arrays)
+    return _MapSpecArgs(process_index, existing, missing, result_arrays, mask, arrays, lengths)
 
 
 def _mask_fixed_axes(
@@ -1959,7 +1972,7 @@ def _output_from_mapspec_task(
     outputs_list: list[list[Any]],
     run_info: RunInfo,
     return_results: bool,
-) -> tuple[np.ndarray, ...] | None:
+) -> tuple[Any, ...] | None:
     arrays: tuple[StorageBase, ...] = tuple(
         store[name]  # type: ignore[misc]
         for name in at_least_tuple(func.output_name)
@@ -1970,6 +1983,8 @@ def _output_from_mapspec_task(
         if first:
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
+        if args.lengths is not None:
+            args.lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
         _update_result_array(args.result_arrays, index, outputs, shape, args.mask, func)
         _update_array(func, arrays, shape, args.mask, index, outputs, in_post_process=True)
 
@@ -1979,6 +1994,8 @@ def _output_from_mapspec_task(
         if first:
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
+        if args.lengths is not None:
+            args.lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
         _update_result_array(args.result_arrays, index, outputs, shape, args.mask, func)
 
     if not args.missing and not args.existing:  # shape variable does not exist
@@ -1987,9 +2004,12 @@ def _output_from_mapspec_task(
     for name in at_least_tuple(func.output_name):
         run_info.resolve_downstream_shapes(name, store, shape=shape)
 
-    if args.result_arrays is None:
-        return None
-    return tuple(x.reshape(shape) for x in args.result_arrays)  # type: ignore[union-attr]
+    result = (
+        None if args.result_arrays is None else tuple(x.reshape(shape) for x in args.result_arrays)
+    )
+    if func.mapspec.lowered is not func.mapspec:  # type: ignore[union-attr]
+        return finish_ragged(func, run_info, store, args.lengths, args.mask, shape, result)
+    return result
 
 
 def _internal_shape(output: Any, storage: StorageBase) -> tuple[int, ...]:

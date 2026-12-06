@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+import numpy as np
+
 from pipefunc._utils import (
     at_least_tuple,
     load,
@@ -45,9 +47,30 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
     """
     run_info = RunInfo.load(run_folder)
     store = run_info.init_store()
-    outputs = [_load_from_store(output_name, store).value for output_name in output_names]
-    outputs = [maybe_load_data(o) for o in outputs]
+    outputs = []
+    for output_name in output_names:
+        raw = _load_from_store(output_name, store).value
+        if output_name in run_info.ragged:
+            outputs.append(_load_ragged_output(output_name, raw, run_info))
+        else:
+            outputs.append(maybe_load_data(raw))
     return outputs[0] if len(output_names) == 1 else outputs
+
+
+def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
+    from ._ragged import RaggedArray
+
+    info = run_info.ragged[name]
+    layout = run_info.ragged_layouts.get(info.source)
+    if layout is None:
+        msg = f"Cannot load ragged output `{name}` from an incomplete run (layout missing)."
+        raise ValueError(msg)
+    loaded = maybe_load_data(raw)
+    if np.ma.is_masked(loaded):
+        msg = f"Cannot load ragged output `{name}` from an incomplete run (missing cells)."
+        raise ValueError(msg)
+    data = np.ma.getdata(loaded)
+    return RaggedArray.from_rows(data) if info.rows else RaggedArray._from_layout(data, layout)
 
 
 def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
