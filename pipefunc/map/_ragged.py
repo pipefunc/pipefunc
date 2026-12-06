@@ -12,7 +12,7 @@ import numpy as np
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     import numpy.typing as npt
@@ -278,6 +278,31 @@ class RaggedArray:
         if not isinstance(other, RaggedArray):
             return NotImplemented
         return self.layout == other.layout and _values_equal(self.values, other.values)
+
+    def _pipefunc_is_equal(
+        self,
+        other: RaggedArray,
+        elem_is_equal: Callable[..., bool | None],
+        on_error: Literal["return_none", "raise"],
+    ) -> bool | None:
+        if (
+            self.layout != other.layout
+            or self.values.dtype != other.values.dtype
+            or self.values.shape != other.values.shape
+        ):
+            return False
+        if self.values.dtype != object:
+            return _values_equal(self.values, other.values)
+        had_none = False
+        for x, y in zip(self.values.flat, other.values.flat):
+            if isinstance(x, np.void) and isinstance(y, np.void) and x.dtype != y.dtype:
+                return False
+            eq = elem_is_equal(x, y, on_error=on_error)
+            if eq is False:
+                return False
+            if eq is None:
+                had_none = True
+        return None if had_none else True
 
     __hash__ = None  # type: ignore[assignment]
 

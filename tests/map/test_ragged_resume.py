@@ -6,12 +6,13 @@ import contextlib
 import shutil
 import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pytest
 
 from pipefunc import Pipeline, pipefunc
+from pipefunc._utils import is_equal
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 from pipefunc.map import RaggedArray, load_all_outputs, load_outputs
 from pipefunc.map._ragged import RaggedLayout
@@ -771,3 +772,164 @@ def test_resume_rejects_changed_structured_dtype_root_input(tmp_path: Path) -> N
             storage="file_array",
             resume=True,
         )
+
+
+class _BadEq:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        msg = "broken __eq__"
+        raise RuntimeError(msg)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("storage", ["file_array", "zarr_file_array"])
+def test_resume_rejects_ragged_root_type_and_dtype_changes(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    if storage == "zarr_file_array":
+        pytest.importorskip("zarr")
+
+    @pipefunc(output_name="kind", mapspec="docs[i, j*] -> kind[i, j*]")
+    def _kind(docs: Any) -> str:
+        return type(docs).__name__
+
+    p = Pipeline([_kind])
+    rf = tmp_path / f"types_{storage}"
+    res1 = p.map({"docs": [[1], [2]]}, run_folder=rf, parallel=False, storage=storage)
+    assert res1["kind"].output.to_list() == [["int"], ["int"]]
+
+    modes: tuple[Literal["strict", "auto"], ...] = ("strict", "auto")
+    for mode in modes:
+        with pytest.raises(ValueError, match="do not match previous run"):
+            p.map(
+                {"docs": [[True], [2.0]]},
+                run_folder=rf,
+                parallel=False,
+                storage=storage,
+                resume=True,
+                resume_validation=mode,
+            )
+
+    rf_typed = tmp_path / f"typed_{storage}"
+    ra_int = RaggedArray(np.array([1, 2], dtype=np.int64), [1, 1])
+    p.map({"docs": ra_int}, run_folder=rf_typed, parallel=False, storage=storage)
+    for changed in (
+        RaggedArray(np.array([True, True], dtype=bool), [1, 1]),
+        RaggedArray(np.array([1.0, 2.0], dtype=np.float64), [1, 1]),
+    ):
+        with pytest.raises(ValueError, match="do not match previous run"):
+            p.map(
+                {"docs": changed},
+                run_folder=rf_typed,
+                parallel=False,
+                storage=storage,
+                resume=True,
+                resume_validation="strict",
+            )
+    res_same = p.map(
+        {"docs": ra_int},
+        run_folder=rf_typed,
+        parallel=False,
+        storage=storage,
+        resume=True,
+        resume_validation="strict",
+    )
+    assert res_same["kind"].output.to_list() == [["int64"], ["int64"]]
+
+
+def test_ragged_is_equal_trailing_shape_and_broken_eq_resume(tmp_path: Path) -> None:
+    assert is_equal(RaggedArray(np.ones((2, 2)), [2]), RaggedArray(np.ones((2, 3)), [2])) is False
+    assert (
+        is_equal(RaggedArray(np.array([1, 2]), [1, 1]), RaggedArray(np.array([1, 2]), [2, 0]))
+        is False
+    )
+    assert (
+        is_equal(
+            RaggedArray.from_nested([[_BadEq(1), 1]]),
+            RaggedArray.from_nested([[_BadEq(1), 2]]),
+        )
+        is False
+    )
+    with pytest.raises(RuntimeError, match="broken __eq__"):
+        is_equal(
+            RaggedArray.from_nested([[_BadEq(1)]]),
+            RaggedArray.from_nested([[_BadEq(1)]]),
+            on_error="raise",
+        )
+
+    calls = 0
+
+    @pipefunc(output_name="val", mapspec="docs[i, j*] -> val[i, j*]")
+    def _extract(docs: _BadEq) -> int:
+        nonlocal calls
+        calls += 1
+        return docs.value
+
+    p = Pipeline([_extract])
+    rf = tmp_path / "broken_eq"
+    docs = [[_BadEq(1)], [_BadEq(2)]]
+    res1 = p.map({"docs": docs}, run_folder=rf, parallel=False, storage="file_array")
+    assert res1["val"].output.to_list() == [[1], [2]]
+    assert calls == 2
+
+    with (
+        pytest.warns(UserWarning, match="Errors comparing"),
+        pytest.raises(ValueError, match="Cannot compare inputs"),
+    ):
+        p.map(
+            {"docs": docs},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="strict",
+        )
+
+    with pytest.warns(UserWarning, match="Errors comparing"):
+        res2 = p.map(
+            {"docs": docs},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="auto",
+        )
+    assert res2["val"].output.to_list() == [[1], [2]]
+    assert calls == 2
+
+
+@pytest.mark.parametrize("storage", ["file_array", "zarr_file_array"])
+def test_completed_producer_readable_after_downstream_zip_shape_mismatch(
+    tmp_path: Path,
+    storage: str,
+) -> None:
+    if storage == "zarr_file_array":
+        pytest.importorskip("zarr")
+
+    @pipefunc(output_name="ra", mapspec="x[i] -> ra[i, j*]")
+    def _mk_ra(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="rb", mapspec="x[i] -> rb[i, j*]")
+    def _mk_rb(x: int) -> list[int]:
+        return [x * 10]
+
+    @pipefunc(output_name="scale", mapspec="... -> scale[k]", internal_shape="?")
+    def _mk_scale(ra: RaggedArray) -> list[int]:
+        return [1, ra.size]
+
+    @pipefunc(output_name="out", mapspec="ra[i, j*], rb[i, j*], scale[k] -> out[i, j*, k]")
+    def _combine(ra: int, rb: int, scale: int) -> int:
+        return (ra + rb) * scale
+
+    p = Pipeline([_mk_ra, _mk_rb, _mk_scale, _combine])
+    rf = tmp_path / f"zip_mismatch_{storage}"
+    with pytest.raises(ValueError, match="Dimension mismatch"):
+        p.map({"x": [1, 2]}, run_folder=rf, parallel=False, storage=storage)
+
+    assert load_outputs("ra", run_folder=rf).to_list() == [[0], [0, 1]]
+    assert load_outputs("rb", run_folder=rf).to_list() == [[10], [20]]

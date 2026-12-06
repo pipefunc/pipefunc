@@ -225,6 +225,8 @@ def is_equal(  # noqa: C901, PLR0911, PLR0912
                     return False
                 # Use null_equal=True to properly handle null values
                 return a.equals(b, null_equal=True)
+        if (eq := getattr(a, "_pipefunc_is_equal", None)) is not None:
+            return eq(b, is_equal, on_error)
         # Cast to bool to prevent issues with custom equality methods
         return bool(a == b)
     except Exception:

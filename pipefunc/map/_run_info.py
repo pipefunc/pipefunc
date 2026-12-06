@@ -330,7 +330,9 @@ class RunInfo(_RunInfoRaggedState):
     ) -> None:
         existed = name in self.ragged_layouts
         self.ragged_layouts[name] = layout
-        self._resolve_unresolved(store, force_dump=not existed)
+        if not existed and not self._defer_init_dump and self.run_folder is not None:
+            layout.save(self.run_folder / "ragged_layouts" / f"{name}.npz")
+        self._resolve_unresolved(store)
 
     def _has_unresolved_ragged_parent(self) -> bool:
         return any(
@@ -344,7 +346,6 @@ class RunInfo(_RunInfoRaggedState):
         store: dict[str, StoreType] | None,
         *,
         resolved: tuple[str, tuple[int, ...]] | None = None,
-        force_dump: bool = False,
     ) -> None:
         internal: ShapeDict = {
             k: internal_shape_from_mask(s, self.shape_masks[k])
@@ -369,7 +370,7 @@ class RunInfo(_RunInfoRaggedState):
                 updates.append((name, new_shape, mask))
                 if not isinstance(name, tuple):
                     internal[name] = internal_shape_from_mask(new_shape, mask)
-        has_updated = force_dump
+        has_updated = False
         for name, new_shape, mask in updates:
             self.resolved_shapes[name] = new_shape
             if shape_is_resolved(new_shape):
