@@ -732,6 +732,48 @@ def test_zarr_resume_partial_dynamic_internal_shape(tmp_path: Path, zarr_storage
     assert load_outputs("y", run_folder=tmp_path).tolist() == expected
 
 
+def test_zarr_resume_partial_dynamic_external_and_internal_shapes(
+    tmp_path: Path,
+    zarr_storage: str,
+) -> None:
+    calls: list[int] = []
+    offset = 0
+
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
+    def make_input(n: int) -> list[int]:
+        return list(range(n))
+
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i, j]", internal_shape="?")
+    def expand(x: int) -> list[int]:
+        calls.append(x)
+        return [x + offset, x + offset + 1]
+
+    pipeline = Pipeline([make_input, expand])
+    pipeline.map(
+        {"n": 3},
+        run_folder=tmp_path,
+        storage=zarr_storage,
+        parallel=False,
+        fixed_indices={"i": slice(None, None, 2)},
+    )
+    assert calls == [0, 2]
+    assert load_outputs("y", run_folder=tmp_path).tolist() == [[0, 1], [None, None], [2, 3]]
+
+    calls.clear()
+    offset = 10
+    result = pipeline.map(
+        {"n": 3},
+        run_folder=tmp_path,
+        storage=zarr_storage,
+        parallel=False,
+        resume=True,
+    )
+    assert calls == [1]
+    expected = [[0, 1], [11, 12], [2, 3]]
+    assert result["y"].output.tolist() == expected
+    assert load_outputs("y", run_folder=tmp_path).tolist() == expected
+
+
 @pytest.mark.parametrize(
     ("shape", "shape_mask"),
     [((4,), (False, True)), ((2,), (True, False))],
@@ -771,3 +813,10 @@ def test_zarr_unresolved_shape_mask(tmp_path: Path, zarr_storage: str) -> None:
     assert store.has_index(0)
     assert store.mask_linear() == [False, True]
     assert store.get_from_index(0).tolist() == [1, 2]
+
+    store.persist()
+    resumed = storage_class(tmp_path, shape=("?",), internal_shape=("?",), shape_mask=(True, False))
+    assert not resumed.has_index(0)
+    resumed.shape = (2,)
+    assert resumed.has_index(0)
+    assert not resumed.has_index(1)
