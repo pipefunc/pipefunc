@@ -1403,6 +1403,10 @@ def test_masked_array_rows_rejected_and_unmasked_normalized(tmp_path: Path) -> N
         RaggedArray.from_nested([masked])
     with pytest.raises(ValueError, match="Masked arrays with masked entries"):
         RaggedArray(masked, [2])
+    with pytest.raises(ValueError, match="Masked arrays with masked entries"):
+        RaggedArray([masked], [1])
+    with pytest.raises(ValueError, match="Masked arrays with masked entries"):
+        RaggedArray((masked,), [1])
 
     # Producer returning masked row must fail BEFORE writing to file_array storage
     @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
@@ -1422,6 +1426,9 @@ def test_masked_array_rows_rejected_and_unmasked_normalized(tmp_path: Path) -> N
     # Unmasked MaskedArray normalized to plain ndarray consistently everywhere
     ra_init = RaggedArray(unmasked, [2])
     assert type(ra_init.values) is np.ndarray
+    ra_list_init = RaggedArray([unmasked], [1])
+    assert type(ra_list_init.values) is np.ndarray
+    assert ra_list_init.to_list() == [[[5, 99]]]
     ra_nested = RaggedArray.from_nested([unmasked, np.ma.array([7], mask=[False])])
     assert type(ra_nested.values) is np.ndarray
     assert ra_nested.to_list() == [[5, 99], [7]]
@@ -1491,6 +1498,26 @@ def test_mixed_output_producer_followed_by_reducer() -> None:
     res_auto = p_auto.map({"k": 2}, internal_shapes={"a": (2, 2)}, parallel=False, storage="dict")
     assert res_auto["row_sum"].output.tolist() == [2, 2]
 
+    # Non-ragged placeholder axis numbering stays identical to main (unnamed_1, not unnamed_2)
+    @pipefunc_decorator(output_name=("a", "b"), mapspec="x[i, j] -> a[i, j], b[i, j]")
+    def _nr_pair(x: int) -> tuple[int, int]:
+        return x, x + 1
+
+    @pipefunc_decorator(output_name="s", mapspec="a[i, :], b[i, :] -> s[i]")
+    def _nr_sum(a: np.ndarray, b: np.ndarray) -> int:
+        return int(np.asarray(a).sum() + np.asarray(b).sum())
+
+    @pipefunc_decorator(output_name="w")
+    def _nr_w() -> np.ndarray:
+        return np.ones((2, 2), dtype=int)
+
+    @pipefunc_decorator(output_name="q", mapspec="w[k, :] -> q[k]")
+    def _nr_q(w: np.ndarray) -> int:
+        return int(np.asarray(w).sum())
+
+    p_nr = Pipeline([_nr_pair, _nr_sum, _nr_w, _nr_q])
+    assert "... -> w[k, unnamed_1]" in p_nr.mapspecs_as_strings
+
 
 def test_subpipeline_normalizes_ragged_root_for_whole_array_and_rejects_reducer(
     tmp_path: Path,
@@ -1512,6 +1539,35 @@ def test_subpipeline_normalizes_ragged_root_for_whole_array_and_rejects_reducer(
     ra = RaggedArray.from_nested([[1, 2], [], [3]])
     res_ra = p.map({"docs": ra, "offset": 5}, output_names="whole", parallel=False, storage="dict")
     assert res_ra["whole"].output == (True, [[1, 2], [], [3]], 5)
+
+    # Missing required (non-defaulted) ragged root still raises ValueError
+    with pytest.raises(ValueError, match="would require"):
+        p.map({"offset": 5}, output_names="whole", parallel=False, storage="dict")
+
+    # Defaulted ragged root is rejected with NotImplementedError without invoking whole
+    called_default_whole = False
+
+    @pipefunc_decorator(output_name="whole_def")
+    def _whole_default(offset: int, docs: Any = ((1, 2), (3,))) -> tuple[int, Any]:
+        nonlocal called_default_whole
+        called_default_whole = True
+        return offset, docs
+
+    p_def = Pipeline([_e, _whole_default])
+    with pytest.raises(NotImplementedError, match="defaults and bound values"):
+        p_def.map({"offset": 1}, output_names="whole_def", parallel=False, storage="dict")
+    assert not called_default_whole
+
+    # Explicitly supplying docs with output_names="whole_def" passes a RaggedArray
+    res_def = p_def.map(
+        {"offset": 1, "docs": [[1, 2], [3]]},
+        output_names="whole_def",
+        parallel=False,
+        storage="dict",
+    )
+    assert called_default_whole
+    assert isinstance(res_def["whole_def"].output[1], RaggedArray)
+    assert res_def["whole_def"].output[1].to_list() == [[1, 2], [3]]
 
     # Resume works cleanly with output_names="whole"
     rf = tmp_path / "whole_resume"
@@ -1624,3 +1680,13 @@ def test_ragged_array_equality_structured_dtypes() -> None:
     assert a1 == a2
     assert a1 != a3
     assert a1 != b
+
+    # Object-dtype RaggedArray holding np.void structured records
+    obj_x1 = RaggedArray.from_nested([list(np.array([(1,)], dtype=dt_x))])
+    obj_x2 = RaggedArray.from_nested([list(np.array([(1,)], dtype=dt_x))])
+    obj_x3 = RaggedArray.from_nested([list(np.array([(2,)], dtype=dt_x))])
+    obj_y = RaggedArray.from_nested([list(np.array([(1,)], dtype=dt_y))])
+    assert obj_x1.values.dtype == object
+    assert obj_x1 == obj_x2
+    assert obj_x1 != obj_x3
+    assert obj_x1 != obj_y

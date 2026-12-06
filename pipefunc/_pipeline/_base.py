@@ -1750,7 +1750,11 @@ class Pipeline:
         root_args = self.topological_generations.root_args
         mapspecs = self.mapspecs(ordered=False)
         non_root_inputs = find_non_root_axes(mapspecs, root_args)
-        output_names = {at_least_tuple(f.output_name) for f in self.functions if f.mapspec is None}
+        output_names = {
+            at_least_tuple(f.output_name)
+            for f in self.functions
+            if f.mapspec is None or f.mapspec.ragged_group is None
+        }
         multi_output_mapping = {n: names for names in output_names for n in names if len(names) > 1}
         replace_none_in_axes(mapspecs, non_root_inputs, multi_output_mapping)  # type: ignore[arg-type]
         return create_missing_mapspecs(self.functions, non_root_inputs)  # type: ignore[arg-type]

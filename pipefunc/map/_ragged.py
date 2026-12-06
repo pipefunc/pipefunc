@@ -122,6 +122,14 @@ def _unwrap_masked(x: np.ndarray) -> np.ndarray:
     return x
 
 
+def _check_masked_items(obj: Any) -> None:
+    if isinstance(obj, np.ma.MaskedArray):
+        _unwrap_masked(obj)
+    elif isinstance(obj, list | tuple):
+        for item in obj:
+            _check_masked_items(item)
+
+
 def as_row(x: Any) -> Any:
     """Canonicalize a single ragged producer row for storage."""
     if isinstance(x, _ERROR_TYPES):
@@ -148,11 +156,14 @@ class RaggedArray:
             msg = "`lengths` must be at least 1-dimensional."
             raise ValueError(msg)
         layout = RaggedLayout.from_lengths(lengths_arr.shape, lengths_arr)
-        try:
-            arr = values if isinstance(values, np.ndarray) else np.asarray(values)
-        except ValueError:
-            arr = as_row(values)
-        arr = _unwrap_masked(arr)
+        if isinstance(values, np.ndarray):
+            arr = _unwrap_masked(values)
+        else:
+            _check_masked_items(values)
+            try:
+                arr = np.asarray(values)
+            except ValueError:
+                arr = as_row(values)
         if arr.ndim < 1 or arr.shape[0] != layout.total:
             msg = f"`values` must be >= 1-D with first axis {layout.total}, got {arr.shape}."
             raise ValueError(msg)
@@ -323,20 +334,22 @@ def _values_equal(a: np.ndarray, b: np.ndarray) -> bool:
             return bool(np.array_equal(a, b, equal_nan=nan_ok))
         except TypeError:
             return False
-    for x, y in zip(a.flat, b.flat):
-        if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
-            if not (
-                isinstance(x, np.ndarray) and isinstance(y, np.ndarray) and _values_equal(x, y)
-            ):
-                return False
-        elif x != y and not (
-            isinstance(x, float | np.floating)
-            and isinstance(y, float | np.floating)
-            and math.isnan(x)
-            and math.isnan(y)
-        ):
-            return False
-    return True
+    return all(_elem_equal(x, y) for x, y in zip(a.flat, b.flat))
+
+
+def _elem_equal(x: Any, y: Any) -> bool:
+    if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
+        return isinstance(x, np.ndarray) and isinstance(y, np.ndarray) and _values_equal(x, y)
+    try:
+        neq = bool(x != y)
+    except TypeError:
+        return False
+    return not neq or (
+        isinstance(x, float | np.floating)
+        and isinstance(y, float | np.floating)
+        and math.isnan(x)
+        and math.isnan(y)
+    )
 
 
 class RaggedInfo(NamedTuple):

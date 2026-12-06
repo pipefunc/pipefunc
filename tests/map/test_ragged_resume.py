@@ -770,3 +770,18 @@ def test_resume_rejects_changed_structured_dtype_root_input(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="do not match previous run"):
         p.map({"docs": ra_y}, run_folder=rf, parallel=False, storage="file_array", resume=True)
+
+    # Nested-list input storing np.void records in dtype=object also rejected on resume
+    rf_obj = tmp_path / "struct_obj_resume"
+    nested_x = [list(np.array([(1,)], dtype=[("x", "i4")]))]
+    nested_y = [list(np.array([(1,)], dtype=[("y", "i4")]))]
+    res_obj = p.map({"docs": nested_x}, run_folder=rf_obj, parallel=False, storage="file_array")
+    assert res_obj["y"].output.to_list() == [[1]]
+    with pytest.raises(ValueError, match="do not match previous run"):
+        p.map(
+            {"docs": nested_y},
+            run_folder=rf_obj,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+        )
