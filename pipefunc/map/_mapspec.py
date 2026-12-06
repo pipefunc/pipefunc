@@ -62,9 +62,17 @@ class ArraySpec:
             msg = f"Array name '{self.name}' is not a valid Python identifier"
             raise ValueError(msg)
         for i in self.axes:
-            if not (i is None or i.isidentifier()):
+            if not (i is None or i.removesuffix("*").isidentifier()):
                 msg = f"Index name '{i}' is not a valid Python identifier."
                 raise ValueError(msg)
+
+    @property
+    def ragged_axis(self) -> int | None:
+        """Return the position of the starred ragged axis, or ``None`` if regular."""
+        for k, x in enumerate(self.axes):
+            if x is not None and x.endswith("*"):
+                return k
+        return None
 
     def __str__(self) -> str:
         indices = (":" if x is None else x for x in self.axes)
@@ -140,16 +148,59 @@ class MapSpec:
             msg = "Output array must have all axes indexed (no ':')."
             raise ValueError(msg)
 
-        if not all(x.indices == self.outputs[0].indices for x in self.outputs[1:]):
+        def reg(x: ArraySpec) -> tuple[str, ...]:
+            return tuple(i for i in x.indices if not i.endswith("*"))
+
+        if not all(reg(x) == reg(self.outputs[0]) for x in self.outputs[1:]):
             msg = "All output arrays must have identical indices."
             raise ValueError(msg)
 
-        output_indices = set(self.outputs[0].indices)
+        output_indices = {i for x in self.outputs for i in x.indices}
         input_indices: set[str] = {index for x in self.inputs for index in x.indices}
 
         if unused_indices := input_indices - output_indices:
             msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
             raise ValueError(msg)
+
+    @functools.cached_property
+    def ragged_group(self) -> tuple[str, ...] | None:
+        """Return ``(*parent_axes, star_axis)`` for ragged specs, or ``None``."""
+        for x in (*self.inputs, *self.outputs):
+            if (k := x.ragged_axis) is not None:
+                return x.axes[: k + 1]  # type: ignore[return-value]
+        return None
+
+    @functools.cached_property
+    def is_ragged_producer(self) -> bool:
+        """Return ``True`` if this spec produces a ragged axis without starred inputs."""
+        return self.ragged_group is not None and all(x.ragged_axis is None for x in self.inputs)
+
+    @functools.cached_property
+    def lowered(self) -> MapSpec:
+        """Return the lowered regular ``MapSpec`` in storage coordinates."""
+        group = self.ragged_group
+        if group is None:
+            return self
+        star, parents = group[-1], set(group[:-1])
+        flat = star[:-1]
+        if self.is_ragged_producer:
+            outs = tuple(
+                ArraySpec(o.name, tuple(a for a in o.axes if a != star)) for o in self.outputs
+            )
+            return MapSpec(self.inputs, outs, self._is_generated)
+
+        def low(x: ArraySpec) -> ArraySpec:
+            if star in x.axes:
+                return ArraySpec(x.name, (flat, *x.axes[len(group) :]))
+            if parents & set(x.axes):
+                return ArraySpec(x.name, (flat, *(a for a in x.axes if a not in parents)))
+            return x
+
+        return MapSpec(
+            tuple(low(x) for x in self.inputs),
+            tuple(low(x) for x in self.outputs),
+            self._is_generated,
+        )
 
     @property
     def input_names(self) -> tuple[str, ...]:

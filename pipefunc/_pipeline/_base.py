@@ -63,6 +63,7 @@ from ._simplify import _func_node_colors, _identify_combinable_nodes, simplified
 from ._validation import (
     validate_consistent_defaults,
     validate_consistent_type_annotations,
+    validate_ragged_mapspecs,
     validate_scopes,
     validate_unique_output_names,
 )
@@ -1663,6 +1664,7 @@ class Pipeline:
                 raise ValueError(msg)
         validate_consistent_axes(self.mapspecs(ordered=False))
         self._autogen_mapspec_axes()
+        validate_ragged_mapspecs(self.mapspecs(ordered=True))
 
     @functools.cached_property
     def unique_leaf_node(self) -> PipeFunc:

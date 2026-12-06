@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from pipefunc import Pipeline
     from pipefunc._pipeline._types import OUTPUT_TYPE
 
+    from ._ragged import RaggedInfo, RaggedLayout
     from ._types import ShapeDict, ShapeTuple, UserShapeDict
 
 
@@ -25,8 +26,12 @@ def _input_shapes_and_masks(
     input_parameters = set(pipeline.topological_generations.root_args)
     inputs_with_defaults = pipeline.defaults | inputs
     # The type of the shapes is `int | Literal["?"]` but we only use ints in this function
+    from ._ragged import RaggedArray
+
     shapes: dict[OUTPUT_TYPE, ShapeTuple] = {
-        p: array_shape(inputs_with_defaults[p], p)
+        p: (inputs_with_defaults[p].layout.total,)
+        if isinstance(inputs_with_defaults[p], RaggedArray)
+        else array_shape(inputs_with_defaults[p], p)
         for p in input_parameters
         if p in pipeline.mapspec_names
     }
@@ -38,6 +43,7 @@ def shape_and_mask_from_mapspec(
     mapspec: MapSpec,
     shapes: dict[OUTPUT_TYPE, ShapeTuple],
     internal_shapes: ShapeDict,
+    ragged: tuple[dict[str, RaggedInfo], dict[str, RaggedLayout]] | None = None,
 ) -> tuple[ShapeTuple, tuple[bool, ...]]:
     """Determine the shape and mask from a mapspec.
 
@@ -45,8 +51,12 @@ def shape_and_mask_from_mapspec(
     `mapspec.input_names` and `mapspec.output_names`.
     """
     input_shapes = {p: shapes[p] for p in mapspec.input_names if p in shapes}
+    if ragged and ragged[0]:
+        from ._ragged import view_shapes
+
+        input_shapes.update(view_shapes(mapspec, shapes, *ragged))
     output_shapes = {p: internal_shapes[p] for p in mapspec.output_names if p in internal_shapes}
-    output_shape, mask = mapspec.shape(input_shapes, output_shapes)  # type: ignore[arg-type]
+    output_shape, mask = mapspec.lowered.shape(input_shapes, output_shapes)  # type: ignore[arg-type]
     return output_shape, mask
 
 
@@ -64,10 +74,22 @@ def map_shapes(
     shapes.update(input_shapes)
     masks.update(input_masks)
 
+    from ._ragged import RaggedArray, ragged_info
+
     mapspec_funcs = [f for f in pipeline.sorted_functions if f.mapspec]
+    info = ragged_info([f.mapspec for f in mapspec_funcs if f.mapspec is not None])
+    ragged: tuple[dict[str, RaggedInfo], dict[str, RaggedLayout]] | None = None
+    if info:
+        layouts = {
+            n: inputs[n].layout for n in info if n in inputs and isinstance(inputs[n], RaggedArray)
+        }
+        ragged = (info, layouts)
+        for name, layout in layouts.items():
+            shapes[name] = (layout.total,)
+            masks[name] = (True,)
     for func in mapspec_funcs:
         assert func.mapspec is not None  # mypy
-        output_shape, mask = shape_and_mask_from_mapspec(func.mapspec, shapes, internal)
+        output_shape, mask = shape_and_mask_from_mapspec(func.mapspec, shapes, internal, ragged)
         shapes[func.output_name] = output_shape
         masks[func.output_name] = mask
         if isinstance(func.output_name, tuple):

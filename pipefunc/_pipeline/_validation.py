@@ -16,6 +16,8 @@ from pipefunc.typing import (
 )
 
 if TYPE_CHECKING:
+    from pipefunc.map._mapspec import MapSpec
+
     from ._types import OUTPUT_TYPE
 
 
@@ -149,3 +151,18 @@ def validate_unique_output_names(
             if name in at_least_tuple(other):
                 msg = f"The function with output name `{name!r}` already exists in the pipeline (`{func}`)."
                 raise ValueError(msg)
+
+
+def validate_ragged_mapspecs(mapspecs: list[MapSpec]) -> None:
+    """Validate pipeline-level ragged MapSpec constraints."""
+    from pipefunc.map._ragged import ragged_info
+
+    info = ragged_info(mapspecs)
+    if not info:
+        return
+    for spec in mapspecs:
+        if any(x.ragged_axis is not None for x in spec.inputs):
+            for x in spec.inputs:
+                if x.name in info and x.ragged_axis is None:
+                    msg = f"Ragged consumer `{spec}` cannot also reduce ragged input `{x.name}`."
+                    raise NotImplementedError(msg)

@@ -183,10 +183,24 @@ class ZarrFileArray(StorageBase):
         self.shape_mask = tuple(shape_mask) if shape_mask is not None else (True,) * len(shape)
         self.internal_shape = tuple(internal_shape) if internal_shape is not None else ()
 
-        raw_chunks = select_by_mask(self.shape_mask, (1,) * len(self.shape), self.internal_shape)
-        chunks: tuple[int, ...] = tuple(int(value) for value in raw_chunks)
+        self._array: zarr.Array | None = None
+        self._mask_array: zarr.Array | None = None
+        if self.full_shape_is_resolved():
+            self._ensure_initialized()
 
-        self.array = _open_or_create_array(
+    def _ensure_initialized(self) -> None:
+        """Open or create underlying Zarr arrays once the full shape is resolved."""
+        if self._array is not None and self._mask_array is not None:
+            return
+        raw_chunks = select_by_mask(
+            self.shape_mask,
+            (1,) * len(self.shape),
+            self.resolved_internal_shape,
+        )
+        # Zarr v3 rejects chunk size 0; clamp zero-length dimensions to chunk size 1.
+        chunks: tuple[int, ...] = tuple(max(1, int(value)) for value in raw_chunks)
+
+        self._array = _open_or_create_array(
             self.store,
             name="array",
             shape=self.full_shape,
@@ -194,7 +208,7 @@ class ZarrFileArray(StorageBase):
             dtype=VariableLengthBytes(),
             fill_value=_FILL_VALUE,
         )
-        self._mask = _open_or_create_array(
+        self._mask_array = _open_or_create_array(
             self.store,
             name="mask",
             shape=self.resolved_shape,
@@ -204,6 +218,20 @@ class ZarrFileArray(StorageBase):
             dtype=bool,
             fill_value=True,
         )
+
+    @property
+    def array(self) -> zarr.Array:
+        """Return the underlying Zarr data array, initializing lazily if needed."""
+        self._ensure_initialized()
+        assert self._array is not None
+        return self._array
+
+    @property
+    def _mask(self) -> zarr.Array:
+        """Return the underlying Zarr mask array, initializing lazily if needed."""
+        self._ensure_initialized()
+        assert self._mask_array is not None
+        return self._mask_array
 
     def __repr__(self) -> str:
         folder = f"'{self.folder}'" if self.folder is not None else self.folder
@@ -244,6 +272,8 @@ class ZarrFileArray(StorageBase):
 
     def has_index(self, index: int) -> bool:
         """Return whether the given linear index exists."""
+        if not self.full_shape_is_resolved():
+            return False
         np_index = np.unravel_index(index, self.resolved_shape)
         return not self._mask[np_index]
 
@@ -300,7 +330,11 @@ class ZarrFileArray(StorageBase):
             (slice(None),) * len(self.shape),
             (None,) * len(self.internal_shape),  # Adds axes with size 1
         )
-        tile_shape = select_by_mask(self.shape_mask, (1,) * len(self.shape), self.internal_shape)
+        tile_shape = select_by_mask(
+            self.shape_mask,
+            (1,) * len(self.shape),
+            self.resolved_internal_shape,
+        )
         mask = np.tile(mask[slc], tile_shape)
 
         decoded, mask_array = _decode_with_mask(self.object_codec, data, mask)
@@ -314,6 +348,8 @@ class ZarrFileArray(StorageBase):
 
     def mask_linear(self) -> list[bool]:
         """Return a list of booleans indicating which elements are missing."""
+        if not self.full_shape_is_resolved():
+            return [True] * prod(self.resolved_shape)
         return list(self._mask[:].flat)
 
     def dump(self, key: tuple[int | slice, ...], value: Any) -> None:
@@ -425,8 +461,8 @@ class ZarrMemoryArray(ZarrFileArray):
     def __init__(
         self,
         folder: str | Path | None,
-        shape: tuple[int, ...],
-        internal_shape: tuple[int, ...] | None = None,
+        shape: ShapeTuple,
+        internal_shape: ShapeTuple | None = None,
         shape_mask: tuple[bool, ...] | None = None,
         *,
         store: Store | None = None,
@@ -487,8 +523,8 @@ class ZarrSharedMemoryArray(ZarrMemoryArray):
     def __init__(
         self,
         folder: str | Path | None,
-        shape: tuple[int, ...],
-        internal_shape: tuple[int, ...] | None = None,
+        shape: ShapeTuple,
+        internal_shape: ShapeTuple | None = None,
         shape_mask: tuple[bool, ...] | None = None,
         *,
         store: Store | None = None,

@@ -333,8 +333,9 @@ class _FunctionTracker:
 
         # Track futures for this function
         if isinstance(kwargs_task.task, _MapTask):
-            for chunk_task in kwargs_task.task.chunk_tasks:
-                fut = _ensure_future(chunk_task.value)
+            values = [c.value for c in kwargs_task.task.chunk_tasks] or [None]
+            for value in values:
+                fut = _ensure_future(value)
                 self.future_to_func[fut] = func
                 self.func_futures[func].add(fut)
         else:

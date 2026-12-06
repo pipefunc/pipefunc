@@ -59,10 +59,12 @@ def scan_inputs_for_errors(kwargs: dict[str, Any]) -> dict[str, ErrorInfo]:
         Empty if no errors are found.
 
     """
+    from pipefunc.map._ragged import RaggedArray
     from pipefunc.map._storage_array._base import StorageBase
 
     error_info = {}
-    for param_name, value in kwargs.items():
+    for param_name, raw_value in kwargs.items():
+        value = raw_value.values if isinstance(raw_value, RaggedArray) else raw_value
         if isinstance(value, (ErrorSnapshot, PropagatedErrorSnapshot)):
             # Input parameter is itself an error
             error_info[param_name] = ErrorInfo.from_full_error(value)

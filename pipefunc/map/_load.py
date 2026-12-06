@@ -47,6 +47,16 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
     store = run_info.init_store()
     outputs = [_load_from_store(output_name, store).value for output_name in output_names]
     outputs = [maybe_load_data(o) for o in outputs]
+    if run_info.ragged:
+        from ._ragged import RaggedArray
+
+        for k, name in enumerate(output_names):
+            if (info := run_info.ragged.get(name)) is not None:
+                outputs[k] = (
+                    RaggedArray.from_rows(outputs[k])
+                    if info.rows
+                    else RaggedArray._from_layout(outputs[k], run_info.ragged_layouts[info.source])
+                )
     return outputs[0] if len(output_names) == 1 else outputs
 
 
