@@ -61,6 +61,28 @@ def _whole_emb(emb: RaggedArray) -> int:
     return emb.size
 
 
+@pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")
+def _rows_producer(x: int) -> list[int]:
+    return list(range(x))
+
+
+@pipefunc(output_name="rows", mapspec="x[i] -> rows[i, j*]")
+def _rows_must_not_run(x: int) -> list[int]:
+    msg = f"producer should not recompute for x={x}"
+    raise AssertionError(msg)
+
+
+@pipefunc(output_name="a", mapspec="x[i] -> a[i]")
+def _always_fail_a(x: int) -> int:
+    msg = f"sibling boom {x}"
+    raise ValueError(msg)
+
+
+@pipefunc(output_name="a", mapspec="x[i] -> a[i]")
+def _fixed_a(x: int) -> int:
+    return x + 10
+
+
 @pipefunc(output_name="whole_chunks")
 def _whole_chunks(chunks: RaggedArray) -> int:
     return chunks.size
@@ -371,7 +393,7 @@ def test_resume_continue_errors_stay_errors(tmp_path: Path) -> None:
 def test_load_outputs_incomplete_run_raises_value_error(tmp_path: Path) -> None:
     p = Pipeline([_split_maybe_fail, _embed_maybe_fail, _sum_row])
     rf = tmp_path / "incomplete"
-    p.map({"x": [2, 0, 2]}, run_folder=rf, parallel=False, storage="file_array")
+    res = p.map({"x": [2, 0, 2]}, run_folder=rf, parallel=False, storage="file_array")
 
     # 1. Missing consumer cell -> ValueError ("missing cells")
     emb_file = next((rf / "outputs" / "emb").glob("*.pickle"))
@@ -391,10 +413,9 @@ def test_load_outputs_incomplete_run_raises_value_error(tmp_path: Path) -> None:
         load_outputs("chunks", run_folder=rf)
     chunk_file.write_bytes(chunk_backup)
 
-    # 3. Missing layout file -> ValueError ("incomplete run") for both producer and consumer
+    # 3. Missing layout file -> consumer fails, producer with all rows on disk still loads cleanly
     (rf / "ragged_layouts" / "chunks.npz").unlink()
-    with pytest.raises(ValueError, match="incomplete run"):
-        load_outputs("chunks", run_folder=rf)
+    assert load_outputs("chunks", run_folder=rf) == res["chunks"].output
     with pytest.raises(ValueError, match="incomplete run"):
         load_outputs("emb", run_folder=rf)
 
@@ -531,6 +552,27 @@ def test_load_outputs_unresolved_ragged_storage_shape_raises_value_error(tmp_pat
     # Root layout exists on disk, but `emb` storage shape is still unresolved -> ValueError (not AssertionError)
     with pytest.raises(ValueError, match="incomplete run"):
         load_outputs("emb", run_folder=rf)
+
+    # Producer with unresolved dynamic parent shape -> ValueError ("unresolved shape/layout")
+    @pipefunc(output_name="dyn_x", mapspec="... -> dyn_x[i]", internal_shape="?")
+    def _fail_dyn_x() -> list[int]:
+        msg = "dyn_x boom"
+        raise RuntimeError(msg)
+
+    @pipefunc(output_name="rows", mapspec="dyn_x[i] -> rows[i, j*]")
+    def _prod_rows(dyn_x: int) -> list[int]:
+        return list(range(dyn_x))
+
+    rf_prod = tmp_path / "unresolved_prod"
+    with pytest.raises(RuntimeError, match="dyn_x boom"):
+        Pipeline([_fail_dyn_x, _prod_rows]).map(
+            {},
+            run_folder=rf_prod,
+            parallel=False,
+            storage="file_array",
+        )
+    with pytest.raises(ValueError, match="unresolved shape/layout"):
+        load_outputs("rows", run_folder=rf_prod)
 
 
 @pytest.mark.parametrize("new_n", [1, 3], ids=["truncate", "expand"])
@@ -1168,3 +1210,40 @@ def test_ragged_array_equality_nested_containers_with_ndarrays(tmp_path: Path) -
         resume=True,
         resume_validation="strict",
     )["s"].output.to_list() == [[3]]
+
+
+@pytest.mark.parametrize("mode", ["process", "thread"])
+@pytest.mark.parametrize("order", ["producer_first", "failing_first"])
+def test_parallel_producer_readable_when_sibling_fails_and_resumes(
+    tmp_path: Path,
+    mode: Literal["process", "thread"],
+    order: Literal["producer_first", "failing_first"],
+) -> None:
+    funcs = (
+        [_rows_producer, _always_fail_a]
+        if order == "producer_first"
+        else [_always_fail_a, _rows_producer]
+    )
+    rf = tmp_path / f"par_sib_{mode}_{order}"
+    if mode == "process":
+        with pytest.raises(ValueError, match="sibling boom"):
+            Pipeline(funcs).map({"x": [2, 1]}, run_folder=rf)
+    else:
+        with (
+            ThreadPoolExecutor(max_workers=1) as ex,
+            pytest.raises(ValueError, match="sibling boom"),
+        ):
+            Pipeline(funcs).map({"x": [2, 1]}, run_folder=rf, executor=ex)
+
+    assert load_outputs("rows", run_folder=rf).to_list() == [[0, 1], [0]]
+
+    # Resume with fixed sibling reuses cached producer rows (0 recomputations) and writes rows.npz
+    resume_funcs = (
+        [_rows_must_not_run, _fixed_a]
+        if order == "producer_first"
+        else [_fixed_a, _rows_must_not_run]
+    )
+    res = Pipeline(resume_funcs).map({"x": [2, 1]}, run_folder=rf, parallel=False, resume=True)
+    assert res["rows"].output.to_list() == [[0, 1], [0]]
+    assert res["a"].output.tolist() == [12, 11]
+    assert (rf / "ragged_layouts" / "rows.npz").exists()

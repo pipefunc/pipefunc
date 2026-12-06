@@ -63,7 +63,7 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
 def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
     info = run_info.ragged[name]
     layout = run_info.ragged_layouts.get(info.source)
-    if layout is None or not shape_is_resolved(run_info.resolved_shapes[name]):
+    if not shape_is_resolved(run_info.resolved_shapes[name]) or (not info.rows and layout is None):
         msg = (
             f"Cannot load ragged output `{name}` from an incomplete run (unresolved shape/layout)."
         )
@@ -73,7 +73,10 @@ def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
         msg = f"Cannot load ragged output `{name}` from an incomplete run (missing cells)."
         raise ValueError(msg)
     data = np.ma.getdata(loaded)
-    return RaggedArray.from_rows(data) if info.rows else RaggedArray._from_layout(data, layout)
+    if info.rows:
+        return RaggedArray.from_rows(data)
+    assert layout is not None
+    return RaggedArray._from_layout(data, layout)
 
 
 def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
