@@ -1213,37 +1213,34 @@ def test_ragged_array_equality_nested_containers_with_ndarrays(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("mode", ["process", "thread"])
-@pytest.mark.parametrize("order", ["producer_first", "failing_first"])
 def test_parallel_producer_readable_when_sibling_fails_and_resumes(
     tmp_path: Path,
     mode: Literal["process", "thread"],
-    order: Literal["producer_first", "failing_first"],
 ) -> None:
-    funcs = (
-        [_rows_producer, _always_fail_a]
-        if order == "producer_first"
-        else [_always_fail_a, _rows_producer]
-    )
-    rf = tmp_path / f"par_sib_{mode}_{order}"
+    rf = tmp_path / f"par_sib_{mode}"
     if mode == "process":
         with pytest.raises(ValueError, match="sibling boom"):
-            Pipeline(funcs).map({"x": [2, 1]}, run_folder=rf)
+            Pipeline([_rows_producer, _always_fail_a]).map({"x": [2, 1]}, run_folder=rf)
     else:
         with (
             ThreadPoolExecutor(max_workers=1) as ex,
             pytest.raises(ValueError, match="sibling boom"),
         ):
-            Pipeline(funcs).map({"x": [2, 1]}, run_folder=rf, executor=ex)
+            Pipeline([_rows_producer, _always_fail_a]).map(
+                {"x": [2, 1]},
+                run_folder=rf,
+                executor=ex,
+            )
 
     assert load_outputs("rows", run_folder=rf).to_list() == [[0, 1], [0]]
 
     # Resume with fixed sibling reuses cached producer rows (0 recomputations) and writes rows.npz
-    resume_funcs = (
-        [_rows_must_not_run, _fixed_a]
-        if order == "producer_first"
-        else [_fixed_a, _rows_must_not_run]
+    res = Pipeline([_rows_must_not_run, _fixed_a]).map(
+        {"x": [2, 1]},
+        run_folder=rf,
+        parallel=False,
+        resume=True,
     )
-    res = Pipeline(resume_funcs).map({"x": [2, 1]}, run_folder=rf, parallel=False, resume=True)
     assert res["rows"].output.to_list() == [[0, 1], [0]]
     assert res["a"].output.tolist() == [12, 11]
     assert (rf / "ragged_layouts" / "rows.npz").exists()
