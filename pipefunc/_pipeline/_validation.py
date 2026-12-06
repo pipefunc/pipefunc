@@ -166,11 +166,11 @@ def _is_whole_ragged_consumer(f_out: PipeFunc, f_in: PipeFunc, parameter_name: s
 
 def validate_ragged_mapspecs(functions: list[PipeFunc]) -> None:
     """Validate pipeline-level rules (P1-P6) for ragged arrays."""
+    if not any(f.mapspec is not None and f.mapspec.ragged_group is not None for f in functions):
+        return
     from pipefunc.map._ragged import ragged_info
 
     info = ragged_info([f.mapspec for f in functions if f.mapspec is not None])
-    if not info:
-        return
     output_to_func = {name: f for f in functions for name in at_least_tuple(f.output_name)}
     for f in functions:
         if f.mapspec is not None:
@@ -198,13 +198,9 @@ def _validate_ragged_func(
     has_starred = any(s.ragged_axis is not None for s in f.mapspec.inputs)
     for spec in f.mapspec.inputs:
         if spec.ragged_axis is not None:
-            if spec.name in output_to_func:
-                if output_to_func[spec.name].mapspec is None:
-                    msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{output_to_func[spec.name].__name__}`."
-                    raise ValueError(msg)
-            elif spec.ragged_axis != spec.rank - 1:
-                msg = f"Root ragged input `{spec.name}` cannot have trailing axes (`{spec}`)."
-                raise NotImplementedError(msg)
+            if spec.name in output_to_func and output_to_func[spec.name].mapspec is None:
+                msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{output_to_func[spec.name].__name__}`."
+                raise ValueError(msg)
         elif spec.name in info:
             if has_starred:
                 msg = f"`{f.__name__}` cannot combine a ragged mapped input with reduced `{spec}`."

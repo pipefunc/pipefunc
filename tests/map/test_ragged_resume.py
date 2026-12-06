@@ -60,6 +60,16 @@ def _whole_chunks(chunks: RaggedArray) -> int:
     return chunks.size
 
 
+@pipefunc(output_name="c", mapspec="x[i] -> c[i, j*]")
+def _split_by_len(x: int) -> list[int]:
+    return [10 * x + k for k in range(x)]
+
+
+@pipefunc(output_name="e", mapspec="c[i, j*] -> e[i, j*]")
+def _double_cell(c: int) -> int:
+    return c * 2
+
+
 # ===========================================================================
 # 1. error_handling="continue" tests
 # ===========================================================================
@@ -346,12 +356,157 @@ def test_load_outputs_incomplete_run_raises_value_error(tmp_path: Path) -> None:
 
     # 3. Missing layout file -> ValueError ("layout missing") for both producer and consumer
     (rf / "ragged_layouts" / "chunks.npz").unlink()
-    with pytest.raises(ValueError, match="layout missing"):
+    with pytest.raises(ValueError, match="incomplete run"):
         load_outputs("chunks", run_folder=rf)
-    with pytest.raises(ValueError, match="layout missing"):
+    with pytest.raises(ValueError, match="incomplete run"):
         load_outputs("emb", run_folder=rf)
 
     # RunInfo.load still succeeds cleanly without ragged_layouts dir
     shutil.rmtree(rf / "ragged_layouts")
     ri = RunInfo.load(rf)
     assert ri.ragged_layouts == {}
+
+
+def test_resume_skip_rejects_changed_root_layout_with_same_total(tmp_path: Path) -> None:
+    @pipefunc(output_name="out", mapspec="docs[i, j*] -> out[i, j*]")
+    def _inc(docs: int) -> int:
+        return docs + 1
+
+    p = Pipeline([_inc])
+    rf = tmp_path / "root_skip"
+    p.map({"docs": [[10], [20, 30]]}, run_folder=rf, parallel=False, storage="file_array")
+
+    # Same total length (3), different offsets ([0, 1, 3] vs [0, 2, 3]) must fail even with skip
+    with pytest.raises(ValueError, match="Ragged layout for `docs` does not match"):
+        p.map(
+            {"docs": [[10, 20], [30]]},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+
+
+def test_resume_strict_with_string_ndarray_root(tmp_path: Path) -> None:
+    calls = 0
+
+    @pipefunc(output_name="out", mapspec="docs[i, j*] -> out[i, j*]")
+    def _strlen(docs: str) -> int:
+        nonlocal calls
+        calls += 1
+        return len(docs)
+
+    p = Pipeline([_strlen])
+    rf = tmp_path / "str_root"
+    docs = [np.array(["a", "bb"]), np.array(["ccc"])]
+    r1 = p.map({"docs": docs}, run_folder=rf, parallel=False, storage="file_array")
+    assert calls == 3
+    r2 = p.map(
+        {"docs": docs},
+        run_folder=rf,
+        parallel=False,
+        storage="file_array",
+        resume=True,
+        resume_validation="strict",
+    )
+    assert calls == 3
+    assert r2["out"].output == r1["out"].output
+
+
+@pytest.mark.parametrize("mode", ["serial", "thread", "process", "dict"])
+def test_refused_producer_resume_does_not_mutate_storage(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    p = Pipeline([_split_by_len, _double_cell])
+    rf = tmp_path / f"refused_{mode}"
+    storage = "dict" if mode == "dict" else "file_array"
+    p.map({"x": [1, 1]}, run_folder=rf, parallel=False, storage=storage)
+
+    for f in (rf / "outputs" / "c").glob("*pickle"):
+        f.unlink()
+
+    def _run_resume() -> None:
+        if mode == "thread":
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                p.map(
+                    {"x": [2, 0]},
+                    run_folder=rf,
+                    executor=ex,
+                    storage="file_array",
+                    resume=True,
+                    resume_validation="skip",
+                )
+        elif mode == "process":
+            with ProcessPoolExecutor(max_workers=2) as ex:
+                p.map(
+                    {"x": [2, 0]},
+                    run_folder=rf,
+                    executor=ex,
+                    storage="file_array",
+                    resume=True,
+                    resume_validation="skip",
+                )
+        else:
+            p.map(
+                {"x": [2, 0]},
+                run_folder=rf,
+                parallel=False,
+                storage=storage,
+                resume=True,
+                resume_validation="skip",
+            )
+
+    with pytest.raises(ValueError, match="use `resume=False`"):
+        _run_resume()
+
+    # Incompatible rows [20, 21] and [] must NEVER be written to storage
+    assert list((rf / "outputs" / "c").glob("*pickle")) == []
+    with pytest.raises(ValueError, match="missing cells"):
+        load_outputs("c", run_folder=rf)
+
+
+def test_refused_producer_resume_dynamic_parent_shape_change(tmp_path: Path) -> None:
+    @pipefunc(output_name="x", mapspec="... -> x[i]", internal_shape="?")
+    def _gen(n: int) -> list[int]:
+        return [1] * n
+
+    p = Pipeline([_gen, _split_by_len])
+    rf = tmp_path / "dyn_parent_change"
+    p.map({"n": 2}, run_folder=rf, parallel=False, storage="file_array")
+
+    (rf / "outputs" / "x.cloudpickle").unlink()
+    for f in (rf / "outputs" / "c").glob("*.pickle"):
+        f.unlink()
+
+    with pytest.raises(ValueError, match="use `resume=False`"):
+        p.map(
+            {"n": 3},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            resume=True,
+            resume_validation="skip",
+        )
+    assert list((rf / "outputs" / "c").glob("*.pickle")) == []
+
+
+def test_load_outputs_unresolved_ragged_storage_shape_raises_value_error(tmp_path: Path) -> None:
+    @pipefunc(output_name="scale", mapspec="... -> scale[k]", internal_shape="?")
+    def _fail_scale() -> list[int]:
+        msg = "scale boom"
+        raise RuntimeError(msg)
+
+    @pipefunc(output_name="emb", mapspec="docs[i, j*], scale[k] -> emb[i, j*, k]")
+    def _emb(docs: int, scale: int) -> int:
+        return docs * scale
+
+    p = Pipeline([_fail_scale, _emb])
+    rf = tmp_path / "unresolved_ragged"
+    with pytest.raises(RuntimeError, match="scale boom"):
+        p.map({"docs": [[1, 2], [3]]}, run_folder=rf, parallel=False, storage="file_array")
+
+    # Root layout exists on disk, but `emb` storage shape is still unresolved -> ValueError (not AssertionError)
+    with pytest.raises(ValueError, match="incomplete run"):
+        load_outputs("emb", run_folder=rf)

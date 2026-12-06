@@ -1119,7 +1119,7 @@ def _run_iteration_and_process(
     map_error_info: dict[str, ErrorInfo] | None = None,
     return_results: bool = True,
     force_dump: bool = False,
-    postprocess: Callable[[tuple[Any, ...]], tuple[Any, ...]] | None = None,
+    postprocess: Callable[[tuple[Any, ...], int], tuple[Any, ...]] | None = None,
 ) -> tuple[Any, ...]:
     if error_handling == "raise":
         # Hot-path for default raise mode: avoid continue-mode scaffolding.
@@ -1146,7 +1146,7 @@ def _run_iteration_and_process(
     output = _get_or_set_cache(func, selected_kwargs, cache, ctx, error_handling)
     outputs = _pick_output(func, output, error_handling)
     if postprocess is not None:
-        outputs = postprocess(outputs)
+        outputs = postprocess(outputs, index)
     has_dumped = _update_array(
         func,
         arrays,
@@ -1350,7 +1350,7 @@ def _prepare_submit_map_spec(
         else None
     )
     postprocess, lengths = (
-        prepare_producer(func.mapspec, shape, mask)
+        prepare_producer(func.mapspec, shape, mask, run_info)
         if func.mapspec.is_ragged_producer
         else (None, None)
     )

@@ -9,7 +9,7 @@ import functools
 import itertools
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -48,6 +48,7 @@ class ArraySpec:
 
     name: str
     axes: tuple[str | None, ...]
+    _ragged_axis: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if "." in self.name:
@@ -61,39 +62,40 @@ class ArraySpec:
         elif not self.name.isidentifier():
             msg = f"Array name '{self.name}' is not a valid Python identifier"
             raise ValueError(msg)
-        starred: list[int] = []
+        for i in self.axes:
+            if not (i is None or i.isidentifier()):
+                self._init_ragged_axis()
+                break
+
+    def _init_ragged_axis(self) -> None:
+        ragged_axis: int | None = None
         for idx, i in enumerate(self.axes):
-            if i is None:
+            if i is None or i.isidentifier():
                 continue
-            if i.endswith("*"):
-                if not i[:-1].isidentifier():
-                    msg = f"Index name '{i}' is not a valid Python identifier."
-                    raise ValueError(msg)
-                starred.append(idx)
-            elif not i.isidentifier():
+            if i.endswith("*") and i[:-1].isidentifier():
+                if ragged_axis is not None:
+                    msg = f"Nested ragged axes are not supported in `{self}`."
+                    raise NotImplementedError(msg)
+                ragged_axis = idx
+            else:
                 msg = f"Index name '{i}' is not a valid Python identifier."
                 raise ValueError(msg)
-        if len(starred) > 1:
-            msg = f"Nested ragged axes are not supported in `{self}`."
+        assert ragged_axis is not None
+        object.__setattr__(self, "_ragged_axis", ragged_axis)
+        if ragged_axis == 0:
+            msg = f"Ragged axis `{self.axes[0]}` in `{self}` requires at least one parent axis."
+            raise ValueError(msg)
+        if any(ax is None for ax in self.axes[:ragged_axis]):
+            msg = f"Slicing (':') a parent axis left of ragged axis in `{self}` is not supported."
             raise NotImplementedError(msg)
-        if starred:
-            k = starred[0]
-            if k == 0:
-                msg = f"Ragged axis `{self.axes[0]}` in `{self}` requires at least one parent axis."
-                raise ValueError(msg)
-            if any(ax is None for ax in self.axes[:k]):
-                msg = (
-                    f"Slicing (':') a parent axis left of ragged axis in `{self}` is not supported."
-                )
-                raise NotImplementedError(msg)
+        if len(self.indices) != len(set(self.indices)):
+            msg = f"Repeated axis in ragged array spec `{self}` is not supported."
+            raise ValueError(msg)
 
     @property
     def ragged_axis(self) -> int | None:
         """Return the axis index of the ragged axis, or ``None``."""
-        for k, x in enumerate(self.axes):
-            if x is not None and x.endswith("*"):
-                return k
-        return None
+        return self._ragged_axis
 
     def __str__(self) -> str:
         indices = (":" if x is None else x for x in self.axes)
@@ -165,29 +167,45 @@ class MapSpec:
     _is_generated: bool = False
 
     def __post_init__(self) -> None:
-        if any(x is None for o in self.outputs for x in o.axes):
-            msg = "Output array must have all axes indexed (no ':')."
-            raise ValueError(msg)
+        has_ragged = False
+        for o in self.outputs:
+            if None in o.axes:
+                msg = "Output array must have all axes indexed (no ':')."
+                raise ValueError(msg)
+            if o._ragged_axis is not None:
+                has_ragged = True
+        if not has_ragged:
+            for x in self.inputs:
+                if x._ragged_axis is not None:
+                    has_ragged = True
+                    break
 
         input_indices: set[str] = {index for x in self.inputs for index in x.indices}
-        self._validate_ragged(input_indices)
+        if has_ragged:
+            self._validate_ragged(input_indices)
+            first_nr = tuple(ax for ax in self.outputs[0].indices if not ax.endswith("*"))
+            same_outputs = all(
+                tuple(ax for ax in x.indices if not ax.endswith("*")) == first_nr
+                for x in self.outputs[1:]
+            )
+            output_indices = {i for x in self.outputs for i in x.indices}
+        else:
+            first_axes = self.outputs[0].axes
+            same_outputs = len(self.outputs) == 1 or all(
+                x.axes == first_axes for x in self.outputs[1:]
+            )
+            output_indices = set(first_axes)  # type: ignore[arg-type]
 
-        def _non_ragged(spec: ArraySpec) -> tuple[str, ...]:
-            return tuple(ax for ax in spec.indices if not ax.endswith("*"))
-
-        if not all(_non_ragged(x) == _non_ragged(self.outputs[0]) for x in self.outputs[1:]):
+        if not same_outputs:
             msg = "All output arrays must have identical indices."
             raise ValueError(msg)
 
-        output_indices = {i for x in self.outputs for i in x.indices}
         if unused_indices := input_indices - output_indices:
             msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
             raise ValueError(msg)
 
     def _validate_ragged(self, input_indices: set[str]) -> None:
-        starred = [x for x in (*self.inputs, *self.outputs) if x.ragged_axis is not None]
-        if not starred:
-            return
+        starred = [x for x in (*self.inputs, *self.outputs) if x._ragged_axis is not None]
         groups = {x.axes[: x.ragged_axis + 1] for x in starred if x.ragged_axis is not None}
         if len(groups) > 1:
             msg = "All ragged arrays in a MapSpec must share the same parent axes and ragged axis."
@@ -275,9 +293,10 @@ class MapSpec:
     @property
     def output_indices(self) -> tuple[str, ...]:
         """Return the index names of the output array."""
-        for o in self.outputs:
-            if o.ragged_axis is not None:
-                return o.indices
+        if len(self.outputs) > 1:
+            for o in self.outputs:
+                if o._ragged_axis is not None:
+                    return o.indices
         return self.outputs[0].indices  # All outputs have the same indices
 
     @functools.cached_property

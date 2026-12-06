@@ -15,6 +15,7 @@ from pipefunc.helpers import FileValue
 
 from ._result import DirectValue
 from ._run_info import RunInfo
+from ._shapes import shape_is_resolved
 from ._storage_array._base import StorageBase
 
 if TYPE_CHECKING:
@@ -62,8 +63,10 @@ def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
 
     info = run_info.ragged[name]
     layout = run_info.ragged_layouts.get(info.source)
-    if layout is None:
-        msg = f"Cannot load ragged output `{name}` from an incomplete run (layout missing)."
+    if layout is None or not shape_is_resolved(run_info.resolved_shapes[name]):
+        msg = (
+            f"Cannot load ragged output `{name}` from an incomplete run (unresolved shape/layout)."
+        )
         raise ValueError(msg)
     loaded = maybe_load_data(raw)
     if np.ma.is_masked(loaded):

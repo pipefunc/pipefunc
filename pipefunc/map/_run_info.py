@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     from ._types import ShapeDict, ShapeTuple, UserShapeDict
 
 
+_EMPTY_RAGGED: dict[str, RaggedInfo] = {}
+
+
 @dataclass(frozen=True, eq=True)
 class RunInfo:
     """Information about a ``pipeline.map()`` run.
@@ -68,6 +71,11 @@ class RunInfo:
     ragged_layouts: dict[str, RaggedLayout] = field(default_factory=dict, compare=False, repr=False)
 
     def __post_init__(self) -> None:
+        for ms in self.mapspecs_as_strings:
+            if "*" in ms:
+                break
+        else:
+            object.__setattr__(self, "ragged", _EMPTY_RAGGED)
         if self.run_folder is None:
             return
         self.dump()
@@ -95,22 +103,37 @@ class RunInfo:
         resume = _handle_cleanup_deprecation(cleanup, resume, warning=True)
         storage, run_folder = _resolve_storage_and_run_folder(run_folder, storage)
         internal_shapes = _construct_internal_shapes(internal_shapes, pipeline)
-        inputs, layouts = _normalize_ragged_inputs(pipeline, inputs)
+        mapspecs_as_strings = pipeline.mapspecs_as_strings
+        has_ragged = False
+        for ms in mapspecs_as_strings:
+            if "*" in ms:
+                has_ragged = True
+                break
+        if has_ragged:
+            inputs, layouts = _normalize_ragged_inputs(pipeline, inputs)
+        else:
+            for v in inputs.values():
+                if isinstance(v, RaggedArray):
+                    _normalize_ragged_inputs(pipeline, inputs)
+                    break
+            layouts = {}
         if run_folder is not None:
             if not resume:
                 _cleanup_run_folder(run_folder)
             else:
-                _compare_to_previous_run_info(
+                old_layouts = _compare_to_previous_run_info(
                     pipeline,
                     run_folder,
                     inputs,
                     internal_shapes,
                     resume_validation,
                     error_handling,
+                    layouts,
                 )
+                layouts = {**old_layouts, **layouts}
         _check_inputs(pipeline, inputs)
         _maybe_inputs_to_disk_for_slurm(pipeline, inputs, run_folder, executor)
-        shapes, masks = map_shapes(pipeline, inputs, internal_shapes)
+        shapes, masks = map_shapes(pipeline, inputs, internal_shapes, has_ragged=has_ragged)
         resolved_shapes = shapes.copy()
         return cls(
             inputs=inputs,
@@ -120,7 +143,7 @@ class RunInfo:
             resolved_shapes=resolved_shapes,
             internal_shapes=internal_shapes,
             shape_masks=masks,
-            mapspecs_as_strings=pipeline.mapspecs_as_strings,
+            mapspecs_as_strings=mapspecs_as_strings,
             run_folder=run_folder,
             storage=storage,
             error_handling=error_handling,
@@ -301,22 +324,14 @@ class RunInfo:
         layout: RaggedLayout,
         store: dict[str, StoreType],
     ) -> None:
-        previous = self.ragged_layouts.get(name)
-        lp = None if self.run_folder is None else self.run_folder / "ragged_layouts" / f"{name}.npz"
-        if previous is None and lp is not None and lp.exists():
-            previous = RaggedLayout.load(lp)
-        if previous is not None and previous != layout:
-            msg = (
-                f"The ragged layout of `{name}` changed since the previous run; use `resume=False`."
-            )
-            raise ValueError(msg)
+        existed = name in self.ragged_layouts
         self.ragged_layouts[name] = layout
         internal: ShapeDict = {
             k: internal_shape_from_mask(s, self.shape_masks[k])
             for k, s in self.resolved_shapes.items()
             if not isinstance(k, tuple)
         }
-        self._resolve_unresolved(store, internal, force_dump=previous is None)
+        self._resolve_unresolved(store, internal, force_dump=not existed)
 
     def _resolve_unresolved(
         self,
@@ -564,9 +579,10 @@ def _compare_to_previous_run_info(
     internal_shapes: UserShapeDict | None = None,
     resume_validation: Literal["auto", "strict", "skip"] = "auto",
     error_handling: Literal["raise", "continue"] = "raise",
-) -> None:  # pragma: no cover
+    ragged_layouts: dict[str, RaggedLayout] | None = None,
+) -> dict[str, RaggedLayout]:  # pragma: no cover
     if not RunInfo.path(run_folder).is_file():
-        return
+        return {}
     try:
         old = RunInfo.load(run_folder)
     except Exception as e:  # noqa: BLE001
@@ -593,26 +609,49 @@ def _compare_to_previous_run_info(
     if shapes != old.shapes:
         msg = "Shapes do not match previous run, cannot use `resume=True`."
         raise ValueError(msg)
+    if ragged_layouts:
+        for name, layout in ragged_layouts.items():
+            if old.ragged_layouts.get(name) != layout:
+                msg = f"Ragged layout for `{name}` does not match previous run, cannot use `resume=True`."
+                raise ValueError(msg)
 
     # Skip input/default validation if requested
     if resume_validation == "skip":
-        return
+        return old.ragged_layouts
 
     # Validate inputs
     if not _validate_dict_equality("inputs", inputs, old.inputs, resume_validation, verbose=True):
-        return
+        return old.ragged_layouts
 
     # Validate defaults
     _validate_dict_equality("defaults", pipeline.defaults, old.defaults, resume_validation)
+    return old.ragged_layouts
 
 
 def _normalize_ragged_inputs(
     pipeline: Pipeline,
     inputs: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, RaggedLayout]]:
-    info = ragged_info(pipeline.mapspecs())
+    mapspecs = pipeline.mapspecs()
+    info = ragged_info(mapspecs)
+    for name, value in inputs.items():
+        if isinstance(value, RaggedArray) and name in pipeline.mapspec_names and name not in info:
+            msg = (
+                f"Passing `RaggedArray` for non-starred mapspec input `{name}` "
+                "(e.g. reducer-only subpipeline) is not supported."
+            )
+            raise NotImplementedError(msg)
     if not info:
         return inputs, {}
+    for spec in mapspecs:
+        for x in spec.inputs:
+            if (
+                x.ragged_axis is not None
+                and x.name not in pipeline.all_output_names
+                and x.ragged_axis != x.rank - 1
+            ):
+                msg = f"Root ragged input `{x.name}` cannot have trailing axes (`{x}`)."
+                raise NotImplementedError(msg)
     normalized = dict(inputs)
     layouts: dict[str, RaggedLayout] = {}
     for name, item in info.items():

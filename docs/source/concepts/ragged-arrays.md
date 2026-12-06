@@ -80,13 +80,15 @@ print(chunks.to_list())  # [['hello', 'world'], [], ['ragged', 'arrays']]
 ```python
 import awkward as ak
 
-ak_arr = ak.unflatten(chunks.values, chunks.lengths)
+emb: RaggedArray = results["emb"].output
+ak_emb = ak.unflatten(emb.astype(int).values, emb.lengths)       # typed ndarray
+ak_chunks = ak.unflatten(chunks.values.tolist(), chunks.lengths)  # dtype=object
 ```
 
 ## Execution, Persistence, and Error Handling
 
 Ragged pipelines work across all six storage backends (`dict`, `file_array`,
-`shared_memory_dict`, `zarr`, `zarr_memory`, `zarr_shared_memory`), sequential
+`shared_memory_dict`, `zarr_file_array`, `zarr_memory`, `zarr_shared_memory`), sequential
 and parallel executors (thread/process pools), `chunksizes`, `map_async`,
 generation and eager scheduling, `cache=True`, progress tracking, `resume=True`,
 `load_outputs`, `load_all_outputs`, and `ResultDict.type_cast`.
@@ -109,8 +111,8 @@ reducers, and whole-array functions.
 | Leading broadcast axes (`s[k], a[i, j*] -> o[k, i, j*]`) or internal axes after `*` | `NotImplementedError` |
 | Partial parent slices (`a[:, j*]`, `emb[:, :]`, `mp[i, :, :]`) or reduced ragged input in a ragged consumer | `NotImplementedError` |
 | Nested ragged axes (`a[i, j*, k*]`) or multiple ragged groups in one `mapspec` | `NotImplementedError` |
-| Zero-parent ragged (`c[j*]`), plain `j` mixed with `j*`, or ragged input from a non-mapspec function | `ValueError` |
-| Ragged roots with trailing axes, or from defaults / bound values | `NotImplementedError` |
+| Zero-parent ragged (`c[j*]`), repeated axes on starred arrays (`d[i, j*, i]`), plain `j` mixed with `j*`, or non-mapspec ragged source | `ValueError` |
+| Ragged roots with trailing axes, from defaults / bound values, or reducer-only `auto_subpipeline` with `RaggedArray` | `NotImplementedError` |
 | Mismatched layouts in one consumer, mismatched multi-output lengths, non-sequence producer rows | `ValueError` / `TypeError` |
 | `to_xarray`, `to_dataframe`, `load_xarray_dataset`, `load_dataframe`, `adaptive.create_learners` | `NotImplementedError` |
 | `Pipeline.add_mapspec_axis` or callable map-scope `resources` on ragged pipelines | `NotImplementedError` |

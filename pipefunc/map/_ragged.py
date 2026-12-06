@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from pipefunc._pipeline._types import OUTPUT_TYPE
 
-    from ._mapspec import MapSpec
+    from ._mapspec import ArraySpec, MapSpec
     from ._types import ShapeTuple
 
 _ERROR_TYPES = (ErrorSnapshot, PropagatedErrorSnapshot)
@@ -137,13 +137,10 @@ class RaggedArray:
             msg = "`lengths` must be at least 1-dimensional."
             raise ValueError(msg)
         layout = RaggedLayout.from_lengths(lengths_arr.shape, lengths_arr)
-        if isinstance(values, np.ndarray):
-            arr = values
-        else:
-            try:
-                arr = np.asarray(values)
-            except ValueError:
-                arr = as_row(values)
+        try:
+            arr = values if isinstance(values, np.ndarray) else np.asarray(values)
+        except ValueError:
+            arr = as_row(values)
         if arr.ndim < 1 or arr.shape[0] != layout.total:
             msg = f"`values` must be >= 1-D with first axis {layout.total}, got {arr.shape}."
             raise ValueError(msg)
@@ -172,24 +169,18 @@ class RaggedArray:
         return cls._from_flat_rows(parent_shape, rows)
 
     @classmethod
-    def from_rows(
-        cls,
-        rows: np.ndarray,
-        parent_shape: tuple[int, ...] | None = None,
-    ) -> RaggedArray:
+    def from_rows(cls, rows: np.ndarray) -> RaggedArray:
         data = np.ma.getdata(rows)
-        return cls._from_flat_rows(parent_shape or data.shape, list(data.ravel()))
+        return cls._from_flat_rows(data.shape, list(data.ravel()))
 
     @classmethod
     def _from_flat_rows(cls, parent_shape: tuple[int, ...], flat: list[Any]) -> RaggedArray:
         lengths = [1 if isinstance(r, _ERROR_TYPES) else len(r) for r in flat]
         layout = RaggedLayout.from_lengths(parent_shape, lengths)
-        if (
-            flat
-            and all(isinstance(r, np.ndarray) and r.dtype != object for r in flat)
-            and len({r.shape[1:] for r in flat}) == 1
-        ):
-            return cls._from_layout(np.concatenate(flat, axis=0), layout)
+        if flat and all(isinstance(r, np.ndarray) and r.dtype != object for r in flat):
+            ref = [r for r in flat if r.shape[0] > 0] or flat
+            if len({(r.dtype, r.shape[1:]) for r in ref}) == 1:
+                return cls._from_layout(np.concatenate(ref, axis=0), layout)
         values = np.empty(layout.total, dtype=object)
         pos = 0
         for r in flat:
@@ -314,7 +305,9 @@ def _values_equal(a: np.ndarray, b: np.ndarray) -> bool:
     if a.shape != b.shape:
         return False
     if object not in (a.dtype, b.dtype):
-        return bool(np.array_equal(a, b, equal_nan=True))
+        ak, bk = a.dtype.kind, b.dtype.kind
+        nan_ok = ak in "fcMm" and (bk in "fc" if ak in "fc" else bk == ak)
+        return bool(np.array_equal(a, b, equal_nan=nan_ok))
     for x, y in zip(a.flat, b.flat):
         if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
             if not (
@@ -385,13 +378,24 @@ def view_shapes(
             out[x.name] = (tot, *trailing) if flat_form else (*p_shape, tot, *trailing)
         elif parents & set(x.axes):
             assert group is not None
-            x.validate(shapes[x.name])
-            for axis, dim in zip(x.axes, shapes[x.name]):
-                if axis in parents:
-                    expected = parent_dims[group.index(axis)]
-                    if dim != "?" and expected not in ("?", dim):
-                        msg = f"Dimension mismatch for `{x.name}` along `{axis}`: expected {expected}, got {dim}."
-                        raise ValueError(msg)
+            validate_parent_dims(x, shapes[x.name], group, parent_dims)
             rest = tuple(d for a, d in zip(x.axes, shapes[x.name]) if a not in parents)
             out[x.name] = (total, *rest)
     return out
+
+
+def validate_parent_dims(
+    spec: ArraySpec,
+    shape: ShapeTuple,
+    group: tuple[str, ...],
+    parent_dims: ShapeTuple,
+) -> None:
+    """Validate that a parent-joined input's shape matches the ragged parent dimensions."""
+    spec.validate(shape)
+    parents = group[:-1]
+    for axis, dim in zip(spec.axes, shape):
+        if axis in parents:
+            expected = parent_dims[parents.index(axis)]
+            if dim != "?" and expected not in ("?", dim):
+                msg = f"Dimension mismatch for `{spec.name}` along `{axis}`: expected {expected}, got {dim}."
+                raise ValueError(msg)

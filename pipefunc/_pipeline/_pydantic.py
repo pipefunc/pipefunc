@@ -43,10 +43,17 @@ def pipeline_to_pydantic(pipeline: Pipeline, model_name: str = "InputModel") -> 
     defaults = pipeline.defaults
     parameter_annotations = {}
     root_args = pipeline.root_args()
+    mapspecs = pipeline.mapspecs()
+    ragged_roots = {s.name for m in mapspecs for s in m.inputs if s.ragged_axis is not None}
     field_definitions = {}
     for p in root_args:
         for f in pipeline.functions:
             if p not in f.parameters:
+                continue
+            if p in ragged_roots and (
+                f.mapspec is None
+                or not any(s.name == p and s.ragged_axis is not None for s in f.mapspec.inputs)
+            ):
                 continue
             if p not in f.parameter_annotations:
                 msg = (
@@ -55,13 +62,13 @@ def pipeline_to_pydantic(pipeline: Pipeline, model_name: str = "InputModel") -> 
                 )
                 warnings.warn(msg, stacklevel=2)
             parameter_annotations[p] = f.parameter_annotations.get(p, Any)
-    mapspecs = pipeline.mapspecs()
     for p in root_args:
         type_annotation = parameter_annotations.get(p, Any)
         type_annotation = _maybe_ndarray_type_annotation_from_mapspec(
             p,
             type_annotation,
             mapspecs,
+            is_ragged=p in ragged_roots,
         )
         description = None if doc is None else "\n".join(doc.parameters.get(p, []))
         default = defaults.get(p, ...)
@@ -93,15 +100,15 @@ def _maybe_ndarray_type_annotation_from_mapspec(
     parameter_name: str,
     type_annotation: Any,
     mapspecs: list[MapSpec],
+    *,
+    is_ragged: bool = False,
 ) -> Any:
     array_spec = _select_array_spec(parameter_name, mapspecs)
     if array_spec is None:
         return type_annotation
     ndim = len(array_spec.axes)
     list_type = _nested_list_type(ndim, type_annotation)
-    if any(
-        s.ragged_axis is not None for m in mapspecs for s in m.inputs if s.name == parameter_name
-    ):
+    if is_ragged:
         return list_type
     from pydantic import AfterValidator
     from pydantic.functional_serializers import PlainSerializer

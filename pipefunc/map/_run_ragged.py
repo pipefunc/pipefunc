@@ -10,7 +10,7 @@ import numpy as np
 
 from pipefunc._utils import at_least_tuple
 
-from ._ragged import _ERROR_TYPES, RaggedArray, RaggedLayout, as_row
+from ._ragged import _ERROR_TYPES, RaggedArray, RaggedLayout, as_row, validate_parent_dims
 from ._shapes import external_shape_from_mask
 
 if TYPE_CHECKING:
@@ -40,10 +40,13 @@ class RaggedView:
         return {**self.__dict__, "_last": None}
 
     def _row(self, p: int) -> Any:
-        if self._last is None or self._last[0] != p:
+        last = self._last
+        if last is None or last[0] != p:
             idx = tuple(int(i) for i in np.unravel_index(p, self.layout.parent_shape))
-            self._last = (p, self.source[idx])
-        return self._last[1]
+            row = self.source[idx]
+            self._last = (p, row)
+            return row
+        return last[1]
 
     def __getitem__(self, key: Any) -> Any:
         key = key if isinstance(key, tuple) else (key,)
@@ -124,18 +127,41 @@ def wrap_inputs(func: PipeFunc, kwargs: dict[str, Any], run_info: RunInfo) -> No
             and set(group[:-1]) & set(by_name[p].axes)
         ):
             assert layout is not None
+            validate_parent_dims(
+                by_name[p],
+                run_info.resolved_shapes[p],
+                group,
+                layout.parent_shape,
+            )
             positions = tuple(group.index(a) if a in group[:-1] else None for a in by_name[p].axes)
             kwargs[p] = ParentView(value, layout, positions)
 
 
-def rows_postprocess(outputs: tuple[Any, ...], positions: tuple[int, ...]) -> tuple[Any, ...]:
-    """Canonicalize producer rows and enforce equal per-parent lengths across ragged outputs."""
+def rows_postprocess(
+    outputs: tuple[Any, ...],
+    index: int,
+    positions: tuple[int, ...],
+    expected_lengths: npt.NDArray[np.int64] | None,
+    source: str,
+) -> tuple[Any, ...]:
+    """Canonicalize producer rows and enforce equal / resumed per-parent lengths."""
     out = list(outputs)
-    for k in positions:
-        out[k] = as_row(out[k])
-    lengths = {1 if isinstance(out[k], _ERROR_TYPES) else len(out[k]) for k in positions}
-    if len(lengths) > 1:
-        msg = f"Ragged outputs sharing an axis returned different lengths: {sorted(lengths)}."
+    err = next((out[k] for k in positions if isinstance(out[k], _ERROR_TYPES)), None)
+    if err is not None:
+        for k in positions:
+            if not isinstance(out[k], _ERROR_TYPES):
+                out[k] = err
+        length = 1
+    else:
+        for k in positions:
+            out[k] = as_row(out[k])
+        lengths = {len(out[k]) for k in positions}
+        if len(lengths) > 1:
+            msg = f"Ragged outputs sharing an axis returned different lengths: {sorted(lengths)}."
+            raise ValueError(msg)
+        length = next(iter(lengths))
+    if expected_lengths is not None and length != int(expected_lengths[index]):
+        msg = f"The ragged layout of `{source}` changed since the previous run; use `resume=False`."
         raise ValueError(msg)
     return tuple(out)
 
@@ -144,19 +170,31 @@ def prepare_producer(
     mapspec: MapSpec,
     shape: ShapeTuple,
     mask: tuple[bool, ...],
+    run_info: RunInfo,
 ) -> tuple[functools.partial[tuple[Any, ...]], npt.NDArray[np.int64]]:
     """Create the row postprocessor and per-parent length buffer for a ragged producer."""
     positions = tuple(k for k, o in enumerate(mapspec.outputs) if o.ragged_axis is not None)
-    post = functools.partial(rows_postprocess, positions=positions)
-    n_parents = math.prod(int(d) for d in external_shape_from_mask(shape, mask))
-    return post, np.zeros(n_parents, dtype=np.int64)
+    source = mapspec.outputs[positions[0]].name
+    ext_shape = tuple(int(d) for d in external_shape_from_mask(shape, mask))
+    prev = run_info.ragged_layouts.get(source)
+    if prev is not None and prev.parent_shape != ext_shape:
+        msg = f"The ragged layout of `{source}` changed since the previous run; use `resume=False`."
+        raise ValueError(msg)
+    expected_lengths = None if prev is None else prev.lengths.ravel()
+    post = functools.partial(
+        rows_postprocess,
+        positions=positions,
+        expected_lengths=expected_lengths,
+        source=source,
+    )
+    return post, np.zeros(math.prod(ext_shape), dtype=np.int64)
 
 
 def row_length(mapspec: MapSpec, outputs: Sequence[Any]) -> int:
     """Return the row length of the first ragged output (1 for error sentinels)."""
     pos = next(k for k, o in enumerate(mapspec.outputs) if o.ragged_axis is not None)
     o = outputs[pos]
-    return int(o.shape[0]) if hasattr(o, "shape") else 1
+    return int(o.shape[0]) if hasattr(o, "shape") and o.shape else 1
 
 
 def finish_ragged(

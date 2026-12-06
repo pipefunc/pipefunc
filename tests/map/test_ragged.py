@@ -316,6 +316,33 @@ def test_ragged_array_from_nested_and_equality() -> None:
     assert (r1 == [[1, 2], [], [3]]) is False
 
 
+def test_ragged_array_equality_dtypes_and_mixed_rows() -> None:
+    # String/unicode and datetime64 equality (no TypeError on NumPy 2.x)
+    rs1 = RaggedArray.from_nested([np.array(["a", "b"]), np.array(["c"])])
+    rs2 = RaggedArray.from_nested([np.array(["a", "b"]), np.array(["c"])])
+    rs3 = RaggedArray.from_nested([np.array(["a", "x"]), np.array(["c"])])
+    assert rs1.dtype.kind == "U"
+    assert rs1 == rs2
+    assert rs1 != rs3
+    rdt1 = RaggedArray(np.array([np.datetime64("2025-01-01"), np.datetime64("NaT", "D")]), [2])
+    rdt2 = RaggedArray(np.array([np.datetime64("2025-01-01"), np.datetime64("NaT", "D")]), [2])
+    assert rdt1 == rdt2
+
+    # Mixed-dtype ndarray rows fall back to dtype=object without coercion; empty rows don't coerce
+    r_int_str = RaggedArray.from_nested([np.array([1]), np.array(["a"])])
+    assert r_int_str.dtype == object
+    assert r_int_str.to_list() == [[1], ["a"]]
+    assert isinstance(r_int_str[0][0], int | np.integer)
+    r_sign = RaggedArray.from_nested(
+        [np.array([1], dtype=np.int64), np.array([2], dtype=np.uint64)],
+    )
+    assert r_sign.dtype == object
+    assert r_sign.to_list() == [[1], [2]]
+    r_with_empty = RaggedArray.from_nested([np.array([1, 2], dtype=np.int64), np.array([])])
+    assert r_with_empty.dtype == np.int64
+    assert r_with_empty.to_list() == [[1, 2], []]
+
+
 # ===========================================================================
 # 2. MapSpec & ArraySpec grammar, lowering, and A1-A3 / M1-M5 rules
 # ===========================================================================
@@ -323,6 +350,8 @@ def test_ragged_array_from_nested_and_equality() -> None:
 
 def test_mapspec_ragged_parsing_properties_and_lowering() -> None:
     # Non-ragged mapspec: lowered returns self
+    assert pickle.loads(pickle.dumps(ArraySpec("a", ("i", "j*")))).ragged_axis == 1  # noqa: S301
+
     reg = MapSpec.from_string("x[i] -> y[i]")
     assert reg.ragged_group is None
     assert not reg.is_ragged_producer
@@ -405,6 +434,8 @@ def test_mapspec_ragged_parsing_properties_and_lowering() -> None:
         # Existing output checks preserved for multi-output
         ("x[i] -> a[i], b[:]", ValueError, "no ':'"),
         ("a[i, j*], s[k] -> e1[i, j*, k], e2[i, j*]", ValueError, "identical indices"),
+        ("c[i, j*], meta[i] -> d[i, j*, i]", ValueError, "Repeated axis"),
+        ("a[i, i, j*] -> b[i, i, j*]", ValueError, "Repeated axis"),
     ],
 )
 def test_mapspec_ragged_validation_errors(
@@ -900,6 +931,26 @@ def test_pydantic_nested_list_roots() -> None:
     assert res["y"].output.to_list() == [[1, 2], [], [3]]
     assert res["s"].output.tolist() == [3, 0, 3]
 
+    # Whole-array (RaggedArray) and reducer (np.ndarray) consumers must not override
+    # the starred consumer's element annotation regardless of function order
+    @pipefunc_decorator(output_name="whole")
+    def _whole(docs: RaggedArray) -> int:
+        return docs.size
+
+    @pipefunc_decorator(output_name="cnt", mapspec="docs[i, :] -> cnt[i]")
+    def _red(docs: np.ndarray) -> int:
+        return len(docs)
+
+    for funcs in (
+        [_strlen, _whole],
+        [_whole, _strlen],
+        [_strlen, _red],
+        [_red, _strlen],
+    ):
+        m_cls = Pipeline(list(funcs)).pydantic_model()  # type: ignore[arg-type]
+        inst = m_cls(docs=[["a", "bb"], ["ccc"]])
+        assert inst.docs == [["a", "bb"], ["ccc"]]
+
 
 # ===========================================================================
 # 4. Strict v1 rejections & guards (Table 5.2 and Rules P1-P6)
@@ -954,13 +1005,26 @@ def test_pipeline_level_rules_p1_to_p6() -> None:
     with pytest.raises(NotImplementedError, match="cannot combine a ragged mapped input"):
         Pipeline([_split, _other, _bad_combo])
 
-    # P4: ragged root with trailing axes
+    # P4: ragged root with trailing axes rejected on final run graph,
+    # while valid out-of-order trailing-axis pipelines build and execute cleanly
     @pipefunc_decorator(output_name="y", mapspec="docs[i, j*, k] -> y[i, j*, k]")
     def _bad_root(docs: int) -> int:
         return docs
 
     with pytest.raises(NotImplementedError, match="trailing axes"):
-        Pipeline([_bad_root])
+        Pipeline([_bad_root]).map({"docs": [[1]]}, parallel=False, storage="dict")
+
+    @pipefunc_decorator(output_name="o", mapspec="chunks[i, j*], scale[k] -> o[i, j*, k]")
+    def _bcast(chunks: int, scale: int) -> int:
+        return chunks * scale
+
+    @pipefunc_decorator(output_name="q", mapspec="o[i, j*, :] -> q[i, j*]")
+    def _red_t(o: np.ndarray) -> int:
+        return int(sum(o))
+
+    p_ooo = Pipeline([_red_t, _bcast, _split])
+    r_ooo = p_ooo.map({"x": [2, 1], "scale": [1, 10]}, parallel=False, storage="dict")
+    assert r_ooo["q"].output.to_list() == [[220, 231], [110]]
 
     # P5 (Gap G7): callable map-scope resources on function with ragged input
     @pipefunc_decorator(
@@ -1114,3 +1178,108 @@ def test_adaptive_create_learners_guard(tmp_path: Path) -> None:
     p = Pipeline([_split, _embed])
     with pytest.raises(NotImplementedError, match="create_learners"):
         create_learners(p, {"x": [2, 1]}, run_folder=tmp_path)
+
+
+def test_dynamic_parent_join_dimension_mismatch_raises() -> None:
+    @pipefunc_decorator(output_name="meta", mapspec="... -> meta[i]", internal_shape="?")
+    def _make_meta(n: int) -> list[int]:
+        return [10 * (k + 1) for k in range(n)]
+
+    @pipefunc_decorator(output_name="out", mapspec="docs[i, j*], meta[i] -> out[i, j*]")
+    def _join(docs: int, meta: int) -> int:
+        return docs + meta
+
+    p = Pipeline([_make_meta, _join])
+    ok = p.map({"docs": [[1, 2], [3]], "n": 2}, parallel=False, storage="dict")
+    assert ok["out"].output.to_list() == [[11, 12], [23]]
+
+    # Too long (3 != 2) and too short (1 != 2) both raise ValueError
+    with pytest.raises(ValueError, match="Dimension mismatch for `meta`"):
+        p.map({"docs": [[1, 2], [3]], "n": 3}, parallel=False, storage="dict")
+    with pytest.raises(ValueError, match="Dimension mismatch for `meta`"):
+        p.map({"docs": [[1, 2], [3]], "n": 1}, parallel=False, storage="dict")
+
+
+def test_mixed_dtype_producer_preserves_values_across_consumer_and_result() -> None:
+    @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
+    def _mixed(x: int) -> np.ndarray:
+        return np.array([1]) if x == 0 else np.array(["a"])
+
+    @pipefunc_decorator(output_name="t", mapspec="c[i, j*] -> t[i, j*]")
+    def _kind(c: Any) -> str:
+        return type(c).__name__
+
+    @pipefunc_decorator(output_name="whole")
+    def _whole(c: RaggedArray) -> list[Any]:
+        return c.to_list()
+
+    res = Pipeline([_mixed, _kind, _whole]).map({"x": [0, 1]}, parallel=False, storage="dict")
+    assert res["c"].output.dtype == object
+    assert res["c"].output.to_list() == [[1], ["a"]]
+    assert res["whole"].output == [[1], ["a"]]
+    assert res["t"].output[0][0] != "str"
+
+
+def test_reducer_only_auto_subpipeline_with_ragged_array_rejected() -> None:
+    @pipefunc_decorator(output_name="s", mapspec="chunks[i, :] -> s[i]")
+    def _red(chunks: np.ndarray) -> int:
+        return int(sum(chunks))
+
+    @pipefunc_decorator(output_name="whole")
+    def _whole(chunks: RaggedArray) -> int:
+        return chunks.size
+
+    p = Pipeline([_split, _red])
+    with pytest.raises(NotImplementedError, match="non-starred mapspec input"):
+        p.map(
+            {"chunks": RaggedArray.from_nested([[1, 2], [3]])},
+            auto_subpipeline=True,
+            parallel=False,
+            storage="dict",
+        )
+
+    # Non-mapspec whole-array subpipeline with RaggedArray input still works
+    p_whole = Pipeline([_split, _whole])
+    res = p_whole.map(
+        {"chunks": RaggedArray.from_nested([[1, 2], [3]])},
+        auto_subpipeline=True,
+        parallel=False,
+        storage="dict",
+    )
+    assert res["whole"].output == 3
+
+
+def test_multi_ragged_output_partial_picker_failure_continue_mode() -> None:
+    @pipefunc_decorator(output_name=("a", "b"), mapspec="x[i] -> a[i, j*], b[i, j*]")
+    def _partial_tuple(x: int) -> tuple[Any, ...]:
+        if x == 1:
+            return ([30, 40],)  # default picker succeeds for `a` (len 2), raises IndexError for `b`
+        return ([10, 20], [1, 2])
+
+    @pipefunc_decorator(output_name="ea", mapspec="a[i, j*] -> ea[i, j*]")
+    def _ea(a: int) -> int:
+        return a + 1
+
+    @pipefunc_decorator(output_name="eb", mapspec="b[i, j*] -> eb[i, j*]")
+    def _eb(b: int) -> int:
+        return b + 1
+
+    @pipefunc_decorator(output_name="sb", mapspec="eb[i, :] -> sb[i]")
+    def _sb(eb: np.ndarray) -> int:
+        return int(sum(eb))
+
+    res = Pipeline([_partial_tuple, _ea, _eb, _sb]).map(
+        {"x": [0, 1]},
+        parallel=False,
+        storage="dict",
+        error_handling="continue",
+    )
+    assert res["a"].output[0].tolist() == [10, 20]
+    assert res["b"].output[0].tolist() == [1, 2]
+    assert res["a"].output.lengths.tolist() == [2, 1]
+    assert res["b"].output.lengths.tolist() == [2, 1]
+    assert isinstance(res["a"].output[1][0], ErrorSnapshot)
+    assert isinstance(res["b"].output[1][0], ErrorSnapshot)
+    assert isinstance(res["ea"].output[1][0], PropagatedErrorSnapshot)
+    assert isinstance(res["eb"].output[1][0], PropagatedErrorSnapshot)
+    assert isinstance(res["sb"].output[1], PropagatedErrorSnapshot)
