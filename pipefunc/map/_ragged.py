@@ -285,24 +285,9 @@ class RaggedArray:
         elem_is_equal: Callable[..., bool | None],
         on_error: Literal["return_none", "raise"],
     ) -> bool | None:
-        if (
-            self.layout != other.layout
-            or self.values.dtype != other.values.dtype
-            or self.values.shape != other.values.shape
-        ):
+        if self.layout != other.layout:
             return False
-        if self.values.dtype != object:
-            return _values_equal(self.values, other.values)
-        had_none = False
-        for x, y in zip(self.values.flat, other.values.flat):
-            if isinstance(x, np.void) and isinstance(y, np.void) and x.dtype != y.dtype:
-                return False
-            eq = elem_is_equal(x, y, on_error=on_error)
-            if eq is False:
-                return False
-            if eq is None:
-                had_none = True
-        return None if had_none else True
+        return _strict_values_equal(self.values, other.values, elem_is_equal, on_error)
 
     __hash__ = None  # type: ignore[assignment]
 
@@ -375,6 +360,35 @@ def _elem_equal(x: Any, y: Any) -> bool:
         and math.isnan(x)
         and math.isnan(y)
     )
+
+
+def _strict_values_equal(
+    a: np.ndarray,
+    b: np.ndarray,
+    elem_is_equal: Callable[..., bool | None],
+    on_error: Literal["return_none", "raise"],
+) -> bool | None:
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if a.dtype != object:
+        return _values_equal(a, b)
+    had_none = False
+    for x, y in zip(a.flat, b.flat):
+        if type(x) is not type(y):
+            return False
+        if isinstance(x, np.ndarray):
+            eq = _strict_values_equal(x, y, elem_is_equal, on_error)
+        elif isinstance(x, float | np.floating):
+            eq = bool(x == y or (math.isnan(x) and math.isnan(y)))
+        elif isinstance(x, np.void) and x.dtype != y.dtype:
+            return False
+        else:
+            eq = elem_is_equal(x, y, on_error=on_error)
+        if eq is False:
+            return False
+        if eq is None:
+            had_none = True
+    return None if had_none else True
 
 
 class RaggedInfo(NamedTuple):

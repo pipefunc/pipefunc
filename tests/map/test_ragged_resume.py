@@ -842,6 +842,18 @@ def test_resume_rejects_ragged_root_type_and_dtype_changes(
 
 
 def test_ragged_is_equal_trailing_shape_and_broken_eq_resume(tmp_path: Path) -> None:
+    class _Proxy:
+        def __getattr__(self, name: str) -> Any:
+            msg = f"unexpected attribute lookup: {name}"
+            raise AssertionError(msg)
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _Proxy)
+
+        __hash__ = None  # type: ignore[assignment]
+
+    assert is_equal(_Proxy(), _Proxy()) is True
+    assert is_equal(RaggedArray.from_nested([[], []]), RaggedArray.from_nested([[], []])) is True
     assert is_equal(RaggedArray(np.ones((2, 2)), [2]), RaggedArray(np.ones((2, 3)), [2])) is False
     assert (
         is_equal(RaggedArray(np.array([1, 2]), [1, 1]), RaggedArray(np.array([1, 2]), [2, 0]))
@@ -933,3 +945,108 @@ def test_completed_producer_readable_after_downstream_zip_shape_mismatch(
 
     assert load_outputs("ra", run_folder=rf).to_list() == [[0], [0, 1]]
     assert load_outputs("rb", run_folder=rf).to_list() == [[10], [20]]
+
+
+def test_resume_ragged_object_floats_and_embedded_ndarrays(tmp_path: Path) -> None:
+    modes: tuple[Literal["strict", "auto"], ...] = ("strict", "auto")
+
+    calls = 0
+
+    @pipefunc(output_name="flag", mapspec="docs[i, j*] -> flag[i, j*]")
+    def _flag(docs: float) -> bool:
+        nonlocal calls
+        calls += 1
+        return bool(docs > 1.0)
+
+    p_float = Pipeline([_flag])
+
+    # Unchanged object-stored NaN floats resume cleanly on strict and auto
+    rf_nan = tmp_path / "obj_nan"
+    nan_docs = [[float("nan")], [2.5]]
+    assert p_float.map({"docs": nan_docs}, run_folder=rf_nan, parallel=False)[
+        "flag"
+    ].output.to_list() == [[False], [True]]
+    assert calls == 2
+    for mode in modes:
+        res = p_float.map(
+            {"docs": nan_docs},
+            run_folder=rf_nan,
+            parallel=False,
+            resume=True,
+            resume_validation=mode,
+        )
+        assert res["flag"].output.to_list() == [[False], [True]]
+    assert calls == 2
+
+    # Tiny float perturbation within 1e-9 rel_tol is rejected on strict and auto
+    rf_eps = tmp_path / "obj_eps"
+    p_float.map({"docs": [[1.0], [2.5]]}, run_folder=rf_eps, parallel=False)
+    for mode in modes:
+        with pytest.raises(ValueError, match="do not match previous run"):
+            p_float.map(
+                {"docs": [[1.0000000001], [2.5]]},
+                run_folder=rf_eps,
+                parallel=False,
+                resume=True,
+                resume_validation=mode,
+            )
+
+    # Embedded np.ndarray elements: dtype changes rejected; string/object arrays resume strictly
+    arr_calls = 0
+
+    @pipefunc(output_name="dt", mapspec="docs[i, j*] -> dt[i, j*]")
+    def _dt(docs: np.ndarray) -> str:
+        nonlocal arr_calls
+        arr_calls += 1
+        return str(docs.dtype)
+
+    p_arr = Pipeline([_dt])
+
+    rf_dt = tmp_path / "emb_dtype"
+    p_arr.map({"docs": [[np.array([1], dtype=np.int32)]]}, run_folder=rf_dt, parallel=False)
+    for mode in modes:
+        with pytest.raises(ValueError, match="do not match previous run"):
+            p_arr.map(
+                {"docs": [[np.array([1.0], dtype=np.float32)]]},
+                run_folder=rf_dt,
+                parallel=False,
+                resume=True,
+                resume_validation=mode,
+            )
+
+    rf_str = tmp_path / "emb_str"
+    str_docs = [[np.array(["a", "b"])]]
+    p_arr.map({"docs": str_docs}, run_folder=rf_str, parallel=False)
+    before = arr_calls
+    res_str = p_arr.map(
+        {"docs": str_docs},
+        run_folder=rf_str,
+        parallel=False,
+        resume=True,
+        resume_validation="strict",
+    )
+    assert res_str["dt"].output.to_list() == [["<U1"]]
+    assert arr_calls == before
+
+    rf_obj = tmp_path / "emb_obj"
+    obj_docs = [[np.array([1, "a"], dtype=object)]]
+    p_arr.map({"docs": obj_docs}, run_folder=rf_obj, parallel=False)
+    before = arr_calls
+    res_obj = p_arr.map(
+        {"docs": obj_docs},
+        run_folder=rf_obj,
+        parallel=False,
+        resume=True,
+        resume_validation="strict",
+    )
+    assert res_obj["dt"].output.to_list() == [["object"]]
+    assert arr_calls == before
+
+    with pytest.raises(ValueError, match="do not match previous run"):
+        p_arr.map(
+            {"docs": [[np.array([True, "a"], dtype=object)]]},
+            run_folder=rf_obj,
+            parallel=False,
+            resume=True,
+            resume_validation="strict",
+        )
