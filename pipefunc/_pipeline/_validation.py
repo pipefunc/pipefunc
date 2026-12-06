@@ -199,9 +199,17 @@ def _validate_ragged_func(
     has_starred = any(s.ragged_axis is not None for s in f.mapspec.inputs)
     for spec in f.mapspec.inputs:
         if spec.ragged_axis is not None:
-            if spec.name in output_to_func and output_to_func[spec.name].mapspec is None:
-                msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{output_to_func[spec.name].__name__}`."
-                raise ValueError(msg)
+            if (src := output_to_func.get(spec.name)) is not None:
+                if src.mapspec is None:
+                    msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{src.__name__}`."
+                    raise ValueError(msg)
+                src_out = next(o for o in src.mapspec.outputs if o.name == spec.name)
+                if src_out.ragged_axis is None:
+                    msg = (
+                        f"Ragged input `{spec.name}` comes from non-ragged output "
+                        f"`{src_out}` of `{src.__name__}`."
+                    )
+                    raise ValueError(msg)
         elif spec.name in info:
             if has_starred:
                 msg = f"`{f.__name__}` cannot combine a ragged mapped input with reduced `{spec}`."

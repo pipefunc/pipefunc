@@ -11,7 +11,7 @@ import warnings
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 import cloudpickle
 import numpy as np
@@ -664,6 +664,14 @@ def _check_ragged_parent_shape(
         raise ValueError(msg)
 
 
+def _raise_non_starred_ragged(name: str) -> NoReturn:
+    msg = (
+        f"Passing `RaggedArray` for non-starred mapspec input `{name}` "
+        "(e.g. reducer-only subpipeline) is not supported."
+    )
+    raise NotImplementedError(msg)
+
+
 def _normalize_ragged_inputs(
     pipeline: Pipeline,
     inputs: dict[str, Any],
@@ -672,11 +680,7 @@ def _normalize_ragged_inputs(
     info = ragged_info(mapspecs)
     for name, value in inputs.items():
         if isinstance(value, RaggedArray) and name in pipeline.mapspec_names and name not in info:
-            msg = (
-                f"Passing `RaggedArray` for non-starred mapspec input `{name}` "
-                "(e.g. reducer-only subpipeline) is not supported."
-            )
-            raise NotImplementedError(msg)
+            _raise_non_starred_ragged(name)
     for spec in mapspecs:
         for x in spec.inputs:
             if (
@@ -709,8 +713,8 @@ def _check_inputs(pipeline: Pipeline, inputs: dict[str, Any]) -> None:
         if (dim := input_dimensions.get(name, 0)) > 1 and isinstance(value, list | tuple):
             msg = f"Expected {dim}D `numpy.ndarray` for input `{name}`, got {type(value)}."
             raise ValueError(msg)
-        if value.__class__ is RaggedArray and dim and not pipeline._has_ragged_mapspecs:
-            _normalize_ragged_inputs(pipeline, inputs)
+        if dim and isinstance(value, RaggedArray) and not pipeline._has_ragged_mapspecs:
+            _raise_non_starred_ragged(name)
 
 
 def _maybe_str_to_tuple(x: str) -> tuple[str, ...] | str:

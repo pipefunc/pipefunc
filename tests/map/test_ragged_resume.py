@@ -163,16 +163,32 @@ def test_continue_with_process_pool_return_results_false_and_slurm_routing(
     assert isinstance(loaded_s[1], PropagatedErrorSnapshot)
     assert isinstance(loaded_s[2], PropagatedErrorSnapshot)
 
-    # Slurm-style local routing (is_slurm_executor=True) with continue
+    # Slurm-style local routing (should_filter_error_indices=True) with continue
+    from pipefunc.map import _run
+
+    split_calls: list[tuple[list[int], list[int]]] = []
+    orig_split = _run._split_error_and_valid_indices
+
+    def _spy_split(proc: Any, indices: list[int]) -> tuple[list[int], list[int]]:
+        result = orig_split(proc, indices)
+        split_calls.append(result)
+        return result
+
     monkeypatch.setattr("pipefunc.map._run.is_slurm_executor", lambda _ex: True)
-    with ThreadPoolExecutor(max_workers=2) as ex:
+    monkeypatch.setattr(
+        "pipefunc.map._run.should_filter_error_indices",
+        lambda _ex, eh: eh == "continue",
+    )
+    monkeypatch.setattr("pipefunc.map._run._split_error_and_valid_indices", _spy_split)
+    with ThreadPoolExecutor(max_workers=2) as thread_ex:
         r_slurm = p.map(
             {"x": [2, -1, 3]},
             run_folder=tmp_path / "slurm_err",
-            executor=ex,
+            executor=thread_ex,
             storage="file_array",
             error_handling="continue",
         )
+    assert any(err_idx for err_idx, _ in split_calls)
     assert r_slurm["s"].output[0] == 42.0
     assert isinstance(r_slurm["s"].output[1], PropagatedErrorSnapshot)
     assert isinstance(r_slurm["s"].output[2], PropagatedErrorSnapshot)

@@ -900,7 +900,11 @@ def test_dynamic_parent_axis_upstream_cache_annotations_nested_and_slurm(
     assert r_nest["b"].output.to_list() == [[42, 44], [], [22]]
 
     # Large ragged root input is skipped by _maybe_inputs_to_disk_for_slurm
-    @pipefunc_decorator(output_name="y", mapspec="docs[i, j*] -> y[i, j*]")
+    @pipefunc_decorator(
+        output_name="y",
+        mapspec="docs[i, j*] -> y[i, j*]",
+        resources_scope="element",
+    )
     def _first_len(docs: bytes) -> int:
         return len(docs)
 
@@ -1690,3 +1694,49 @@ def test_ragged_array_equality_structured_dtypes() -> None:
     assert obj_x1 == obj_x2
     assert obj_x1 != obj_x3
     assert obj_x1 != obj_y
+
+
+def test_starred_input_from_non_ragged_wildcard_mapspec_output_rejected() -> None:
+    @pipefunc_decorator(output_name=("a", "b"), mapspec="x[i] -> a[i], b[i, :]")
+    def _prod(x: int) -> tuple[int, Any]:
+        return x, list(range(x))
+
+    @pipefunc_decorator(output_name="y", mapspec="b[i, j*] -> y[i, j*]")
+    def _cons(b: Any) -> int:
+        return int(b) + 1
+
+    with pytest.raises(ValueError, match="non-ragged output"):
+        Pipeline([_prod, _cons])
+
+
+def test_manual_mapspec_mutation_and_validate_refreshes_ragged_cache() -> None:
+    @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i]")
+    def _f(x: int) -> list[int]:
+        return list(range(x))
+
+    p = Pipeline([_f])
+    assert not p._has_ragged_mapspecs
+    p["c"].mapspec = MapSpec.from_string("x[i] -> c[i, j*]")
+    p.validate()
+    assert p._has_ragged_mapspecs
+    res = p.map({"x": [2, 0, 1]}, parallel=False, storage="dict")
+    assert isinstance(res["c"].output, RaggedArray)
+    assert res["c"].output.to_list() == [[0, 1], [], [0]]
+
+
+def test_ragged_array_subclass_rejected_for_reducer_only_auto_subpipeline() -> None:
+    class _SubRagged(RaggedArray):
+        pass
+
+    @pipefunc_decorator(output_name="s", mapspec="chunks[i, :] -> s[i]")
+    def _red(chunks: np.ndarray) -> int:
+        return int(sum(chunks))
+
+    p = Pipeline([_split, _red])
+    with pytest.raises(NotImplementedError, match="non-starred mapspec input"):
+        p.map(
+            {"chunks": _SubRagged([1, 2, 3], [2, 1])},
+            auto_subpipeline=True,
+            parallel=False,
+            storage="dict",
+        )

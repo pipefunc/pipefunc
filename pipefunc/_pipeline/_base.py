@@ -1662,6 +1662,7 @@ class Pipeline:
 
     def _validate_mapspec(self) -> None:
         """Validate the MapSpecs for all functions in the pipeline."""
+        self.__dict__.pop("_has_ragged_mapspecs", None)
         for f in self.functions:
             if f.mapspec and at_least_tuple(f.output_name) != f.mapspec.output_names:
                 msg = (
