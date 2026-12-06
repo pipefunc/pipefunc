@@ -38,6 +38,7 @@ from pipefunc._widgets.helpers import maybe_async_task_status_widget
 from pipefunc.cache import HybridCache, to_hashable
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 
+from . import _run_ragged
 from ._adaptive_scheduler_slurm_executor import (
     is_slurm_executor,
     maybe_finalize_slurm_executors,
@@ -51,7 +52,6 @@ from ._mapspec import MapSpec, _shape_to_key
 from ._prepare import prepare_run
 from ._result import DirectValue, Result, ResultDict
 from ._run_info import _handle_cleanup_deprecation
-from ._run_ragged import finish_ragged, prepare_producer, row_length, wrap_inputs
 from ._shapes import external_shape_from_mask, internal_shape_from_mask, shape_is_resolved
 from ._storage_array._base import StorageBase, iterate_shape_indices, select_by_mask
 
@@ -730,7 +730,7 @@ def _func_kwargs(func: PipeFunc, run_info: RunInfo, store: dict[str, StoreType])
             msg = f"Parameter `{p}` not found in inputs, outputs, bound or defaults."
             raise ValueError(msg)
     if run_info.ragged:
-        wrap_inputs(func, kwargs, run_info)
+        _run_ragged.wrap_inputs(func, kwargs, run_info)
     return kwargs
 
 
@@ -1365,7 +1365,7 @@ def _prepare_submit_map_spec(
     )
     lengths = None
     if run_info.ragged and func.mapspec.is_ragged_producer:
-        postprocess, lengths = prepare_producer(func.mapspec, shape, mask, run_info)
+        postprocess, lengths = _run_ragged.prepare_producer(func.mapspec, shape, mask, run_info)
         process_index = functools.partial(process_index, postprocess=postprocess)
     fixed_mask = _mask_fixed_axes(fixed_indices, func.mapspec, shape, mask)
     existing, missing = _existing_and_missing_indices(arrays, fixed_mask)  # type: ignore[arg-type]
@@ -1892,6 +1892,17 @@ def _submit_func(
             status,
             progress,
         )
+        if args.lengths is not None:
+            _run_ragged.maybe_register_sync_producer(
+                func,
+                chunk_tasks,
+                args.arrays,
+                args.existing,
+                args.lengths,
+                args.mask,
+                run_info,
+                store,
+            )
         task = _MapTask(chunk_tasks, args)
     else:
         single_value = _maybe_execute_single(
@@ -1985,7 +1996,7 @@ def _output_from_mapspec_task(
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
         if lengths is not None:
-            lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
+            lengths[index] = _run_ragged.row_length(func.mapspec, outputs)  # type: ignore[arg-type]
         _update_result_array(args.result_arrays, index, outputs, shape, args.mask, func)
         _update_array(func, arrays, shape, args.mask, index, outputs, in_post_process=True)
 
@@ -1996,7 +2007,7 @@ def _output_from_mapspec_task(
             shape = _maybe_resolve_shapes_from_map(func, store, args, outputs, return_results)
             first = False
         if lengths is not None:
-            lengths[index] = row_length(func.mapspec, outputs)  # type: ignore[arg-type]
+            lengths[index] = _run_ragged.row_length(func.mapspec, outputs)  # type: ignore[arg-type]
         _update_result_array(args.result_arrays, index, outputs, shape, args.mask, func)
 
     if not args.missing and not args.existing:  # shape variable does not exist
@@ -2009,7 +2020,7 @@ def _output_from_mapspec_task(
         None if args.result_arrays is None else tuple(x.reshape(shape) for x in args.result_arrays)
     )
     if run_info.ragged and func.mapspec.ragged_group is not None:  # type: ignore[union-attr]
-        return finish_ragged(func, run_info, store, lengths, args.mask, shape, result)
+        return _run_ragged.finish_ragged(func, run_info, store, lengths, args.mask, shape, result)
     return result
 
 

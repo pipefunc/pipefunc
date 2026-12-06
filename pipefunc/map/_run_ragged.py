@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from ._mapspec import MapSpec
     from ._result import StoreType
     from ._run_info import RunInfo
+    from ._storage_array._base import StorageBase
     from ._types import ShapeTuple
 
 
@@ -184,11 +186,46 @@ def prepare_producer(
     return post, np.zeros(n_parents, dtype=np.int64)
 
 
+def _row_len(o: Any) -> int:
+    return int(o.shape[0]) if hasattr(o, "shape") and o.shape else 1
+
+
 def row_length(mapspec: MapSpec, outputs: Sequence[Any]) -> int:
     """Return the row length of the first ragged output (1 for error sentinels)."""
     pos = next(k for k, o in enumerate(mapspec.outputs) if o.ragged_axis is not None)
-    o = outputs[pos]
-    return int(o.shape[0]) if hasattr(o, "shape") and o.shape else 1
+    return _row_len(outputs[pos])
+
+
+def maybe_register_sync_producer(
+    func: PipeFunc,
+    chunk_tasks: Sequence[Any],
+    arrays: Sequence[StorageBase],
+    existing: Sequence[int],
+    lengths: npt.NDArray[np.int64],
+    mask: tuple[bool, ...],
+    run_info: RunInfo,
+    store: dict[str, StoreType],
+) -> None:
+    """Persist layout immediately when a ragged producer wrote all rows synchronously."""
+    if run_info.run_folder is None or any(isinstance(ct.value, Future) for ct in chunk_tasks):
+        return
+    mapspec = func.mapspec
+    assert mapspec is not None
+    positions = [k for k, o in enumerate(mapspec.outputs) if o.ragged_axis is not None]
+    pos = positions[0]
+    source = mapspec.outputs[pos].name
+    if source in run_info.ragged_layouts or not all(
+        arrays[k].dump_in_subprocess for k in positions
+    ):
+        return
+    for ct in chunk_tasks:
+        for index, outputs in zip(ct.indices, ct.value):
+            lengths[index] = _row_len(outputs[pos])
+    for index in existing:
+        lengths[index] = _row_len(arrays[pos].get_from_index(index))
+    shape = run_info.resolved_shapes[func.output_name]
+    layout = RaggedLayout.from_lengths(external_shape_from_mask(shape, mask), lengths)  # type: ignore[arg-type]
+    run_info.register_ragged_layout(source, layout, store)
 
 
 def finish_ragged(

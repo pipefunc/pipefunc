@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import shutil
 import warnings
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
 import pytest
@@ -1050,3 +1051,120 @@ def test_resume_ragged_object_floats_and_embedded_ndarrays(tmp_path: Path) -> No
             resume=True,
             resume_validation="strict",
         )
+
+
+class _Box(NamedTuple):
+    arr: np.ndarray
+
+
+@pytest.mark.parametrize("scheduling_strategy", ["generation", "eager"])
+@pytest.mark.parametrize("return_results", [True, False])
+def test_sync_producer_readable_when_sibling_fails_in_same_generation(
+    tmp_path: Path,
+    scheduling_strategy: Literal["generation", "eager"],
+    return_results: bool,
+) -> None:
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def _prod_a(x: int) -> list[int]:
+        return list(range(x))
+
+    @pipefunc(output_name="b", mapspec="x[i] -> b[i]")
+    def _fail_b(x: int) -> int:
+        msg = f"boom {x}"
+        raise ValueError(msg)
+
+    p = Pipeline([_prod_a, _fail_b])
+    rf = tmp_path / f"sib_{scheduling_strategy}_{return_results}"
+    with pytest.raises(ValueError, match="boom"):
+        p.map(
+            {"x": [2, 1]},
+            run_folder=rf,
+            parallel=False,
+            storage="file_array",
+            scheduling_strategy=scheduling_strategy,
+            return_results=return_results,
+        )
+    assert load_outputs("a", run_folder=rf).to_list() == [[0, 1], [0]]
+
+
+def test_sync_producer_partial_resume_readable_when_sibling_fails(tmp_path: Path) -> None:
+    fail_a = True
+
+    @pipefunc(output_name="a", mapspec="x[i] -> a[i, j*]")
+    def _prod_a(x: int) -> list[int]:
+        if fail_a and x == 1:
+            msg = "partial fail"
+            raise ValueError(msg)
+        return list(range(x))
+
+    @pipefunc(output_name="b", mapspec="x[i] -> b[i]")
+    def _fail_b(x: int) -> int:
+        msg = f"sibling boom {x}"
+        raise ValueError(msg)
+
+    p = Pipeline([_prod_a, _fail_b])
+    rf = tmp_path / "partial_sib"
+    # Run 1 writes a[0] to disk then fails on a[1] before a.npz exists
+    with pytest.raises(ValueError, match="partial fail"):
+        p.map({"x": [2, 1]}, run_folder=rf, parallel=False, storage="file_array")
+    assert not (rf / "ragged_layouts" / "a.npz").exists()
+
+    # Run 2 resumes: a[0] is existing, a[1] computes synchronously, then sibling b fails
+    fail_a = False
+    with pytest.raises(ValueError, match="sibling boom"):
+        p.map({"x": [2, 1]}, run_folder=rf, parallel=False, storage="file_array", resume=True)
+    assert load_outputs("a", run_folder=rf).to_list() == [[0, 1], [0]]
+
+
+def test_ragged_array_equality_nested_containers_with_ndarrays(tmp_path: Path) -> None:
+    @pipefunc(output_name="cells", mapspec="x[i] -> cells[i, j*]")
+    def _make(x: int) -> list[Any]:
+        return [
+            {"box": np.array([x, float("nan")])},
+            [np.array([x, x + 1])],
+            (np.array([x, x + 2]),),
+            _Box(np.array([x, x + 3])),
+        ]
+
+    p = Pipeline([_make])
+    rf = tmp_path / "nested_ndarrays"
+    res = p.map({"x": [1, 2]}, run_folder=rf, parallel=False, storage="file_array")
+    orig = res["cells"].output
+    loaded = load_outputs("cells", run_folder=rf)
+    assert loaded == orig
+
+    # Unequal values, dict keys, sequence lengths, container types, and OrderedDict order
+    assert RaggedArray.from_nested([[{"box": np.array([1, 2])}]]) != RaggedArray.from_nested(
+        [[{"box": np.array([1, 3])}]],
+    )
+    assert RaggedArray.from_nested([[{"box": np.array([1, 2])}]]) != RaggedArray.from_nested(
+        [[{"other": np.array([1, 2])}]],
+    )
+    assert RaggedArray.from_nested([[[np.array([1, 2])]]]) != RaggedArray.from_nested(
+        [[[np.array([1, 2]), np.array([3, 4])]]],
+    )
+    assert RaggedArray.from_nested([[[np.array([1, 2])]]]) != RaggedArray.from_nested(
+        [[(np.array([1, 2]),)]],
+    )
+    assert RaggedArray.from_nested(
+        [[OrderedDict([("a", 1), ("b", 2)])]],
+    ) != RaggedArray.from_nested(
+        [[OrderedDict([("b", 2), ("a", 1)])]],
+    )
+
+    # Resume validation with dict/ndarray cells also succeeds cleanly
+    @pipefunc(output_name="s", mapspec="docs[i, j*] -> s[i, j*]")
+    def _sum_box(docs: dict[str, np.ndarray]) -> int:
+        return int(docs["box"].sum())
+
+    p_in = Pipeline([_sum_box])
+    rf_in = tmp_path / "dict_root_resume"
+    docs = [[{"box": np.array([1, 2])}]]
+    assert p_in.map({"docs": docs}, run_folder=rf_in, parallel=False)["s"].output.to_list() == [[3]]
+    assert p_in.map(
+        {"docs": docs},
+        run_folder=rf_in,
+        parallel=False,
+        resume=True,
+        resume_validation="strict",
+    )["s"].output.to_list() == [[3]]

@@ -350,6 +350,10 @@ def _values_equal(a: np.ndarray, b: np.ndarray) -> bool:
 def _elem_equal(x: Any, y: Any) -> bool:
     if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
         return isinstance(x, np.ndarray) and isinstance(y, np.ndarray) and _values_equal(x, y)
+    if type(x) is dict and type(y) is dict:
+        return x.keys() == y.keys() and all(_elem_equal(x[k], y[k]) for k in x)
+    if type(x) is type(y) and isinstance(x, list | tuple):
+        return len(x) == len(y) and all(_elem_equal(a, b) for a, b in zip(x, y))
     try:
         neq = bool(x != y)
     except TypeError:
