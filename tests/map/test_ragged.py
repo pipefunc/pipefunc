@@ -1710,6 +1710,21 @@ def test_manual_mapspec_mutation_and_validate_refreshes_ragged_cache(tmp_path: P
             storage="file_array",
         )
 
+    # Unmapped PipeFunc mutated to ragged mapspec also refreshes requires_mapping
+    @pipefunc_decorator(output_name="c")
+    def _unmapped(x: int) -> list[int]:
+        return list(range(x))
+
+    p_unmapped = Pipeline([_unmapped])
+    assert p_unmapped.map({"x": 2}, parallel=False, storage="dict")["c"].output == [0, 1]
+    assert not p_unmapped["c"].requires_mapping
+    p_unmapped["c"].mapspec = MapSpec.from_string("x[i] -> c[i, j*]")
+    p_unmapped.validate()
+    assert p_unmapped["c"].requires_mapping
+    res_unmapped = p_unmapped.map({"x": [2, 1]}, parallel=False, storage="dict")
+    assert isinstance(res_unmapped["c"].output, RaggedArray)
+    assert res_unmapped["c"].output.to_list() == [[0, 1], [0]]
+
 
 def test_ragged_view_concurrent_thread_pool_elementwise() -> None:
     @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")

@@ -1671,6 +1671,7 @@ class Pipeline:
         ):
             self.__dict__.pop(name, None)
         for f in self.functions:
+            f.__dict__.pop("requires_mapping", None)
             if f.mapspec and at_least_tuple(f.output_name) != f.mapspec.output_names:
                 msg = (
                     f"The output_name of the function `{f}` does not match the output_names"
