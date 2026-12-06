@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -37,6 +39,25 @@ def test_run_info_loads_missing_error_handling(tmp_path: Path) -> None:
     run_info = RunInfo.load(tmp_path)
 
     assert run_info.error_handling == "raise"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permission bits required")
+def test_run_info_dump_respects_umask_and_preserves_mode(tmp_path: Path) -> None:
+    @pipefunc(output_name="y")
+    def double(x: int) -> int:
+        return 2 * x
+
+    path = RunInfo.path(tmp_path)
+    previous_umask = os.umask(0o022)
+    try:
+        Pipeline([double]).map({"x": 2}, run_folder=tmp_path, parallel=False)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+        path.chmod(0o664)
+        RunInfo.load(tmp_path)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o664
+    finally:
+        os.umask(previous_umask)
 
 
 def test_run_info_interrupted_dump_preserves_previous_file(

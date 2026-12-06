@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
+import stat
 import tempfile
+import time
 import warnings
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -201,15 +205,15 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
-        tmp_path = None
+        tmp_path = directory / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
         try:
-            with tempfile.NamedTemporaryFile("w", dir=directory, suffix=".tmp", delete=False) as f:
-                tmp_path = Path(f.name)
+            with tmp_path.open("w") as f:
                 json.dump(data, f, indent=4)
+            with suppress(FileNotFoundError):
+                tmp_path.chmod(stat.S_IMODE(path.stat().st_mode))
             tmp_path.replace(path)
         except BaseException:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
             raise
 
     @classmethod
