@@ -19,11 +19,11 @@ from zarr.api import synchronous as zs
 from zarr.core.buffer.core import default_buffer_prototype
 from zarr.core.sync import sync
 from zarr.dtype import VariableLengthBytes
-from zarr.errors import UnstableSpecificationWarning
+from zarr.errors import ArrayNotFoundError, UnstableSpecificationWarning
 from zarr.storage import LocalStore, MemoryStore
 
 from pipefunc._utils import prod
-from pipefunc.map._shapes import shape_is_resolved
+from pipefunc.map._shapes import internal_shape_from_mask, shape_is_resolved
 
 from ._base import StorageBase, normalize_key, register_storage, select_by_mask
 
@@ -191,6 +191,30 @@ class ZarrFileArray(StorageBase):
         self._mask_array: zarr.Array | None = None
         if self.full_shape_is_resolved():
             self._ensure_initialized()
+        else:
+            self._restore_internal_shape()
+
+    def _restore_internal_shape(self) -> None:
+        """Recover an inferred internal shape and mask from an existing store."""
+        if self.full_shape_is_resolved() or not shape_is_resolved(self.shape):
+            return
+        try:
+            array = zs.open_array(self.store, path="array", mode="r+")
+            mask = zs.open_array(self.store, path="mask", mode="r+")
+        except ArrayNotFoundError:
+            return
+
+        expected = select_by_mask(self.shape_mask, self.shape, self.internal_shape)
+        if (
+            mask.shape != self.shape
+            or array.ndim != len(expected)
+            or any(size not in ("?", dim) for size, dim in zip(expected, array.shape, strict=True))
+        ):
+            msg = f"Existing Zarr arrays have incompatible shapes: {array.shape=}, {mask.shape=}."
+            raise ValueError(msg)
+        self.internal_shape = internal_shape_from_mask(array.shape, self.shape_mask)
+        self._array, self._mask_array = array, mask
+        self._dump_in_subprocess = True
 
     def _ensure_initialized(self) -> None:
         """Open or create underlying Zarr arrays once the full shape is resolved."""
@@ -503,6 +527,7 @@ class ZarrMemoryArray(ZarrFileArray):
         if folder is None or not folder.exists():  # pragma: no cover
             return
         _copy_store(persistent, self.store)
+        self._restore_internal_shape()
 
     @property
     def dump_in_subprocess(self) -> bool:

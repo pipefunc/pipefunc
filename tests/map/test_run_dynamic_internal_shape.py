@@ -696,6 +696,62 @@ def test_zarr_dynamic_mapped_internal_shape(
     assert load_outputs("y", run_folder=tmp_path).tolist() == [[1, 2, 3], [2, 3, 4]]
 
 
+def test_zarr_resume_partial_dynamic_internal_shape(tmp_path: Path, zarr_storage: str) -> None:
+    calls: list[int] = []
+    offset = 0
+
+    @pipefunc(output_name="y", mapspec="x[i] -> y[j, i]", internal_shape="?")
+    def expand(x: int) -> list[int]:
+        calls.append(x)
+        return [x + offset, x + offset + 1]
+
+    pipeline = Pipeline([expand])
+    inputs = {"x": [1, 2, 3]}
+    pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=zarr_storage,
+        parallel=False,
+        fixed_indices={"i": slice(None, None, 2)},
+    )
+    assert calls == [1, 3]
+    assert load_outputs("y", run_folder=tmp_path).tolist() == [[1, None, 3], [2, None, 4]]
+
+    calls.clear()
+    offset = 10
+    result = pipeline.map(
+        inputs,
+        run_folder=tmp_path,
+        storage=zarr_storage,
+        parallel=False,
+        resume=True,
+    )
+    assert calls == [2]
+    expected = [[1, 12, 3], [2, 13, 4]]
+    assert result["y"].output.tolist() == expected
+    assert load_outputs("y", run_folder=tmp_path).tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("shape", "shape_mask"),
+    [((4,), (False, True)), ((2,), (True, False))],
+    ids=["mask", "data"],
+)
+def test_zarr_rejects_incompatible_persisted_shape(
+    tmp_path: Path,
+    zarr_storage: str,
+    shape: tuple[int, ...],
+    shape_mask: tuple[bool, ...],
+) -> None:
+    storage_class = get_storage_class(zarr_storage)
+    store = storage_class(tmp_path, shape=(2,), internal_shape=(3,), shape_mask=(False, True))
+    store.dump((0,), [1, 2, 3])
+    store.persist()
+
+    with pytest.raises(ValueError, match="Existing Zarr arrays have incompatible shapes"):
+        storage_class(tmp_path, shape=shape, internal_shape=("?",), shape_mask=shape_mask)
+
+
 def test_zarr_zero_length_internal_shape(tmp_path: Path, zarr_storage: str) -> None:
     storage_class = get_storage_class(zarr_storage)
     store = storage_class(tmp_path, shape=(2,), internal_shape=(0,), shape_mask=(True, False))
