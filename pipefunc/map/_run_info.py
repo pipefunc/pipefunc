@@ -34,6 +34,7 @@ from ._storage_array._base import StorageBase, get_storage_class
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
+    from io import TextIOWrapper
 
     from pipefunc import Pipeline
     from pipefunc._pipeline._types import OUTPUT_TYPE
@@ -209,10 +210,14 @@ class RunInfo:
         with suppress(FileNotFoundError):
             existing_mode = stat.S_IMODE(path.stat().st_mode)
         tmp_path = directory / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        fd = os.open(tmp_path, flags, 0o666 if existing_mode is None else existing_mode)
+        tmp_file: TextIOWrapper | int
+        if existing_mode is None:
+            tmp_file = tmp_path.open("x")
+        else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            tmp_file = os.open(tmp_path, flags, existing_mode)
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(tmp_file, "w") if isinstance(tmp_file, int) else tmp_file as f:
                 if existing_mode is not None:
                     tmp_path.chmod(existing_mode)  # Restore bits masked by the umask.
                 json.dump(data, f, indent=4)
