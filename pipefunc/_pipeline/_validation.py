@@ -75,6 +75,12 @@ def validate_consistent_type_annotations(graph: nx.DiGraph) -> None:
                     # might be any iterable instead of an Array as returned by
                     # a map operation.
                     continue
+                if (
+                    node.mapspec is not None
+                    and node.mapspec.ragged_group is not None
+                    and _is_whole_ragged_consumer(node, dep, parameter_name)
+                ):
+                    continue
                 output_type = output_types[parameter_name]
                 if (
                     _axis_is_reduced(node, dep, parameter_name)
@@ -149,3 +155,56 @@ def validate_unique_output_names(
             if name in at_least_tuple(other):
                 msg = f"The function with output name `{name!r}` already exists in the pipeline (`{func}`)."
                 raise ValueError(msg)
+
+
+def _is_whole_ragged_consumer(f_out: PipeFunc, f_in: PipeFunc, parameter_name: str) -> bool:
+    assert f_out.mapspec is not None
+    spec = next(s for s in f_out.mapspec.outputs if s.name == parameter_name)
+    return spec.ragged_axis is not None and (
+        f_in.mapspec is None or parameter_name not in f_in.mapspec.input_names
+    )
+
+
+def validate_ragged_mapspecs(
+    functions: list[PipeFunc],
+    output_to_func: dict[OUTPUT_TYPE, PipeFunc],
+) -> None:
+    """Validate pipeline-level constraints on ragged sources, slices, resources, and internal shapes."""
+    from pipefunc.map._ragged import ragged_info
+
+    info = ragged_info([f.mapspec for f in functions if f.mapspec is not None])
+    for f in functions:
+        if (mapspec := f.mapspec) is None:
+            continue
+        if (
+            f.resources_scope == "map"
+            and callable(f.resources)
+            and any(p in info and p not in f._bound for p in f.parameters)
+        ):
+            msg = f"Callable map-scope `resources` is not supported on `{f.__name__}` with ragged inputs."
+            raise NotImplementedError(msg)
+        if f.internal_shape is not None and any(o.ragged_axis is not None for o in mapspec.outputs):
+            msg = f"`internal_shape` is not supported on ragged function `{f.__name__}`."
+            raise ValueError(msg)
+        has_starred = any(s.ragged_axis is not None for s in mapspec.inputs)
+        for spec in mapspec.inputs:
+            if spec.ragged_axis is not None:
+                if (src := output_to_func.get(spec.name)) is None:
+                    continue
+                if src.mapspec is None:
+                    msg = f"Ragged input `{spec.name}` comes from non-mapspec function `{src.__name__}`."
+                    raise ValueError(msg)
+                src_out = next(o for o in src.mapspec.outputs if o.name == spec.name)
+                if src_out.ragged_axis is None:
+                    msg = (
+                        f"Ragged input `{spec.name}` comes from non-ragged output "
+                        f"`{src_out}` of `{src.__name__}`."
+                    )
+                    raise ValueError(msg)
+            elif (rinfo := info.get(spec.name)) is not None:
+                if has_starred:
+                    msg = f"`{f.__name__}` cannot combine a ragged mapped input with reduced `{spec}`."
+                    raise NotImplementedError(msg)
+                if any(a is None for a in spec.axes[: rinfo.n_parents]):
+                    msg = f"Partial parent slice `{spec}` on ragged array `{spec.name}` is not supported."
+                    raise NotImplementedError(msg)

@@ -10,8 +10,10 @@ from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
 from ._mapspec import validate_consistent_axes
 from ._progress import init_tracker
+from ._ragged import RaggedArray, RaggedInfo, ragged_info, require_ragged_root
 from ._result import ResultDict
 from ._run_info import RunInfo
+from ._run_ragged import reject_ragged
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -68,14 +70,26 @@ def prepare_run(
     pipeline._validate_scoped_parameters(inputs)
     inputs = pipeline._flatten_scopes(inputs)
     output_names = ensure_output_names_set(output_names)
+    orig_ragged = None
     if auto_subpipeline or output_names is not None:
+        orig_ragged = ragged_info(pipeline.mapspecs()) if pipeline._has_ragged_mapspecs else None
         subpipeline = pipeline.subpipeline(set(inputs), output_names)
         subpipeline.cache = pipeline.cache
         pipeline = subpipeline
     executor = _expand_output_name_in_executor(pipeline, executor)
     validate_slurm_executor(executor, in_async)
     _validate_complete_inputs(pipeline, inputs)
+    if orig_ragged:
+        inputs = _normalize_dropped_ragged_inputs(pipeline, inputs, orig_ragged)
     validate_consistent_axes(pipeline.mapspecs(ordered=False))
+    if fixed_indices is not None:
+        reject_ragged(pipeline.mapspecs(ordered=False), "`fixed_indices`")
+    if internal_shapes and pipeline._has_ragged_mapspecs:
+        ragged = ragged_info(pipeline.mapspecs())
+        for name in (n for key in internal_shapes for n in at_least_tuple(key)):
+            if name in ragged:
+                msg = f"`internal_shapes` is not supported for ragged array `{name}`."
+                raise ValueError(msg)
     _validate_fixed_indices(fixed_indices, inputs, pipeline)
     chunksizes = _expand_output_name_in_chunksizes(pipeline, chunksizes)
     run_info = RunInfo.create(
@@ -201,6 +215,23 @@ def _check_parallel(
             names = uses_default_executor if output_name == "" else at_least_tuple(output_name)
             _check_parallel(parallel, {n: store[n] for n in names}, ex)
         return
+
+
+def _normalize_dropped_ragged_inputs(
+    pipeline: Pipeline,
+    inputs: dict[str, Any],
+    orig_ragged: dict[str, RaggedInfo],
+) -> dict[str, Any]:
+    sub_ragged = ragged_info(pipeline.mapspecs())
+    root_args = set(pipeline.topological_generations.root_args)
+    if not (dropped := {k for k in orig_ragged if k not in sub_ragged and k in root_args}):
+        return inputs
+    for k in dropped:
+        require_ragged_root(k, inputs)
+    return {
+        k: RaggedArray.from_nested(v, parent_ndim=orig_ragged[k].n_parents) if k in dropped else v
+        for k, v in inputs.items()
+    }
 
 
 def _validate_complete_inputs(pipeline: Pipeline, inputs: dict[str, Any]) -> None:

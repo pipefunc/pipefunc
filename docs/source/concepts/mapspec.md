@@ -207,6 +207,7 @@ graph LR
 **Pattern:** `... -> x[i]`
 
 **Description:** This pattern generates a new axis (dimension) in the output `x`. The ellipsis (`...`) indicates that the function conceptually takes some implicit input and produces an output with an unknown or dynamic number of elements.
+For variable-length outputs *per parent item* (e.g. `doc[i] -> chunks[i, j*]`), see {doc}`ragged-arrays`.
 
 **Example:** Creating a list of items.
 
@@ -490,3 +491,4 @@ It allows for easy extension of your pipeline's capabilities to handle multi-dim
 
 `mapspec` is a powerful tool for defining data mappings in `pipefunc` pipelines.
 By understanding its syntax and common patterns, you can create efficient and expressive parallel computations.
+For variable-length (ragged) axes using the `*` suffix, continue to {doc}`ragged-arrays`.

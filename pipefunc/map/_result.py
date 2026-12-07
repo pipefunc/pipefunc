@@ -146,8 +146,10 @@ class ResultDict(dict[str, Result]):
             )
             raise ValueError(msg)
         requires("xarray", reason="to_xarray", extras="xarray")
+        from ._run_ragged import reject_ragged
         from .xarray import xarray_dataset_from_results
 
+        reject_ragged(self._pipeline.mapspecs(), "xarray/dataframe conversion")
         results = self.type_cast(inplace=False) if type_cast else self
 
         return xarray_dataset_from_results(

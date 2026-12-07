@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+import numpy as np
+
 from pipefunc._utils import (
     at_least_tuple,
     load,
@@ -11,8 +13,10 @@ from pipefunc._utils import (
 )
 from pipefunc.helpers import FileValue
 
+from ._ragged import RaggedArray
 from ._result import DirectValue
 from ._run_info import RunInfo
+from ._shapes import shape_is_resolved
 from ._storage_array._base import StorageBase
 
 if TYPE_CHECKING:
@@ -28,7 +32,8 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
 
     Allows loading outputs even from partial runs that failed.
     Map results are returned as `numpy.masked_array`s where missing values
-    are masked.
+    are masked. Ragged outputs are returned as `RaggedArray`s and raise
+    `ValueError` if incomplete.
 
     Parameters
     ----------
@@ -45,9 +50,33 @@ def load_outputs(*output_names: str, run_folder: str | Path) -> Any:
     """
     run_info = RunInfo.load(run_folder)
     store = run_info.init_store()
-    outputs = [_load_from_store(output_name, store).value for output_name in output_names]
-    outputs = [maybe_load_data(o) for o in outputs]
+    outputs = []
+    for output_name in output_names:
+        raw = _load_from_store(output_name, store).value
+        if output_name in run_info.ragged:
+            outputs.append(_load_ragged_output(output_name, raw, run_info))
+        else:
+            outputs.append(maybe_load_data(raw))
     return outputs[0] if len(output_names) == 1 else outputs
+
+
+def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
+    info = run_info.ragged[name]
+    layout = run_info.ragged_layouts.get(info.source)
+    if not shape_is_resolved(run_info.resolved_shapes[name]) or (not info.rows and layout is None):
+        msg = (
+            f"Cannot load ragged output `{name}` from an incomplete run (unresolved shape/layout)."
+        )
+        raise ValueError(msg)
+    loaded = maybe_load_data(raw)
+    if np.ma.is_masked(loaded):
+        msg = f"Cannot load ragged output `{name}` from an incomplete run (missing cells)."
+        raise ValueError(msg)
+    data = np.ma.getdata(loaded)
+    if info.rows:
+        return RaggedArray._from_rows(data)
+    assert layout is not None
+    return RaggedArray._from_layout(data, layout)
 
 
 def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
@@ -55,7 +84,8 @@ def load_all_outputs(run_folder: str | Path) -> dict[str, Any]:
 
     Allows loading outputs even from partial runs that failed.
     Map results are returned as `numpy.masked_array`s where missing values
-    are masked.
+    are masked. Ragged outputs are returned as `RaggedArray`s and raise
+    `ValueError` if incomplete.
 
     Parameters
     ----------

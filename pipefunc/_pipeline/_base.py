@@ -39,6 +39,7 @@ from pipefunc.exceptions import ErrorSnapshot, UnusedParametersError
 from pipefunc.lazy import _LazyFunction, task_graph
 from pipefunc.map._mapspec import (
     MapSpec,
+    _validate_axis_renames,
     mapspec_axes,
     mapspec_dimensions,
     validate_consistent_axes,
@@ -47,6 +48,7 @@ from pipefunc.map._run import AsyncMap, run_map, run_map_async
 from pipefunc.map._run_eager import run_map_eager
 from pipefunc.map._run_eager_async import run_map_eager_async
 from pipefunc.map._run_info import _handle_cleanup_deprecation
+from pipefunc.map._run_ragged import reject_ragged
 from pipefunc.resources import Resources
 
 from ._autodoc import PipelineDocumentation, format_pipeline_docs
@@ -63,6 +65,7 @@ from ._simplify import _func_node_colors, _identify_combinable_nodes, simplified
 from ._validation import (
     validate_consistent_defaults,
     validate_consistent_type_annotations,
+    validate_ragged_mapspecs,
     validate_scopes,
     validate_unique_output_names,
 )
@@ -1441,9 +1444,14 @@ class Pipeline:
             unknown = set(renames.keys()) - current_axes
             msg = f"Unknown axes to rename: {unknown}. Available axes: {current_axes}"
             raise ValueError(msg)
+        _validate_axis_renames(renames)
 
-        for f in self.functions:
-            f.update_mapspec_axes(renames)
+        renamed = [
+            (f, f.mapspec.rename_axes(renames)) for f in self.functions if f.mapspec is not None
+        ]
+        for f, mapspec in renamed:
+            f.mapspec = mapspec
+            f._clear_internal_cache()
 
         self._clear_internal_cache()
         self.validate()
@@ -1629,6 +1637,12 @@ class Pipeline:
         return [str(mapspec) for mapspec in self.mapspecs(ordered=True)]
 
     @functools.cached_property
+    def _has_ragged_mapspecs(self) -> bool:
+        return any(
+            f.mapspec is not None and f.mapspec.ragged_group is not None for f in self.functions
+        )
+
+    @functools.cached_property
     def mapspec_dimensions(self: Pipeline) -> dict[str, int]:
         """Return the number of dimensions for each array parameter in the pipeline."""
         return mapspec_dimensions(self.mapspecs())
@@ -1654,7 +1668,16 @@ class Pipeline:
 
     def _validate_mapspec(self) -> None:
         """Validate the MapSpecs for all functions in the pipeline."""
+        for name in (
+            "_has_ragged_mapspecs",
+            "mapspecs_as_strings",
+            "mapspec_names",
+            "mapspec_dimensions",
+            "mapspec_axes",
+        ):
+            self.__dict__.pop(name, None)
         for f in self.functions:
+            f.__dict__.pop("requires_mapping", None)
             if f.mapspec and at_least_tuple(f.output_name) != f.mapspec.output_names:
                 msg = (
                     f"The output_name of the function `{f}` does not match the output_names"
@@ -1662,6 +1685,8 @@ class Pipeline:
                 )
                 raise ValueError(msg)
         validate_consistent_axes(self.mapspecs(ordered=False))
+        if self._has_ragged_mapspecs:
+            validate_ragged_mapspecs(self.sorted_functions, self.output_to_func)
         self._autogen_mapspec_axes()
 
     @functools.cached_property
@@ -1740,7 +1765,11 @@ class Pipeline:
         root_args = self.topological_generations.root_args
         mapspecs = self.mapspecs(ordered=False)
         non_root_inputs = find_non_root_axes(mapspecs, root_args)
-        output_names = {at_least_tuple(f.output_name) for f in self.functions}
+        output_names = {
+            at_least_tuple(f.output_name)
+            for f in self.functions
+            if f.mapspec is None or f.mapspec.ragged_group is None
+        }
         multi_output_mapping = {n: names for names in output_names for n in names if len(names) > 1}
         replace_none_in_axes(mapspecs, non_root_inputs, multi_output_mapping)  # type: ignore[arg-type]
         return create_missing_mapspecs(self.functions, non_root_inputs)  # type: ignore[arg-type]
@@ -1759,6 +1788,7 @@ class Pipeline:
             Can be a comma-separated string to add multiple axes at once.
 
         """
+        reject_ragged(self.mapspecs(ordered=False), "`add_mapspec_axis`")
         self._autogen_mapspec_axes()
         for p in parameter:
             add_mapspec_axis(p, dims={}, axis=axis, functions=self.sorted_functions)

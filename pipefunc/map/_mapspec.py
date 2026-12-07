@@ -9,8 +9,8 @@ import functools
 import itertools
 import re
 from collections import defaultdict
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -48,6 +48,7 @@ class ArraySpec:
 
     name: str
     axes: tuple[str | None, ...]
+    _ragged_axis: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if "." in self.name:
@@ -63,8 +64,49 @@ class ArraySpec:
             raise ValueError(msg)
         for i in self.axes:
             if not (i is None or i.isidentifier()):
+                self._init_ragged_axis()
+                break
+
+    def _init_ragged_axis(self) -> None:
+        ragged_axis: int | None = None
+        for idx, i in enumerate(self.axes):
+            if i is None or i.isidentifier():
+                continue
+            if i.endswith("*") and i[:-1].isidentifier():
+                if ragged_axis is not None:
+                    msg = f"Nested ragged axes are not supported in `{self}`."
+                    raise NotImplementedError(msg)
+                ragged_axis = idx
+            else:
                 msg = f"Index name '{i}' is not a valid Python identifier."
                 raise ValueError(msg)
+        assert ragged_axis is not None
+        object.__setattr__(self, "_ragged_axis", ragged_axis)
+        if ragged_axis == 0:
+            msg = f"Ragged axis `{self.axes[0]}` in `{self}` requires at least one parent axis."
+            raise ValueError(msg)
+        if any(ax is None for ax in self.axes[:ragged_axis]):
+            msg = f"Slicing (':') a parent axis left of ragged axis in `{self}` is not supported."
+            raise NotImplementedError(msg)
+        if len(self.indices) != len(set(self.indices)):
+            msg = f"Repeated axis in ragged array spec `{self}` is not supported."
+            raise ValueError(msg)
+
+    @property
+    def ragged_axis(self) -> int | None:
+        """Return the axis index of the ragged axis, or ``None``."""
+        return self._ragged_axis
+
+    def __setstate__(self, state: list[Any]) -> None:
+        name, axes, *rest = state
+        ragged_axis = (
+            rest[0]
+            if rest
+            else next((k for k, a in enumerate(axes) if a and a.endswith("*")), None)
+        )
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "axes", axes)
+        object.__setattr__(self, "_ragged_axis", ragged_axis)
 
     def __str__(self) -> str:
         indices = (":" if x is None else x for x in self.axes)
@@ -116,6 +158,9 @@ class ArraySpec:
         ('x', 'y')
 
         """
+        _validate_axis_renames(
+            {ax: renames[ax] for ax in self.axes if ax is not None and ax in renames},
+        )
         new_axes = tuple(renames.get(ax, ax) if ax is not None else ax for ax in self.axes)
         return ArraySpec(self.name, new_axes)
 
@@ -136,20 +181,125 @@ class MapSpec:
     _is_generated: bool = False
 
     def __post_init__(self) -> None:
-        if any(x is None for x in self.outputs[0].axes):
-            msg = "Output array must have all axes indexed (no ':')."
-            raise ValueError(msg)
+        has_ragged = False
+        for o in self.outputs:
+            if o._ragged_axis is not None:
+                has_ragged = True
+                break
+        if not has_ragged:
+            for x in self.inputs:
+                if x._ragged_axis is not None:
+                    has_ragged = True
+                    break
 
-        if not all(x.indices == self.outputs[0].indices for x in self.outputs[1:]):
+        input_indices: set[str] = {index for x in self.inputs for index in x.indices}
+        if has_ragged:
+            output_indices = {i for x in self.outputs for i in x.indices}
+            self._validate_ragged(input_indices, output_indices)
+            first_nr = tuple(ax for ax in self.outputs[0].indices if not ax.endswith("*"))
+            same_outputs = all(
+                tuple(ax for ax in x.indices if not ax.endswith("*")) == first_nr
+                for x in self.outputs[1:]
+            )
+        else:
+            if None in self.outputs[0].axes:
+                msg = "Output array must have all axes indexed (no ':')."
+                raise ValueError(msg)
+            first_indices = self.outputs[0].indices
+            same_outputs = len(self.outputs) == 1 or all(
+                x.indices == first_indices for x in self.outputs[1:]
+            )
+            output_indices = set(first_indices)
+
+        if not same_outputs:
             msg = "All output arrays must have identical indices."
             raise ValueError(msg)
-
-        output_indices = set(self.outputs[0].indices)
-        input_indices: set[str] = {index for x in self.inputs for index in x.indices}
 
         if unused_indices := input_indices - output_indices:
             msg = f"Input arrays have indices that do not appear in the output: {unused_indices}"
             raise ValueError(msg)
+
+    def _validate_ragged(self, input_indices: set[str], output_indices: set[str]) -> None:
+        groups = {
+            x.axes[: x._ragged_axis + 1]
+            for x in (*self.inputs, *self.outputs)
+            if x._ragged_axis is not None
+        }
+        if len(groups) > 1:
+            msg = (
+                "All ragged arrays in a MapSpec must share the same parent axes and ragged axis "
+                "(leading broadcast axes are not supported)."
+            )
+            raise NotImplementedError(msg)
+        group = next(iter(groups))
+        parents, star = group[:-1], group[-1]
+        assert star is not None
+        base = star[:-1]
+        if base in input_indices or base in output_indices:
+            msg = f"Ragged axis '{star}' cannot also be used as regular axis '{base}'."
+            raise ValueError(msg)
+        if self.is_ragged_producer:
+            if not set(parents).issubset(input_indices):
+                msg = f"Ragged producer `{self}` must bind all parent axes {parents} from inputs."
+                raise NotImplementedError(msg)
+            for o in self.outputs:
+                expected = group if o.ragged_axis is not None else parents
+                if o.axes != expected:
+                    msg = f"Unsupported ragged producer output `{o}` in `{self}`."
+                    raise NotImplementedError(msg)
+        else:
+            for o in self.outputs:
+                if o.axes[: len(group)] != group:
+                    msg = (
+                        f"Ragged consumer output `{o}` must start with ragged group {group}; "
+                        "use ':' on the ragged axis for reductions, e.g. 'a[i, :] -> b[i]' "
+                        "(leading broadcast axes are not supported)."
+                    )
+                    raise NotImplementedError(msg)
+                if not set(o.axes[len(group) :]).issubset(input_indices):
+                    msg = f"Internal axes after ragged axis are not supported in `{o}`."
+                    raise NotImplementedError(msg)
+
+    @functools.cached_property
+    def ragged_group(self) -> tuple[str, ...] | None:
+        """Return ``(*parent_axes, ragged_axis)`` if this spec is ragged, else ``None``."""
+        for x in (*self.inputs, *self.outputs):
+            if (k := x.ragged_axis) is not None:
+                return x.axes[: k + 1]  # type: ignore[return-value]
+        return None
+
+    @functools.cached_property
+    def is_ragged_producer(self) -> bool:
+        """Return ``True`` if outputs introduce a ragged axis not present on inputs."""
+        return self.ragged_group is not None and all(x.ragged_axis is None for x in self.inputs)
+
+    @functools.cached_property
+    def lowered(self) -> MapSpec:
+        """Return the regular ``MapSpec`` in storage coordinates (``self`` if non-ragged)."""
+        group = self.ragged_group
+        if group is None:
+            return self
+        star = group[-1]
+        parents = set(group[:-1])
+        flat = star[:-1]
+        if self.is_ragged_producer:
+            outs = tuple(
+                ArraySpec(o.name, tuple(a for a in o.axes if a != star)) for o in self.outputs
+            )
+            return MapSpec(self.inputs, outs, self._is_generated)
+
+        def _low(x: ArraySpec) -> ArraySpec:
+            if star in x.axes:
+                return ArraySpec(x.name, (flat, *x.axes[len(group) :]))
+            if parents & set(x.axes):
+                return ArraySpec(x.name, (flat, *(a for a in x.axes if a not in parents)))
+            return x
+
+        return MapSpec(
+            tuple(_low(x) for x in self.inputs),
+            tuple(_low(x) for x in self.outputs),
+            self._is_generated,
+        )
 
     @property
     def input_names(self) -> tuple[str, ...]:
@@ -164,6 +314,10 @@ class MapSpec:
     @property
     def output_indices(self) -> tuple[str, ...]:
         """Return the index names of the output array."""
+        if len(self.outputs) > 1:
+            for o in self.outputs:
+                if o._ragged_axis is not None:
+                    return o.indices
         return self.outputs[0].indices  # All outputs have the same indices
 
     @functools.cached_property
@@ -331,6 +485,17 @@ class MapSpec:
             tuple(spec.rename_axes(renames) for spec in self.inputs),
             tuple(spec.rename_axes(renames) for spec in self.outputs),
         )
+
+
+def _validate_axis_renames(renames: dict[str, str]) -> None:
+    for old, new in renames.items():
+        if old.endswith("*") != new.endswith("*"):
+            suggestion = f"{new}*" if old.endswith("*") else new.rstrip("*")
+            msg = (
+                f"Cannot change raggedness when renaming axis '{old}' to '{new}'; "
+                f"use '{suggestion}' instead."
+            )
+            raise ValueError(msg)
 
 
 def _shape_to_key(shape: tuple[int, ...], linear_index: int) -> tuple[int, ...]:
