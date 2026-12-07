@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import functools
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 from adaptive import DataSaver, Learner1D, Learner2D, LearnerND
-from adaptive.types import Int
 
 from pipefunc._utils import at_least_tuple
 from pipefunc.map.adaptive import _validate_adaptive
@@ -14,8 +13,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pipefunc import Pipeline
-
-PointType: TypeAlias = tuple[Int, Any]
 
 
 def _adaptive_wrapper(
@@ -45,7 +42,7 @@ def to_adaptive_learner(
     loss_function: Callable[..., Any] | None = None,
     *,
     full_output: bool = False,
-) -> Learner1D | Learner2D | LearnerND:
+) -> Learner1D | Learner2D | LearnerND | DataSaver:
     """Create an adaptive learner in 1D, 2D, or ND from a ``pipeline.run`.
 
     Parameters
@@ -78,7 +75,8 @@ def to_adaptive_learner(
 
     Returns
     -------
-        A `Learner1D`, `Learner2D`, or `LearnerND` object.
+        A `Learner1D`, `Learner2D`, or `LearnerND`, wrapped in `DataSaver` if
+        `full_output` is True.
 
     """
     _validate_adaptive(pipeline, kwargs, adaptive_dimensions)
@@ -98,6 +96,7 @@ def to_adaptive_learner(
         full_output=full_output,
     )
     n = len(adaptive_dimensions)
+    learner: Learner1D | Learner2D | LearnerND
     if n == 1:
         learner = Learner1D(function, bounds[0], loss_per_interval=loss_function)
     elif n == 2:  # noqa: PLR2004
