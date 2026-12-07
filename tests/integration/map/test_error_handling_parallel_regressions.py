@@ -9,7 +9,8 @@ import pytest
 
 from pipefunc import Pipeline, pipefunc
 from pipefunc._widgets.progress_base import ProgressTrackerBase
-from pipefunc.exceptions import ErrorSnapshot
+from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
+from pipefunc.map._run import AsyncMap
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -217,6 +218,36 @@ async def test_map_async_continue_returns_per_index_outputs() -> None:
 
     outputs = result["y"].output
     _assert_expected_outputs(outputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+async def test_continue_preserves_indices_when_errors_are_routed_locally(
+    monkeypatch: pytest.MonkeyPatch,
+    run_async: bool,
+) -> None:
+    # Exercise Slurm's split between local errors and executor work without Slurm.
+    monkeypatch.setattr(
+        "pipefunc.map._run.should_filter_error_indices",
+        lambda _ex, eh: eh == "continue",
+    )
+
+    @pipefunc(output_name="z", mapspec="y[i] -> z[i]")
+    def double_again(y: int) -> int:
+        return 2 * y
+
+    pipeline = Pipeline([_double_or_fail, double_again])
+    inputs = {"x": [1, ERROR_INPUT, 3]}
+    run = pipeline.map_async if run_async else pipeline.map
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        result = run(inputs, executor=executor, error_handling="continue", chunksizes=2)
+        if isinstance(result, AsyncMap):
+            result = await result.task
+
+    first, middle, last = result["z"].output
+    assert first == 4
+    assert isinstance(middle, PropagatedErrorSnapshot)
+    assert last == 12
 
 
 @pipefunc(output_name="ynon")

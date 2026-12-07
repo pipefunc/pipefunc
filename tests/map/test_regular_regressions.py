@@ -8,6 +8,7 @@ import pytest
 
 from pipefunc import Pipeline, pipefunc
 from pipefunc.map._progress import Status
+from pipefunc.map._run import _update_status_if_needed
 
 if TYPE_CHECKING:
     from pipefunc._widgets.progress_headless import HeadlessProgressTracker
@@ -82,6 +83,21 @@ def test_regular_progress_counts_all_entries(monkeypatch: pytest.MonkeyPatch, tm
     assert status.n_total == len(inputs["x"])
     assert status.n_completed == len(inputs["x"])
     assert status.progress == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("existing", "missing", "total"), [([], [], 0), ([0], [1, 2], 3)])
+def test_progress_notifies_when_total_is_resolved(
+    existing: list[int],
+    missing: list[int],
+    total: int,
+) -> None:
+    status = Status(n_total=None)
+    updates: list[int | None] = []
+    status.add_update_callback(lambda: updates.append(status.n_total))
+
+    _update_status_if_needed(status, existing, missing)
+
+    assert updates == [total]
 
 
 @pytest.mark.skipif(not has_xarray, reason="xarray is not installed")
