@@ -188,8 +188,7 @@ class RunInfo:
         if self.run_folder is None:
             return
         path = self.path(self.run_folder)
-        directory = path.parent
-        directory.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
         del data["inputs"]  # Cannot serialize inputs
         del data["defaults"]  # or defaults
@@ -206,25 +205,7 @@ class RunInfo:
             data[key] = {_maybe_tuple_to_str(k): v for k, v in data[key].items()}
         data["run_folder"] = str(data["run_folder"].absolute())
         data["defaults_path"] = str(self.defaults_path.relative_to(self.run_folder))
-        existing_mode = None
-        with suppress(FileNotFoundError):
-            existing_mode = stat.S_IMODE(path.stat().st_mode)
-        tmp_path = directory / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-        tmp_file: TextIOWrapper | int
-        if existing_mode is None:
-            tmp_file = tmp_path.open("x")
-        else:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            tmp_file = os.open(tmp_path, flags, existing_mode)
-        try:
-            with os.fdopen(tmp_file, "w") if isinstance(tmp_file, int) else tmp_file as f:
-                if existing_mode is not None:
-                    tmp_path.chmod(existing_mode)  # Restore bits masked by the umask.
-                json.dump(data, f, indent=4)
-            tmp_path.replace(path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        _write_json_atomic(path, data)
 
     @classmethod
     def load(cls: type[RunInfo], run_folder: str | Path) -> RunInfo:
@@ -295,6 +276,28 @@ class RunInfo:
                     internal[name] = internal_shape_from_mask(new_shape, self.shape_masks[name])
         if has_updated:
             self.dump()
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    existing_mode = None
+    with suppress(FileNotFoundError):
+        existing_mode = stat.S_IMODE(path.stat().st_mode)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    tmp_file: TextIOWrapper | int
+    if existing_mode is None:
+        tmp_file = tmp_path.open("x")
+    else:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        tmp_file = os.open(tmp_path, flags, existing_mode)
+    try:
+        with os.fdopen(tmp_file, "w") if isinstance(tmp_file, int) else tmp_file as f:
+            if existing_mode is not None:
+                tmp_path.chmod(existing_mode)  # Restore bits masked by the umask.
+            json.dump(data, f, indent=4)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _handle_cleanup_deprecation(
