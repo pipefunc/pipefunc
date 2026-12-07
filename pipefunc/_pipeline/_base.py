@@ -1446,8 +1446,12 @@ class Pipeline:
             raise ValueError(msg)
         _validate_axis_renames(renames)
 
-        for f in self.functions:
-            f.update_mapspec_axes(renames)
+        renamed = [
+            (f, f.mapspec.rename_axes(renames)) for f in self.functions if f.mapspec is not None
+        ]
+        for f, mapspec in renamed:
+            f.mapspec = mapspec
+            f._clear_internal_cache()
 
         self._clear_internal_cache()
         self.validate()

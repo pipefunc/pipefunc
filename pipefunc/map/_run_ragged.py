@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from pipefunc import PipeFunc
+    from pipefunc._pipeline._types import OUTPUT_TYPE
 
     from ._mapspec import MapSpec
     from ._result import StoreType
@@ -101,6 +102,30 @@ class ParentView:
         return self.source[src[0] if len(src) == 1 else src]
 
 
+def _layout_mismatch_error(
+    output_name: OUTPUT_TYPE,
+    first_name: str,
+    first: RaggedLayout,
+    other_name: str,
+    other: RaggedLayout,
+) -> ValueError:
+    if first.parent_shape != other.parent_shape:
+        detail = f"`parent_shape` {first.parent_shape} != {other.parent_shape}"
+    else:
+        first_lengths, other_lengths = first.lengths, other.lengths
+        idx = tuple(int(i) for i in np.argwhere(first_lengths != other_lengths)[0])
+        parent_idx: int | tuple[int, ...] = idx[0] if len(idx) == 1 else idx
+        detail = (
+            f"length {int(first_lengths[idx])} != {int(other_lengths[idx])} "
+            f"at parent index {parent_idx}"
+        )
+    msg = (
+        f"Ragged inputs `{first_name}` and `{other_name}` of `{output_name}` "
+        f"do not share the same layout ({detail})."
+    )
+    return ValueError(msg)
+
+
 def wrap_inputs(func: PipeFunc, kwargs: dict[str, Any], run_info: RunInfo) -> None:
     """Wrap ragged and parent-joined inputs in lazy views (or materialize whole arrays)."""
     info = run_info.ragged
@@ -109,12 +134,19 @@ def wrap_inputs(func: PipeFunc, kwargs: dict[str, Any], run_info: RunInfo) -> No
     group = None if spec is None or spec.is_ragged_producer else spec.ragged_group
     layout: RaggedLayout | None = None
     if group is not None:
-        sources = {info[x.name].source for x in by_name.values() if x.ragged_axis is not None}
-        layouts = [run_info.ragged_layouts[s] for s in sources]
-        layout = layouts[0]
-        if any(lay != layout for lay in layouts[1:]):
-            msg = f"Ragged inputs of `{func.output_name}` do not share the same layout."
-            raise ValueError(msg)
+        assert spec is not None
+        first_name, *other_names = (x.name for x in spec.inputs if x.ragged_axis is not None)
+        layout = run_info.ragged_layouts[info[first_name].source]
+        for other_name in other_names:
+            other_layout = run_info.ragged_layouts[info[other_name].source]
+            if other_layout != layout:
+                raise _layout_mismatch_error(
+                    func.output_name,
+                    first_name,
+                    layout,
+                    other_name,
+                    other_layout,
+                )
     for p, value in kwargs.items():
         if p in func._bound:
             continue

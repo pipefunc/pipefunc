@@ -73,8 +73,8 @@ print(chunks.to_list())  # [['hello', 'world'], [], ['ragged', 'arrays']]
 | Input `mapspec` | Value passed to your function |
 |---|---|
 | `x[i, j*]` | One scalar/element along the ragged axis |
-| `x[i, :]` | 1-D `np.ndarray` containing parent `i`'s row |
-| `emb[i, :, k]` | 1-D `np.ndarray` row for parent `i` and broadcast index `k` |
+| `x[i, :]` | `np.ndarray` containing parent `i`'s row (1-D for scalar elements, N-D for array elements; `dtype=object` for Python objects) |
+| `emb[i, :, k]` | `np.ndarray` row for parent `i` and broadcast index `k` (1-D for scalar elements, N-D for array elements; `dtype=object` for Python objects) |
 | *(no `mapspec` / un-indexed)* | The full {class}`~pipefunc.RaggedArray` |
 
 ## `RaggedArray` API and Awkward Array Interop

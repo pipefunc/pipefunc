@@ -1128,10 +1128,50 @@ def test_runtime_guards_fixed_indices_internal_shapes_defaults_bounds_layouts_an
         return chunks + b
 
     p_zip = Pipeline([_split, _split_y, _zip_ab])
-    with pytest.raises(ValueError, match="do not share the same layout"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Ragged inputs `chunks` and `b` of `z` do not share the same layout "
+            r"\(length 2 != 1 at parent index 0\)\."
+        ),
+    ):
         p_zip.map({"x": [2, 1], "y": [1, 2]}, parallel=False, storage="dict")
-    with pytest.raises(ValueError, match="do not share the same layout"):
-        p_zip.map({"x": [2, 1], "y": [1, 3]}, parallel=False, storage="dict")
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Ragged inputs `chunks` and `b` of `z` do not share the same layout "
+            r"\(length 1 != 3 at parent index 1\)\."
+        ),
+    ):
+        p_zip.map({"x": [2, 1], "y": [2, 3]}, parallel=False, storage="dict")
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Ragged inputs `chunks` and `b` of `z` do not share the same layout "
+            r"\(`parent_shape` \(2,\) != \(3,\)\)\."
+        ),
+    ):
+        p_zip.map({"x": [2, 1], "y": [1, 1, 1]}, parallel=False, storage="dict")
+
+    @pipefunc_decorator(output_name="z2", mapspec="a[i, k, j*], b[i, k, j*] -> z2[i, k, j*]")
+    def _zip_2d(a: int, b: int) -> int:
+        return a + b
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Ragged inputs `a` and `b` of `z2` do not share the same layout "
+            r"\(length 1 != 2 at parent index \(1, 0\)\)\."
+        ),
+    ):
+        Pipeline([_zip_2d]).map(
+            {
+                "a": RaggedArray.from_nested([[[1, 2], [3]], [[4], [5, 6]]], parent_ndim=2),
+                "b": RaggedArray.from_nested([[[1, 2], [3]], [[4, 5], [6]]], parent_ndim=2),
+            },
+            parallel=False,
+            storage="dict",
+        )
 
     # Parent-joined dimension mismatch
     p_join = Pipeline([_split, _join_meta])
@@ -1811,26 +1851,46 @@ def test_ragged_axis_renames_and_diagnostics() -> None:
     with pytest.raises(ValueError, match="use 'x' instead"):
         _mk.update_mapspec_axes({"i": "x*"})
 
-    # Pipeline.update_mapspec_axes validates before mutating any function
-    p = Pipeline([_inc, _mk, _dbl])
-    before = [str(f.mapspec) for f in p.functions]
+    @pipefunc_decorator(output_name="total")
+    def _whole(d: RaggedArray) -> int:
+        return int(d.size)
+
+    # Pipeline.update_mapspec_axes validates all functions before mutating any function
+    p = Pipeline([_inc, _mk, _dbl, _whole])
+    before = [f.mapspec for f in p.functions]
     with pytest.raises(ValueError, match=r"use 'token\*' instead"):
         p.update_mapspec_axes({"i": "row", "j*": "token"})
-    assert [str(f.mapspec) for f in p.functions] == before
+    assert [f.mapspec for f in p.functions] == before
 
     with pytest.raises(ValueError, match="use 'row' instead"):
         p.update_mapspec_axes({"i": "row*"})
-    assert [str(f.mapspec) for f in p.functions] == before
+    assert [f.mapspec for f in p.functions] == before
+
+    with pytest.raises(
+        ValueError,
+        match=r"Ragged axis 'j\*' cannot also be used as regular axis 'j'",
+    ):
+        p.update_mapspec_axes({"i": "j"})
+    assert [f.mapspec for f in p.functions] == before
+
+    with pytest.raises(
+        ValueError,
+        match=r"Ragged axis 'x\*' cannot also be used as regular axis 'x'",
+    ):
+        p.update_mapspec_axes({"i": "x", "j*": "x*"})
+    assert [f.mapspec for f in p.functions] == before
 
     # Valid pipeline axis rename works end-to-end
     p.update_mapspec_axes({"i": "row", "j*": "token*"})
-    assert [str(f.mapspec) for f in p.functions] == [
+    assert [str(f.mapspec) if f.mapspec is not None else None for f in p.functions] == [
         "x[row] -> y[row]",
         "y[row] -> c[row, token*]",
         "c[row, token*] -> d[row, token*]",
+        None,
     ]
     res = p.map({"x": [1, 2]}, parallel=False, storage="dict")
     assert res["d"].output.to_list() == [[0, 2], [0, 2, 4]]
+    assert res["total"].output == 5
 
     # Improved diagnostics: reduction hint, iterable hint, layout_changed_error hint
     with pytest.raises(NotImplementedError, match="use ':' on the ragged axis for reductions"):

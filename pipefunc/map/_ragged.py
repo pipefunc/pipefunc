@@ -305,6 +305,7 @@ class RaggedArray:
     __hash__ = None  # type: ignore[assignment]
 
     def __reduce__(self) -> tuple[Any, tuple[np.ndarray, RaggedLayout]]:
+        # Pickles reference `_from_layout` & `RaggedLayout` by qualname; keep aliases if renamed.
         return (RaggedArray._from_layout, (self.values, self._layout))
 
     def __repr__(self) -> str:
