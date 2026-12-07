@@ -704,7 +704,7 @@ def _normalize_ragged_inputs(
         require_ragged_root(name, normalized)
         arr = RaggedArray.from_nested(normalized[name], parent_ndim=item.n_parents)
         normalized[name] = arr
-        layouts[name] = arr.layout
+        layouts[name] = arr._layout
     return normalized, layouts, info
 
 

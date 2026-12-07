@@ -141,16 +141,19 @@ def as_row(x: Any) -> Any:
         for k, v in enumerate(x):
             row[k] = v
         return row
-    msg = f"A ragged output must be a list, tuple, or ndarray per parent, got {type(x).__name__}."
+    msg = (
+        f"A ragged output must be a list, tuple, or ndarray per parent, "
+        f"got {type(x).__name__} (convert iterables with list(...))."
+    )
     raise TypeError(msg)
 
 
 class RaggedArray:
     """Flat CSR-backed container for variable-length (ragged) arrays."""
 
-    __slots__ = ("layout", "values")
+    __slots__ = ("_layout", "values")
 
-    def __init__(self, values: Any, lengths: npt.ArrayLike) -> None:
+    def __init__(self, values: Any, *, lengths: npt.ArrayLike) -> None:
         lengths_arr = np.asarray(lengths)
         if lengths_arr.ndim < 1:
             msg = "`lengths` must be at least 1-dimensional."
@@ -168,17 +171,17 @@ class RaggedArray:
             msg = f"`values` must be >= 1-D with first axis {layout.total}, got {arr.shape}."
             raise ValueError(msg)
         self.values: np.ndarray = arr
-        self.layout: RaggedLayout = layout
+        self._layout: RaggedLayout = layout
 
     @classmethod
     def _from_layout(cls, values: np.ndarray, layout: RaggedLayout) -> RaggedArray:
         obj = cls.__new__(cls)
         obj.values = values
-        obj.layout = layout
+        obj._layout = layout
         return obj
 
     @classmethod
-    def from_nested(cls, data: Any, parent_ndim: int = 1) -> RaggedArray:
+    def from_nested(cls, data: Any, *, parent_ndim: int = 1) -> RaggedArray:
         """Construct a ``RaggedArray`` from nested lists/tuples/ndarrays."""
         if parent_ndim < 1:
             msg = f"`parent_ndim` must be >= 1, got {parent_ndim}."
@@ -192,7 +195,7 @@ class RaggedArray:
         return cls._from_flat_rows(parent_shape, rows)
 
     @classmethod
-    def from_rows(cls, rows: np.ndarray) -> RaggedArray:
+    def _from_rows(cls, rows: np.ndarray) -> RaggedArray:
         data = np.ma.getdata(rows)
         return cls._from_flat_rows(data.shape, list(data.ravel()))
 
@@ -214,19 +217,19 @@ class RaggedArray:
 
     @property
     def offsets(self) -> npt.NDArray[np.int64]:
-        return self.layout.offsets
+        return self._layout.offsets
 
     @property
     def lengths(self) -> npt.NDArray[np.int64]:
-        return self.layout.lengths
+        return self._layout.lengths
 
     @property
     def parent_shape(self) -> tuple[int, ...]:
-        return self.layout.parent_shape
+        return self._layout.parent_shape
 
     @property
     def shape(self) -> tuple[int | None, ...]:
-        return (*self.layout.parent_shape, None, *self.values.shape[1:])
+        return (*self._layout.parent_shape, None, *self.values.shape[1:])
 
     @property
     def ndim(self) -> int:
@@ -241,7 +244,7 @@ class RaggedArray:
         return int(self.values.size)
 
     def __len__(self) -> int:
-        return self.layout.parent_shape[0]
+        return self._layout.parent_shape[0]
 
     def __getitem__(
         self,
@@ -258,26 +261,36 @@ class RaggedArray:
             msg = f"Index {key!r} out of bounds for `parent_shape={self.parent_shape}`."
             raise IndexError(msg)
         p = int(np.ravel_multi_index(tuple(norm), self.parent_shape))
-        o = self.layout.offsets
+        o = self._layout.offsets
         return self.values[o[p] : o[p + 1]]
 
-    def __iter__(self) -> Iterator[np.ndarray]:
-        o = self.layout.offsets
+    def iter_rows(self) -> Iterator[np.ndarray]:
+        """Yield all parent rows in flat C-order."""
+        o = self._layout.offsets
         for p in range(len(o) - 1):
             yield self.values[o[p] : o[p + 1]]
 
+    def __iter__(self) -> Iterator[np.ndarray]:
+        if len(self.parent_shape) > 1:
+            msg = (
+                "Iterating directly over a multi-parent RaggedArray is not supported; "
+                "use `.iter_rows()` for flat C-order rows."
+            )
+            raise NotImplementedError(msg)
+        return self.iter_rows()
+
     def to_list(self) -> list[Any]:
         """Convert to nested Python lists following ``parent_shape``."""
-        return _nest_rows([row.tolist() for row in self], self.parent_shape)
+        return _nest_rows([row.tolist() for row in self.iter_rows()], self.parent_shape)
 
     def astype(self, dtype: Any, *, copy: bool = True) -> RaggedArray:
         """Return a new ``RaggedArray`` with ``values`` cast to ``dtype``."""
-        return RaggedArray._from_layout(self.values.astype(dtype, copy=copy), self.layout)
+        return RaggedArray._from_layout(self.values.astype(dtype, copy=copy), self._layout)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RaggedArray):
             return NotImplemented
-        return self.layout == other.layout and _values_equal(self.values, other.values)
+        return self._layout == other._layout and _values_equal(self.values, other.values)
 
     def _pipefunc_is_equal(
         self,
@@ -285,14 +298,14 @@ class RaggedArray:
         elem_is_equal: Callable[..., bool | None],
         on_error: Literal["return_none", "raise"],
     ) -> bool | None:
-        if self.layout != other.layout:
+        if self._layout != other._layout:
             return False
         return _strict_values_equal(self.values, other.values, elem_is_equal, on_error)
 
     __hash__ = None  # type: ignore[assignment]
 
     def __reduce__(self) -> tuple[Any, tuple[np.ndarray, RaggedLayout]]:
-        return (RaggedArray._from_layout, (self.values, self.layout))
+        return (RaggedArray._from_layout, (self.values, self._layout))
 
     def __repr__(self) -> str:
         return (
@@ -472,7 +485,10 @@ def validate_parent_dims(
 
 def layout_changed_error(source: str) -> ValueError:
     """Return the standard error when a ragged layout changes during resume."""
-    msg = f"The ragged layout of `{source}` changed since the previous run; use `resume=False`."
+    msg = (
+        f"The ragged layout of `{source}` changed since the previous run; "
+        "use a new `run_folder` or `resume=False`."
+    )
     return ValueError(msg)
 
 

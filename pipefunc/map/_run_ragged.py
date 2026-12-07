@@ -74,7 +74,7 @@ class RaggedView:
 
     def materialize(self) -> RaggedArray:
         if self.rows:
-            return RaggedArray.from_rows(self.source.to_array())
+            return RaggedArray._from_rows(self.source.to_array())
         src = self.source
         values = np.ma.getdata(src.to_array()) if hasattr(src, "to_array") else src
         return RaggedArray._from_layout(values, self.layout)
@@ -210,7 +210,7 @@ def finish_ragged(
     if result is None:
         return None
     if lengths is not None:
-        return tuple(RaggedArray.from_rows(r) if k in ragged else r for k, r in enumerate(result))
+        return tuple(RaggedArray._from_rows(r) if k in ragged else r for k, r in enumerate(result))
     layout = run_info.ragged_layouts[source]
     return tuple(
         RaggedArray._from_layout(r, layout) if k in ragged else r for k, r in enumerate(result)

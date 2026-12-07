@@ -21,7 +21,7 @@ class Shapes(NamedTuple):
 
 
 def _ragged_or_array_shape(value: Any, name: str) -> tuple[int, ...]:
-    return (value.layout.total,) if isinstance(value, RaggedArray) else array_shape(value, name)
+    return (value._layout.total,) if isinstance(value, RaggedArray) else array_shape(value, name)
 
 
 def _input_shapes_and_masks(
@@ -83,7 +83,7 @@ def map_shapes(
     if has_ragged:
         info = ragged_info(pipeline.mapspecs())
         layouts = {
-            n: inputs[n].layout for n in info if n in inputs and isinstance(inputs[n], RaggedArray)
+            n: inputs[n]._layout for n in info if n in inputs and isinstance(inputs[n], RaggedArray)
         }
         ragged = (info, layouts)
     for func in mapspec_funcs:

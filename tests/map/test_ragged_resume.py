@@ -291,7 +291,7 @@ def test_full_and_partial_resume_and_layout_mismatch(tmp_path: Path) -> None:
 
     # Resume with CHANGED producer layout -> ValueError ("use `resume=False`")
     shutil.rmtree(rf / "outputs" / "chunks")
-    with pytest.raises(ValueError, match="use `resume=False`"):
+    with pytest.raises(ValueError, match="use a new `run_folder` or `resume=False`"):
         p.map(
             {"x": [1, 0, 3]},
             run_folder=rf,
@@ -492,7 +492,7 @@ def test_refused_producer_resume_does_not_mutate_storage(
         if mode == "process"
         else contextlib.nullcontext()
     )
-    with pytest.raises(ValueError, match="use `resume=False`"), cm as ex:
+    with pytest.raises(ValueError, match="use a new `run_folder` or `resume=False`"), cm as ex:
         p.map(
             {"x": [2, 0]},
             run_folder=rf,
@@ -522,7 +522,7 @@ def test_refused_producer_resume_dynamic_parent_shape_change(tmp_path: Path) -> 
     for f in (rf / "outputs" / "c").glob("*.pickle"):
         f.unlink()
 
-    with pytest.raises(ValueError, match="use `resume=False`"):
+    with pytest.raises(ValueError, match="use a new `run_folder` or `resume=False`"):
         p.map(
             {"n": 3},
             run_folder=rf,
@@ -591,7 +591,7 @@ def test_refused_resume_dynamic_parent_preserves_run_info_and_outputs(
     # Delete ONLY dynamic parent output; keep producer & consumer cells intact.
     (rf / "outputs" / "x.cloudpickle").unlink()
 
-    with pytest.raises(ValueError, match="use `resume=False`"):
+    with pytest.raises(ValueError, match="use a new `run_folder` or `resume=False`"):
         p.map(
             {"n": new_n},
             run_folder=rf,
@@ -636,7 +636,7 @@ def test_refused_resume_ragged_parent_rank_mismatch(tmp_path: Path) -> None:
     # Overwrite saved layout with wrong parent_shape rank (2, 1) instead of (2,)
     RaggedLayout.from_lengths((2, 1), [1, 2]).save(rf / "ragged_layouts" / "c.npz")
 
-    with pytest.raises(ValueError, match="use `resume=False`"):
+    with pytest.raises(ValueError, match="use a new `run_folder` or `resume=False`"):
         p.map(
             {"x": [1, 2]},
             run_folder=rf,
@@ -703,7 +703,7 @@ def test_refused_resume_two_dynamic_parents_preserves_run_info_until_all_validat
 
     # Keep x1 intact (resolves first!), delete x2, resume with changed n2=3 -> must refuse without touching disk
     (rf / "outputs" / "x2.cloudpickle").unlink()
-    with pytest.raises(ValueError, match="use `resume=False`"):
+    with pytest.raises(ValueError, match="use a new `run_folder` or `resume=False`"):
         p.map(
             {"n1": 2, "n2": 3},
             run_folder=rf,
@@ -792,8 +792,8 @@ def test_resume_rejects_changed_structured_dtype_root_input(tmp_path: Path) -> N
 
     p = Pipeline([_read_field])
     rf = tmp_path / "struct_resume"
-    ra_x = RaggedArray(np.array([(1,), (2,)], dtype=[("x", "i4")]), [2])
-    ra_y = RaggedArray(np.array([(1,), (2,)], dtype=[("y", "i4")]), [2])
+    ra_x = RaggedArray(np.array([(1,), (2,)], dtype=[("x", "i4")]), lengths=[2])
+    ra_y = RaggedArray(np.array([(1,), (2,)], dtype=[("y", "i4")]), lengths=[2])
 
     res1 = p.map({"docs": ra_x}, run_folder=rf, parallel=False, storage="file_array")
     assert res1["y"].output.to_list() == [[1, 2]]
@@ -858,11 +858,11 @@ def test_resume_rejects_ragged_root_type_and_dtype_changes(
             )
 
     rf_typed = tmp_path / f"typed_{storage}"
-    ra_int = RaggedArray(np.array([1, 2], dtype=np.int64), [1, 1])
+    ra_int = RaggedArray(np.array([1, 2], dtype=np.int64), lengths=[1, 1])
     p.map({"docs": ra_int}, run_folder=rf_typed, parallel=False, storage=storage)
     for changed in (
-        RaggedArray(np.array([True, True], dtype=bool), [1, 1]),
-        RaggedArray(np.array([1.0, 2.0], dtype=np.float64), [1, 1]),
+        RaggedArray(np.array([True, True], dtype=bool), lengths=[1, 1]),
+        RaggedArray(np.array([1.0, 2.0], dtype=np.float64), lengths=[1, 1]),
     ):
         with pytest.raises(ValueError, match="do not match previous run"):
             p.map(
@@ -897,9 +897,18 @@ def test_ragged_is_equal_trailing_shape_and_broken_eq_resume(tmp_path: Path) -> 
 
     assert is_equal(_Proxy(), _Proxy()) is True
     assert is_equal(RaggedArray.from_nested([[], []]), RaggedArray.from_nested([[], []])) is True
-    assert is_equal(RaggedArray(np.ones((2, 2)), [2]), RaggedArray(np.ones((2, 3)), [2])) is False
     assert (
-        is_equal(RaggedArray(np.array([1, 2]), [1, 1]), RaggedArray(np.array([1, 2]), [2, 0]))
+        is_equal(
+            RaggedArray(np.ones((2, 2)), lengths=[2]),
+            RaggedArray(np.ones((2, 3)), lengths=[2]),
+        )
+        is False
+    )
+    assert (
+        is_equal(
+            RaggedArray(np.array([1, 2]), lengths=[1, 1]),
+            RaggedArray(np.array([1, 2]), lengths=[2, 0]),
+        )
         is False
     )
     assert (

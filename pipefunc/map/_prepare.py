@@ -229,7 +229,7 @@ def _normalize_dropped_ragged_inputs(
     for k in dropped:
         require_ragged_root(k, inputs)
     return {
-        k: RaggedArray.from_nested(v, orig_ragged[k].n_parents) if k in dropped else v
+        k: RaggedArray.from_nested(v, parent_ndim=orig_ragged[k].n_parents) if k in dropped else v
         for k, v in inputs.items()
     }
 

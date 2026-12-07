@@ -74,7 +74,7 @@ def _load_ragged_output(name: str, raw: Any, run_info: RunInfo) -> Any:
         raise ValueError(msg)
     data = np.ma.getdata(loaded)
     if info.rows:
-        return RaggedArray.from_rows(data)
+        return RaggedArray._from_rows(data)
     assert layout is not None
     return RaggedArray._from_layout(data, layout)
 

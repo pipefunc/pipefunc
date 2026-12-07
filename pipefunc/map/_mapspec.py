@@ -158,6 +158,9 @@ class ArraySpec:
         ('x', 'y')
 
         """
+        _validate_axis_renames(
+            {ax: renames[ax] for ax in self.axes if ax is not None and ax in renames},
+        )
         new_axes = tuple(renames.get(ax, ax) if ax is not None else ax for ax in self.axes)
         return ArraySpec(self.name, new_axes)
 
@@ -248,8 +251,9 @@ class MapSpec:
             for o in self.outputs:
                 if o.axes[: len(group)] != group:
                     msg = (
-                        f"Ragged consumer output `{o}` must start with ragged group {group} "
-                        "(leading broadcast axes and ragged reductions are not supported)."
+                        f"Ragged consumer output `{o}` must start with ragged group {group}; "
+                        "use ':' on the ragged axis for reductions, e.g. 'a[i, :] -> b[i]' "
+                        "(leading broadcast axes are not supported)."
                     )
                     raise NotImplementedError(msg)
                 if not set(o.axes[len(group) :]).issubset(input_indices):
@@ -481,6 +485,17 @@ class MapSpec:
             tuple(spec.rename_axes(renames) for spec in self.inputs),
             tuple(spec.rename_axes(renames) for spec in self.outputs),
         )
+
+
+def _validate_axis_renames(renames: dict[str, str]) -> None:
+    for old, new in renames.items():
+        if old.endswith("*") != new.endswith("*"):
+            suggestion = f"{new}*" if old.endswith("*") else new.rstrip("*")
+            msg = (
+                f"Cannot change raggedness when renaming axis '{old}' to '{new}'; "
+                f"use '{suggestion}' instead."
+            )
+            raise ValueError(msg)
 
 
 def _shape_to_key(shape: tuple[int, ...], linear_index: int) -> tuple[int, ...]:

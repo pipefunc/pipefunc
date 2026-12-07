@@ -198,7 +198,7 @@ def test_as_row_valid_types() -> None:
 
 
 def test_ragged_array_construction_api_and_methods() -> None:
-    ra = RaggedArray([10, 20, 30, 40], [2, 0, 2])
+    ra = RaggedArray([10, 20, 30, 40], lengths=[2, 0, 2])
     assert ra.parent_shape == (3,)
     assert ra.shape == (3, None)
     assert ra.ndim == 2
@@ -212,6 +212,7 @@ def test_ragged_array_construction_api_and_methods() -> None:
     assert ra[-1].tolist() == [30, 40]
     assert ra[np.int64(2)].tolist() == [30, 40]
     assert [row.tolist() for row in ra] == [[10, 20], [], [30, 40]]
+    assert [row.tolist() for row in ra.iter_rows()] == [[10, 20], [], [30, 40]]
     assert ra.to_list() == [[10, 20], [], [30, 40]]
 
     cast = ra.astype(np.float64)
@@ -221,25 +222,31 @@ def test_ragged_array_construction_api_and_methods() -> None:
     assert "RaggedArray(shape=(3, None), lengths=[2, 0, 2]" in repr(ra)
 
     # Inhomogeneous list values fall back to 1-D object array
-    inhom = RaggedArray([[1, 2], [3]], [1, 1])
+    inhom = RaggedArray([[1, 2], [3]], lengths=[1, 1])
     assert inhom.dtype == object
     assert inhom.to_list() == [[[1, 2]], [[3]]]
 
     # Existing ndarray values kept directly
     vals = np.arange(6, dtype=np.float32).reshape(3, 2)
-    ra2d = RaggedArray(vals, [1, 2])
+    ra2d = RaggedArray(vals, lengths=[1, 2])
     assert ra2d.values is vals
     assert ra2d.shape == (2, None, 2)
     assert ra2d.ndim == 3
     assert ra2d.size == 6
 
+    # Keyword-only lengths and parent_ndim
+    with pytest.raises(TypeError):
+        RaggedArray([1, 2], [2])  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        RaggedArray.from_nested([[1]], 1)  # type: ignore[misc]
+
     # Constructor validation
     with pytest.raises(ValueError, match="at least 1-dimensional"):
-        RaggedArray([1, 2], 2)
+        RaggedArray([1, 2], lengths=2)
     with pytest.raises(ValueError, match="first axis"):
-        RaggedArray([1, 2, 3], [1, 1])
+        RaggedArray([1, 2, 3], lengths=[1, 1])
     with pytest.raises(ValueError, match="first axis"):
-        RaggedArray(np.array(5), [0])
+        RaggedArray(np.array(5), lengths=[0])
 
     # Indexing errors
     with pytest.raises(TypeError, match="integer index"):
@@ -283,6 +290,9 @@ def test_ragged_array_from_nested_and_equality() -> None:
     assert r2[1, 1].tolist() == [4, 5, 6]
     assert r2[-1, -2].tolist() == [3]
     assert r2.to_list() == [[[1, 2], []], [[3], [4, 5, 6]]]
+    assert [row.tolist() for row in r2.iter_rows()] == [[1, 2], [], [3], [4, 5, 6]]
+    with pytest.raises(NotImplementedError, match=r"\.iter_rows\(\)"):
+        iter(r2)
 
     # Empty 2-parent list and empty 2-parent ndarray
     r2_empty = RaggedArray.from_nested([], parent_ndim=2)
@@ -301,11 +311,11 @@ def test_ragged_array_from_nested_and_equality() -> None:
         RaggedArray.from_nested(np.array(42))
 
     # Equality edge cases: NaN, nested ndarrays, shape mismatch, value mismatch, non-RaggedArray
-    a_nan = RaggedArray(np.array([1.0, np.nan]), [2])
-    b_nan = RaggedArray(np.array([1.0, np.nan], dtype=object), [2])
+    a_nan = RaggedArray(np.array([1.0, np.nan]), lengths=[2])
+    b_nan = RaggedArray(np.array([1.0, np.nan], dtype=object), lengths=[2])
     assert a_nan == b_nan
-    assert a_nan == RaggedArray(np.array([1.0, np.nan]), [2])
-    assert a_nan != RaggedArray(np.array([1.0, 2.0], dtype=object), [2])
+    assert a_nan == RaggedArray(np.array([1.0, np.nan]), lengths=[2])
+    assert a_nan != RaggedArray(np.array([1.0, 2.0], dtype=object), lengths=[2])
 
     a_arr = RaggedArray.from_nested([[np.array([1, 2])]])
     b_arr = RaggedArray.from_nested([[np.array([1, 2])]])
@@ -314,7 +324,7 @@ def test_ragged_array_from_nested_and_equality() -> None:
     assert a_arr == b_arr
     assert a_arr != c_arr
     assert a_arr != d_scalar
-    assert RaggedArray(np.ones((2, 2)), [2]) != RaggedArray(np.ones((2, 3)), [2])
+    assert RaggedArray(np.ones((2, 2)), lengths=[2]) != RaggedArray(np.ones((2, 3)), lengths=[2])
     assert r1.__eq__([[1, 2], [], [3]]) is NotImplemented
     assert (r1 == [[1, 2], [], [3]]) is False
 
@@ -327,8 +337,14 @@ def test_ragged_array_equality_dtypes_and_mixed_rows() -> None:
     assert rs1.dtype.kind == "U"
     assert rs1 == rs2
     assert rs1 != rs3
-    rdt1 = RaggedArray(np.array([np.datetime64("2025-01-01"), np.datetime64("NaT", "D")]), [2])
-    rdt2 = RaggedArray(np.array([np.datetime64("2025-01-01"), np.datetime64("NaT", "D")]), [2])
+    rdt1 = RaggedArray(
+        np.array([np.datetime64("2025-01-01"), np.datetime64("NaT", "D")]),
+        lengths=[2],
+    )
+    rdt2 = RaggedArray(
+        np.array([np.datetime64("2025-01-01"), np.datetime64("NaT", "D")]),
+        lengths=[2],
+    )
     assert rdt1 == rdt2
 
     # Mixed-dtype ndarray rows fall back to dtype=object without coercion; empty rows don't coerce
@@ -1387,11 +1403,11 @@ def test_masked_array_rows_rejected_and_unmasked_normalized(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="Masked arrays with masked entries"):
         RaggedArray.from_nested([masked])
     with pytest.raises(ValueError, match="Masked arrays with masked entries"):
-        RaggedArray(masked, [2])
+        RaggedArray(masked, lengths=[2])
     with pytest.raises(ValueError, match="Masked arrays with masked entries"):
-        RaggedArray([masked], [1])
+        RaggedArray([masked], lengths=[1])
     with pytest.raises(ValueError, match="Masked arrays with masked entries"):
-        RaggedArray((masked,), [1])
+        RaggedArray((masked,), lengths=[1])
 
     # Producer returning masked row must fail BEFORE writing to file_array storage
     @pipefunc_decorator(output_name="c", mapspec="x[i] -> c[i, j*]")
@@ -1409,9 +1425,9 @@ def test_masked_array_rows_rejected_and_unmasked_normalized(tmp_path: Path) -> N
     assert not list((rf / "outputs" / "c").glob("*.pickle"))
 
     # Unmasked MaskedArray normalized to plain ndarray consistently everywhere
-    ra_init = RaggedArray(unmasked, [2])
+    ra_init = RaggedArray(unmasked, lengths=[2])
     assert type(ra_init.values) is np.ndarray
-    ra_list_init = RaggedArray([unmasked], [1])
+    ra_list_init = RaggedArray([unmasked], lengths=[1])
     assert type(ra_list_init.values) is np.ndarray
     assert ra_list_init.to_list() == [[[5, 99]]]
     ra_nested = RaggedArray.from_nested([unmasked, np.ma.array([7], mask=[False])])
@@ -1643,10 +1659,10 @@ def test_locally_bound_param_sharing_ragged_name_skipped() -> None:
 def test_ragged_array_equality_structured_dtypes() -> None:
     dt_x = np.dtype([("x", "i4")])
     dt_y = np.dtype([("y", "i4")])
-    a1 = RaggedArray(np.array([(1,), (2,)], dtype=dt_x), [2])
-    a2 = RaggedArray(np.array([(1,), (2,)], dtype=dt_x), [2])
-    a3 = RaggedArray(np.array([(1,), (3,)], dtype=dt_x), [2])
-    b = RaggedArray(np.array([(1,), (2,)], dtype=dt_y), [2])
+    a1 = RaggedArray(np.array([(1,), (2,)], dtype=dt_x), lengths=[2])
+    a2 = RaggedArray(np.array([(1,), (2,)], dtype=dt_x), lengths=[2])
+    a3 = RaggedArray(np.array([(1,), (3,)], dtype=dt_x), lengths=[2])
+    b = RaggedArray(np.array([(1,), (2,)], dtype=dt_y), lengths=[2])
 
     assert a1 == a2
     assert a1 != a3
@@ -1755,8 +1771,69 @@ def test_ragged_array_subclass_rejected_for_reducer_only_auto_subpipeline() -> N
     p = Pipeline([_split, _red])
     with pytest.raises(NotImplementedError, match="non-starred mapspec input"):
         p.map(
-            {"chunks": _SubRagged([1, 2, 3], [2, 1])},
+            {"chunks": _SubRagged([1, 2, 3], lengths=[2, 1])},
             auto_subpipeline=True,
             parallel=False,
             storage="dict",
         )
+
+
+def test_ragged_axis_renames_and_diagnostics() -> None:
+    # Valid ragged-to-ragged rename across ArraySpec, MapSpec, PipeFunc, and Pipeline
+    spec = ArraySpec("a", ("i", "j*"))
+    assert spec.rename_axes({"j*": "token*"}).axes == ("i", "token*")
+    ms = MapSpec.from_string("x[i] -> a[i, j*]")
+    assert str(ms.rename_axes({"j*": "token*"})) == "x[i] -> a[i, token*]"
+
+    @pipefunc_decorator(output_name="y", mapspec="x[i] -> y[i]")
+    def _inc(x: int) -> int:
+        return x + 1
+
+    @pipefunc_decorator(output_name="c", mapspec="y[i] -> c[i, j*]")
+    def _mk(y: int) -> list[int]:
+        return list(range(y))
+
+    @pipefunc_decorator(output_name="d", mapspec="c[i, j*] -> d[i, j*]")
+    def _dbl(c: int) -> int:
+        return c * 2
+
+    _mk.update_mapspec_axes({"j*": "tok*"})
+    assert str(_mk.mapspec) == "y[i] -> c[i, tok*]"
+    _mk.update_mapspec_axes({"tok*": "j*"})
+
+    # Kind-changing renames fail with suggested spelling on ArraySpec / MapSpec / PipeFunc
+    with pytest.raises(ValueError, match=r"use 'token\*' instead"):
+        spec.rename_axes({"j*": "token"})
+    with pytest.raises(ValueError, match="use 'x' instead"):
+        spec.rename_axes({"i": "x*"})
+    with pytest.raises(ValueError, match=r"use 'token\*' instead"):
+        ms.rename_axes({"j*": "token"})
+    with pytest.raises(ValueError, match="use 'x' instead"):
+        _mk.update_mapspec_axes({"i": "x*"})
+
+    # Pipeline.update_mapspec_axes validates before mutating any function
+    p = Pipeline([_inc, _mk, _dbl])
+    before = [str(f.mapspec) for f in p.functions]
+    with pytest.raises(ValueError, match=r"use 'token\*' instead"):
+        p.update_mapspec_axes({"i": "row", "j*": "token"})
+    assert [str(f.mapspec) for f in p.functions] == before
+
+    with pytest.raises(ValueError, match="use 'row' instead"):
+        p.update_mapspec_axes({"i": "row*"})
+    assert [str(f.mapspec) for f in p.functions] == before
+
+    # Valid pipeline axis rename works end-to-end
+    p.update_mapspec_axes({"i": "row", "j*": "token*"})
+    assert [str(f.mapspec) for f in p.functions] == [
+        "x[row] -> y[row]",
+        "y[row] -> c[row, token*]",
+        "c[row, token*] -> d[row, token*]",
+    ]
+    res = p.map({"x": [1, 2]}, parallel=False, storage="dict")
+    assert res["d"].output.to_list() == [[0, 2], [0, 2, 4]]
+
+    # Improved diagnostics: reduction hint, iterable hint, layout_changed_error hint
+    with pytest.raises(NotImplementedError, match="use ':' on the ragged axis for reductions"):
+        MapSpec.from_string("a[i, j*] -> b[i]")
+    with pytest.raises(TypeError, match=r"convert iterables with list\(\.\.\.\)"):
+        as_row(x for x in range(2))

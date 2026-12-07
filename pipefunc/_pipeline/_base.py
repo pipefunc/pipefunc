@@ -39,6 +39,7 @@ from pipefunc.exceptions import ErrorSnapshot, UnusedParametersError
 from pipefunc.lazy import _LazyFunction, task_graph
 from pipefunc.map._mapspec import (
     MapSpec,
+    _validate_axis_renames,
     mapspec_axes,
     mapspec_dimensions,
     validate_consistent_axes,
@@ -1443,6 +1444,7 @@ class Pipeline:
             unknown = set(renames.keys()) - current_axes
             msg = f"Unknown axes to rename: {unknown}. Available axes: {current_axes}"
             raise ValueError(msg)
+        _validate_axis_renames(renames)
 
         for f in self.functions:
             f.update_mapspec_axes(renames)
