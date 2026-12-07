@@ -5,6 +5,48 @@ If it is out of date, please run
 
 GITHUB_TOKEN=$(gh auth token) uv run .github/generate-release-notes.py
 
+## v0.94.0 (2026-12-07)
+
+### ✨ Enhancements
+
+- Add native ragged array support ([#1014](https://github.com/pipefunc/pipefunc/pull/1014))
+
+### 🐛 Bug Fixes
+
+- Fix map chunk result ordering, eager empty-map completion, atomic RunInfo writes, and deferred progress notification ([#1013](https://github.com/pipefunc/pipefunc/pull/1013))
+- Lazily initialize Zarr storage arrays for dynamic shapes and partial resume ([#1012](https://github.com/pipefunc/pipefunc/pull/1012))
+
+### 📝 Other
+
+- Fix learner typing with PEP 561 adaptive ([#1015](https://github.com/pipefunc/pipefunc/pull/1015))
+
+### 📊 Stats
+
+- `.md`: +154 lines, -0 lines
+- `.py`: +4984 lines, -130 lines
+
+## v0.93.5 (2026-12-04)
+
+### 📝 Other
+
+- Do not mutate the left operand in MultiSweep.combine and + ([#1009](https://github.com/pipefunc/pipefunc/pull/1009))
+
+### 📦 Dependencies
+
+- ⬆️ Update astral-sh/setup-uv action to v10.4.2 ([#1008](https://github.com/pipefunc/pipefunc/pull/1008))
+- ⬆️ Update thehanimo/pr-title-checker action to v2 ([#991](https://github.com/pipefunc/pipefunc/pull/991))
+- ⬆️ Update astral-sh/setup-uv action to v10.4.1 ([#1006](https://github.com/pipefunc/pipefunc/pull/1006))
+
+### 📚 Documentation
+
+- Update `CHANGELOG.md` until v0.93.4 ([#1007](https://github.com/pipefunc/pipefunc/pull/1007))
+
+### 📊 Stats
+
+- `.yml`: +4 lines, -4 lines
+- `.md`: +184 lines, -5 lines
+- `.py`: +21 lines, -5 lines
+
 ## v0.93.4 (2026-12-01)
 
 ### Closed Issues
