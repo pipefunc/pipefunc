@@ -34,22 +34,26 @@ downstream consumers dispatch across all elements in a single parallel batch.
 import numpy as np
 from pipefunc import Pipeline, RaggedArray, pipefunc
 
+
 @pipefunc(output_name="chunks", mapspec="doc[i] -> chunks[i, j*]")
 def split_doc(doc: str) -> list[str]:
     return doc.split()
+
 
 @pipefunc(output_name="emb", mapspec="chunks[i, j*], scale[k] -> emb[i, j*, k]")
 def embed(chunks: str, scale: int) -> int:
     return len(chunks) * scale
 
+
 @pipefunc(output_name="summary", mapspec="emb[i, :, k] -> summary[i, k]")
 def summarize(emb: np.ndarray) -> int:
     return int(np.asarray(emb).sum())
 
+
 pipeline = Pipeline([split_doc, embed, summarize])
 results = pipeline.map({"doc": ["hello world", "", "ragged arrays"], "scale": [1, 10]})
 chunks: RaggedArray = results["chunks"].output
-print(chunks.shape)      # (3, None)
+print(chunks.shape)  # (3, None)
 print(chunks.to_list())  # [['hello', 'world'], [], ['ragged', 'arrays']]
 ```
 
@@ -99,7 +103,7 @@ print(chunks.to_list())  # [['hello', 'world'], [], ['ragged', 'arrays']]
 import awkward as ak
 
 emb: RaggedArray = results["emb"].output
-ak_emb = ak.unflatten(emb.astype(int).values, emb.lengths)       # single-parent, typed numeric
+ak_emb = ak.unflatten(emb.astype(int).values, emb.lengths)  # single-parent, typed numeric
 ak_chunks = ak.unflatten(chunks.values.tolist(), chunks.lengths)  # single-parent, dtype=object
 ```
 
