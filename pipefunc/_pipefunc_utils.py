@@ -28,13 +28,17 @@ def handle_pipefunc_error(
     if is_installed("rich"):
         import rich
 
+        # Non-UTF-8 streams (e.g. redirected output on Windows) cannot encode the symbols
+        utf = rich.get_console().encoding.lower().startswith("utf")
+        boom, arrow = ("💥 ", "↓ ") if utf else ("", "")
+
         rich.print(
-            "\n💥 [bold red]Error snapshot attached![/bold red]\n"
+            f"\n{boom}[bold red]Error snapshot attached![/bold red]\n"
             " Use [yellow]`pipeline.error_snapshot`[/yellow] to debug:\n"
             " [dim][yellow]`.reproduce()`[/yellow], [yellow]`.kwargs`[/yellow], "
             "[yellow]`.save_to_file()`[/yellow], [yellow]`.function`[/yellow], "
             "or just [yellow]`print()`[/yellow] it.[/dim]\n"
-            " [dim italic]↓ Scroll down to see the full traceback.[/dim italic]",
+            f" [dim italic]{arrow}Scroll down to see the full traceback.[/dim italic]",
         )
 
     handle_error(e, func, kwargs)
