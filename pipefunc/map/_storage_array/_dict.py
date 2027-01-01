@@ -235,7 +235,9 @@ class DictArray(StorageBase):
         path = self._path()
         if not path.exists():
             return
-        self._dict = load(path)
+        data = load(path)
+        self._dict.clear()
+        self._dict.update(data)
 
     @property
     def dump_in_subprocess(self) -> bool:

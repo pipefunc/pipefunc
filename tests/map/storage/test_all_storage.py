@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import importlib.util
-from typing import TYPE_CHECKING
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing.managers import DictProxy
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pytest
 
+from pipefunc import Pipeline, pipefunc
 from pipefunc._utils import prod
+from pipefunc.map import load_outputs
 from pipefunc.map._storage_array._base import (
     StorageBase,
     get_storage_class,
     iterate_shape_indices,
     select_by_mask,
 )
-from pipefunc.map._storage_array._dict import DictArray
+from pipefunc.map._storage_array._dict import DictArray, SharedMemoryDictArray
 from pipefunc.map._storage_array._file import FileArray
 
 if TYPE_CHECKING:
@@ -656,3 +660,87 @@ def test_size_one_with_internal_shape(storage_id, tmp_path: Path) -> None:
     for i in range(*internal_shape):
         for j in range(*shape):
             assert np.array_equal(y_original[i, j], y_new[i, j])
+
+
+def test_shared_memory_dict_load_preserves_proxy_and_subprocess_writes(tmp_path: Path) -> None:
+    arr = SharedMemoryDictArray(tmp_path, shape=(2,))
+    arr.dump((0,), 11)
+    arr.persist()
+
+    reloaded = SharedMemoryDictArray(tmp_path, shape=(2,))
+    proxy = reloaded._dict
+    assert isinstance(proxy, DictProxy)
+
+    with ProcessPoolExecutor(max_workers=1) as executor:
+        executor.submit(SharedMemoryDictArray.dump, reloaded, (1,), 21).result()
+
+    out = reloaded.to_array()
+    assert not np.ma.is_masked(out)
+    assert out.tolist() == [11, 21]
+
+    # Explicit reload replaces in-memory entries while keeping the same DictProxy
+    reloaded.load()
+    assert reloaded._dict is proxy
+    assert reloaded[0] == 11
+    assert reloaded[1] is np.ma.masked
+
+
+def test_dict_array_load_updates_mapping_in_place(tmp_path: Path) -> None:
+    arr = DictArray(tmp_path, shape=(2,))
+    arr.dump((0,), 10)
+    arr.persist()
+
+    mapping: dict[tuple[int, ...], Any] = {(1,): 99}
+    reloaded = DictArray(tmp_path, shape=(2,), mapping=mapping)
+    assert reloaded._dict is mapping
+    assert mapping == {(0,): 10}
+
+
+@pytest.mark.parametrize("scheduling_strategy", ["generation", "eager"])
+def test_shared_memory_dict_parallel_resume(
+    tmp_path: Path,
+    scheduling_strategy: Literal["generation", "eager"],
+) -> None:
+    @pipefunc(output_name="y", mapspec="x[i] -> y[i]")
+    def add_one(x: int) -> int:
+        return x + 1
+
+    @pipefunc(output_name="z", mapspec="y[i] -> z[i]")
+    def times_two(y: int) -> int:
+        return y * 2
+
+    pipeline = Pipeline([add_one, times_two])
+    inputs = {"x": [10, 20, 30]}
+    run_folder = tmp_path / scheduling_strategy
+
+    with ProcessPoolExecutor(max_workers=2) as executor:
+        pipeline.map(
+            inputs,
+            run_folder=run_folder,
+            storage="shared_memory_dict",
+            parallel=True,
+            executor=executor,
+            fixed_indices={"i": 0},
+            scheduling_strategy=scheduling_strategy,
+        )
+        results = pipeline.map(
+            inputs,
+            run_folder=run_folder,
+            storage="shared_memory_dict",
+            parallel=True,
+            executor=executor,
+            resume=True,
+            scheduling_strategy=scheduling_strategy,
+        )
+
+    assert results["y"].output.tolist() == [11, 21, 31]
+    assert results["z"].output.tolist() == [22, 42, 62]
+    assert isinstance(results["y"].store, SharedMemoryDictArray)
+    assert isinstance(results["y"].store._dict, DictProxy)
+
+    loaded_y = load_outputs("y", run_folder=run_folder)
+    loaded_z = load_outputs("z", run_folder=run_folder)
+    assert not np.ma.is_masked(loaded_y)
+    assert not np.ma.is_masked(loaded_z)
+    assert loaded_y.tolist() == [11, 21, 31]
+    assert loaded_z.tolist() == [22, 42, 62]
