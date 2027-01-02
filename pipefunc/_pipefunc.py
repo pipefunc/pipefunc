@@ -45,7 +45,7 @@ from pipefunc._utils import (
 from pipefunc.cache import compute_function_hash
 from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 from pipefunc.lazy import evaluate_lazy
-from pipefunc.map._mapspec import ArraySpec, MapSpec, mapspec_axes
+from pipefunc.map._mapspec import ArraySpec, MapSpec, _mapspec_axes_with_slices
 from pipefunc.map._run import _EVALUATED_RESOURCES
 from pipefunc.resources import Resources
 from pipefunc.typing import NoAnnotation, safe_get_type_hints
@@ -1429,7 +1429,7 @@ class NestedPipeFunc(PipeFunc):
         if all(m is None for m in mapspecs):
             return None
         _validate_combinable_mapspecs(mapspecs)
-        axes = mapspec_axes(mapspecs)  # type: ignore[arg-type]
+        axes = _mapspec_axes_with_slices(mapspecs)  # type: ignore[arg-type]
         return MapSpec(
             tuple(ArraySpec(n, axes[n]) for n in sorted(self.parameters) if n in axes),
             tuple(ArraySpec(n, axes[n]) for n in sorted(at_least_tuple(self.output_name))),

@@ -5,6 +5,7 @@ import re
 import numpy as np
 import pytest
 
+from pipefunc import Pipeline, pipefunc
 from pipefunc.map._mapspec import (
     ArraySpec,
     MapSpec,
@@ -12,6 +13,7 @@ from pipefunc.map._mapspec import (
     _parse_indexed_arrays,
     array_mask,
     array_shape,
+    mapspec_axes,
     shape_to_strides,
     trace_dependencies,
     validate_consistent_axes,
@@ -612,3 +614,80 @@ def test_mapspec_rename_axes():
     # Verify that the renamed spec still works correctly
     assert renamed.output_indices == ("a", "b", "c")
     assert renamed.external_indices == ("a", "b", "c")
+
+
+def test_mapspec_axes_with_sliced_dimensions():
+    ms_leading = MapSpec.from_string("a[:, j] -> b[j]")
+    assert mapspec_axes([ms_leading]) == {"a": ("j",), "b": ("j",)}
+
+    ms_interior = MapSpec.from_string("a[i, :, j] -> b[i, j]")
+    assert mapspec_axes([ms_interior]) == {"a": ("i", "j"), "b": ("i", "j")}
+
+    ms_multi_leading = MapSpec.from_string("a[:, :, k] -> b[k]")
+    assert mapspec_axes([ms_multi_leading]) == {"a": ("k",), "b": ("k",)}
+
+    ms_trailing = MapSpec.from_string("a[i, :] -> b[i]")
+    assert mapspec_axes([ms_trailing]) == {"a": ("i",), "b": ("i",)}
+
+    ms_all_sliced = MapSpec.from_string("a[:], b[i] -> c[i]")
+    assert mapspec_axes([ms_all_sliced]) == {"a": (), "b": ("i",), "c": ("i",)}
+
+    merged = [
+        MapSpec.from_string("a[i, :, k] -> b[i, k]"),
+        MapSpec.from_string("a[:, j, :] -> c[j]"),
+    ]
+    assert mapspec_axes(merged) == {"a": ("i", "j", "k"), "b": ("i", "k"), "c": ("j",)}
+
+    @pipefunc(output_name="b", mapspec="a[:, j] -> b[j]")
+    def col_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p = Pipeline([col_sum])
+    assert p.mapspec_axes == {"a": ("j",), "b": ("j",)}
+    assert p.independent_axes_in_mapspecs("b") == {"j"}
+    p.update_mapspec_axes({"j": "col"})
+    assert p.mapspec_axes == {"a": ("col",), "b": ("col",)}
+    assert str(p["b"].mapspec) == "a[:, col] -> b[col]"
+
+    @pipefunc(output_name="c", mapspec="a[:], b[i] -> c[i]")
+    def add_all(a: np.ndarray, b: float) -> float:
+        return float(np.sum(a)) + b
+
+    p_all = Pipeline([add_all])
+    assert p_all.mapspec_axes == {"a": (), "b": ("i",), "c": ("i",)}
+    assert p_all.independent_axes_in_mapspecs("c") == {"i"}
+
+
+def test_mapspec_axes_with_slices_positions():
+    from pipefunc.map._mapspec import _mapspec_axes_with_slices
+
+    assert _mapspec_axes_with_slices([MapSpec.from_string("a[:, j] -> b[j]")]) == {
+        "a": (None, "j"),
+        "b": ("j",),
+    }
+    assert _mapspec_axes_with_slices([MapSpec.from_string("a[i, :, j] -> b[i, j]")]) == {
+        "a": ("i", None, "j"),
+        "b": ("i", "j"),
+    }
+    assert _mapspec_axes_with_slices([MapSpec.from_string("a[:, :, k] -> b[k]")]) == {
+        "a": (None, None, "k"),
+        "b": ("k",),
+    }
+    assert _mapspec_axes_with_slices([MapSpec.from_string("a[i, :] -> b[i]")]) == {
+        "a": ("i", None),
+        "b": ("i",),
+    }
+    assert _mapspec_axes_with_slices([MapSpec.from_string("a[:], b[i] -> c[i]")]) == {
+        "a": (None,),
+        "b": ("i",),
+        "c": ("i",),
+    }
+    merged = [
+        MapSpec.from_string("a[i, :, k] -> b[i, k]"),
+        MapSpec.from_string("a[:, j, :] -> c[j]"),
+    ]
+    assert _mapspec_axes_with_slices(merged) == {
+        "a": ("i", "j", "k"),
+        "b": ("i", "k"),
+        "c": ("j",),
+    }

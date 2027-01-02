@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from pipefunc import Pipeline, pipefunc
 from pipefunc.map._mapspec import ArraySpec, MapSpec
 from pipefunc.map._run import _mask_fixed_axes
 
@@ -123,3 +124,66 @@ def test_fixed_index_with_2d_internal_shape() -> None:
     result = _mask_fixed_axes(fixed_indices, mapspec, shape, shape_mask)  # type: ignore[arg-type]
     assert isinstance(result, np.flatiter)
     assert list(result) == [False, False, True, False, False]
+
+
+def test_fixed_indices_with_leading_and_interior_slices() -> None:
+    @pipefunc(output_name="b", mapspec="a[:, j] -> b[j]")
+    def col_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p_lead = Pipeline([col_sum])
+    a = np.arange(10, dtype=float).reshape(2, 5)
+    res = p_lead.map({"a": a}, fixed_indices={"j": 3}, parallel=False, storage="dict")
+    assert res["b"].output.tolist() == [None, None, None, float(a[:, 3].sum()), None]
+
+    # Axis 0 has length 10 while axis 1 ("j") has length 5; j=5 must raise IndexError
+    a_tall = np.arange(50, dtype=float).reshape(10, 5)
+    with pytest.raises(IndexError, match="out of bounds"):
+        p_lead.map({"a": a_tall}, fixed_indices={"j": 5}, parallel=False, storage="dict")
+
+    @pipefunc(output_name="b", mapspec="a[i, :, j] -> b[i, j]")
+    def mid_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p_mid = Pipeline([mid_sum])
+    a3 = np.arange(24, dtype=float).reshape(2, 3, 4)
+    res_mid = p_mid.map({"a": a3}, fixed_indices={"j": 3}, parallel=False, storage="dict")
+    assert res_mid["b"].output[:, 3].tolist() == a3[:, :, 3].sum(axis=1).tolist()
+    assert all(x is None for x in res_mid["b"].output[:, :3].flat)
+
+    # Partial reduction with interior slice: only axis "i" is reduced by f2, not "k"
+    @pipefunc(output_name="b", mapspec="a[i, :, k] -> b[i, k]")
+    def f1(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    @pipefunc(output_name="c", mapspec="a[:, :, k] -> c[k]")
+    def f2(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p_part = Pipeline([f1, f2])
+    res_part = p_part.map({"a": a3}, fixed_indices={"k": 3}, parallel=False, storage="dict")
+    assert res_part["c"].output[3] == float(a3[:, :, 3].sum())
+    with pytest.raises(ValueError, match="Axis `i` in `a` is reduced"):
+        p_part.map({"a": a3}, fixed_indices={"i": 0}, parallel=False, storage="dict")
+
+    # Full reduction of a leading-sliced input rejects fixing its named axis
+    @pipefunc(output_name="total")
+    def full_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p_full = Pipeline([col_sum, full_sum])
+    with pytest.raises(ValueError, match="Axis `j` in `a` is reduced"):
+        p_full.map({"a": a}, fixed_indices={"j": 0}, parallel=False, storage="dict")
+
+    @pipefunc(output_name="c", mapspec="a[:], b[i] -> c[i]")
+    def add_all(a: np.ndarray, b: float) -> float:
+        return float(np.sum(a)) + b
+
+    p_all = Pipeline([add_all])
+    res_all = p_all.map(
+        {"a": np.array([1.0, 2.0, 3.0]), "b": [10.0, 20.0]},
+        fixed_indices={"i": 1},
+        parallel=False,
+        storage="dict",
+    )
+    assert res_all["c"].output.tolist() == [None, 26.0]
