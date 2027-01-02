@@ -2,6 +2,7 @@ import inspect
 import re
 
 import networkx as nx
+import numpy as np
 import pytest
 
 from pipefunc import ErrorSnapshot, NestedPipeFunc, PipeFunc, Pipeline, VariantPipeline, pipefunc
@@ -895,3 +896,41 @@ def test_wrapping_pipefunc_with_scope_in_nested_pipefunc() -> None:
     assert y.name == "y"
     assert y.default is inspect.Parameter.empty
     assert y.annotation is inspect.Parameter.empty
+
+
+@pytest.mark.parametrize(
+    ("spec1", "spec2", "expected_combined", "shape"),
+    [
+        ("a[i, :] -> b[i]", "b[i] -> c[i]", "a[i, :] -> b[i], c[i]", (2, 5)),
+        ("a[:, j] -> b[j]", "b[j] -> c[j]", "a[:, j] -> b[j], c[j]", (2, 5)),
+        (
+            "a[i, :, j] -> b[i, j]",
+            "b[i, j] -> c[i, j]",
+            "a[i, :, j] -> b[i, j], c[i, j]",
+            (2, 3, 4),
+        ),
+    ],
+)
+def test_nested_pipefunc_with_sliced_mapspec(
+    spec1: str,
+    spec2: str,
+    expected_combined: str,
+    shape: tuple[int, ...],
+) -> None:
+    @pipefunc(output_name="b", mapspec=spec1)
+    def reduce_slice(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    @pipefunc(output_name="c", mapspec=spec2)
+    def double(b: float) -> float:
+        return 2.0 * b
+
+    a = np.arange(int(np.prod(shape)), dtype=float).reshape(shape)
+    p_orig = Pipeline([reduce_slice, double])
+    expected = p_orig.map({"a": a}, parallel=False, storage="dict")["c"].output
+
+    p_nested = p_orig.copy()
+    p_nested.nest_funcs(["b", "c"])
+    assert str(p_nested["c"].mapspec) == expected_combined
+    actual = p_nested.map({"a": a}, parallel=False, storage="dict")["c"].output
+    np.testing.assert_array_equal(actual, expected)

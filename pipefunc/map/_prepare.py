@@ -8,7 +8,7 @@ from pipefunc._pipeline._pydantic import maybe_pydantic_model_to_dict
 from pipefunc._utils import at_least_tuple, ensure_output_names_set, is_running_in_ipynb
 
 from ._adaptive_scheduler_slurm_executor import validate_slurm_executor
-from ._mapspec import validate_consistent_axes
+from ._mapspec import _mapspec_axes_with_slices, validate_consistent_axes
 from ._progress import init_tracker
 from ._ragged import RaggedArray, RaggedInfo, ragged_info, require_ragged_root
 from ._result import ResultDict
@@ -261,13 +261,16 @@ def _validate_fixed_indices(
     if fixed_indices is None:
         return
     extra = set(fixed_indices)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_with_slices(pipeline.mapspecs())
     for parameter, axes_ in axes.items():
         for axis in axes_:
-            if axis in fixed_indices:
+            if axis is not None and axis in fixed_indices:
                 extra.discard(axis)
         if parameter in inputs:
-            key = tuple(fixed_indices.get(axis, slice(None)) for axis in axes_)
+            key = tuple(
+                fixed_indices.get(axis, slice(None)) if axis is not None else slice(None)
+                for axis in axes_
+            )
             if len(key) == 1:
                 key = key[0]  # type: ignore[assignment]
             try:
@@ -291,11 +294,11 @@ def _reduced_axes(pipeline: Pipeline) -> dict[str, set[str]]:
     # TODO: check the overlap between this an `independent_axes_in_mapspecs`.
     # It might be that this function could be used instead.
     reduced_axes: dict[str, set[str]] = defaultdict(set)
-    axes = pipeline.mapspec_axes
+    axes = _mapspec_axes_with_slices(pipeline.mapspecs())
     for name in pipeline.mapspec_names:
         for func in pipeline.functions:
             if _is_parameter_reduced_by_function(func, name):
-                reduced_axes[name].update(axes[name])
+                reduced_axes[name].update(ax for ax in axes[name] if ax is not None)
             elif _is_parameter_partially_reduced_by_function(func, name):
                 _axes = _get_partially_reduced_axes(func, name, axes)
                 reduced_axes[name].update(_axes)
@@ -318,8 +321,10 @@ def _is_parameter_partially_reduced_by_function(func: PipeFunc, name: str) -> bo
 def _get_partially_reduced_axes(
     func: PipeFunc,
     name: str,
-    axes: dict[str, tuple[str, ...]],
+    axes: dict[str, tuple[str | None, ...]],
 ) -> tuple[str, ...]:
     assert func.mapspec is not None
     spec = next(spec for spec in func.mapspec.inputs if spec.name == name)
-    return tuple(ax for ax, spec_ax in zip(axes[name], spec.axes) if spec_ax is None)
+    return tuple(
+        ax for ax, spec_ax in zip(axes[name], spec.axes) if spec_ax is None and ax is not None
+    )

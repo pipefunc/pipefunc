@@ -655,3 +655,50 @@ def test_unhashable_types() -> None:
     assert df.x.tolist() == xs
     assert df.y.tolist() == [1, 2, 3]
     assert df.z.tolist() == [1, 2, 3]
+
+
+def test_to_xarray_leading_and_interior_slices() -> None:
+    @pipefunc(output_name="b", mapspec="a[:, j] -> b[j]")
+    def col_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    a = np.arange(10, dtype=float).reshape(2, 5)
+    p_lead = Pipeline([col_sum])
+    r_lead = p_lead.map({"a": a}, parallel=False, storage="dict")
+    ds_lead = r_lead.to_xarray()
+    assert ds_lead["b"].dims == ("j",)
+    np.testing.assert_array_equal(ds_lead["b"].values, a.sum(axis=0))
+    assert ds_lead.coords["a"].dims == ("j",)
+    assert ds_lead.coords["a"].shape == (5,)
+    for j in range(5):
+        np.testing.assert_array_equal(ds_lead.coords["a"].to_numpy()[j], a[:, j])
+
+    @pipefunc(output_name="b", mapspec="a[i, :, j] -> b[i, j]")
+    def mid_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    a3 = np.arange(24, dtype=float).reshape(2, 3, 4)
+    p_mid = Pipeline([mid_sum])
+    r_mid = p_mid.map({"a": a3}, parallel=False, storage="dict")
+    ds_mid = r_mid.to_xarray()
+    assert ds_mid["b"].dims == ("i", "j")
+    np.testing.assert_array_equal(ds_mid["b"].values, a3.sum(axis=1))
+    assert ds_mid.coords["a"].dims == ("i", "j")
+    assert ds_mid.coords["a"].shape == (2, 4)
+    for i in range(2):
+        for j in range(4):
+            np.testing.assert_array_equal(ds_mid.coords["a"].to_numpy()[i, j], a3[i, :, j])
+
+    @pipefunc(output_name="c", mapspec="a[:], b[i] -> c[i]")
+    def add_all(a: np.ndarray, b: float) -> float:
+        return float(np.sum(a)) + b
+
+    p_all = Pipeline([add_all])
+    r_all = p_all.map(
+        {"a": np.array([1.0, 2.0, 3.0]), "b": [10.0, 20.0]},
+        parallel=False,
+        storage="dict",
+    )
+    ds_all = r_all.to_xarray()
+    assert ds_all["c"].dims == ("i",)
+    np.testing.assert_array_equal(ds_all["c"].values, np.array([16.0, 26.0]))

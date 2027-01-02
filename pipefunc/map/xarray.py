@@ -15,7 +15,7 @@ import xarray as xr
 from pipefunc._utils import infer_shape
 
 from ._load import load_outputs, maybe_load_data
-from ._mapspec import MapSpec, mapspec_axes, trace_dependencies
+from ._mapspec import MapSpec, _mapspec_axes_with_slices, mapspec_axes, trace_dependencies
 from ._run_info import RunInfo
 from ._run_ragged import reject_ragged
 
@@ -113,6 +113,7 @@ def _xarray(
     all_dependencies = trace_dependencies(mapspecs)
     target_dependencies = all_dependencies.get(output_name, {})
     axes_mapping = mapspec_axes(mapspecs)
+    full_axes_mapping = _mapspec_axes_with_slices(mapspecs)
     coord_mapping: dict[tuple[str, ...], dict[str, list[Any]]] = defaultdict(
         lambda: defaultdict(list),
     )
@@ -128,7 +129,7 @@ def _xarray(
             continue
 
         array = _maybe_to_array(array)
-        array = _reshape_if_needed(array, name, axes_mapping)
+        array = _reshape_if_needed(array, name, full_axes_mapping)
         if axes == axes_mapping[name]:
             coord_mapping[axes][name].append(array)
 
@@ -152,7 +153,7 @@ def _xarray(
 
     data = data_loader(output_name)
     data = _maybe_to_array(data)
-    data = _reshape_if_needed(data, output_name, axes_mapping)
+    data = _reshape_if_needed(data, output_name, full_axes_mapping)
 
     return xr.DataArray(data, coords=coords, dims=axes_mapping[output_name], name=output_name)
 
@@ -169,15 +170,24 @@ def _maybe_to_array(x: Any) -> np.ndarray | Any:
     return arr
 
 
-def _reshape_if_needed(array: Any, name: str, axes_mapping: dict[str, tuple[str, ...]]) -> Any:
-    """Reshape N-D array to match mapspec dimensionality using object arrays."""
-    dims = axes_mapping.get(name)
-    if not isinstance(array, np.ndarray) or not dims or array.ndim <= len(dims):
+def _reshape_if_needed(
+    array: Any,
+    name: str,
+    full_axes_mapping: dict[str, tuple[str | None, ...]],
+) -> Any:
+    """Reshape N-D array to match mapspec named-axis dimensionality using object arrays."""
+    full_dims = full_axes_mapping.get(name)
+    if not isinstance(array, np.ndarray) or not full_dims:
         return array
-    expected_shape = array.shape[: len(dims)]
+    named_positions = [i for i, ax in enumerate(full_dims) if ax is not None]
+    if len(named_positions) == len(full_dims) and array.ndim <= len(full_dims):
+        return array
+    expected_shape = tuple(array.shape[i] for i in named_positions)
     new_array = np.empty(expected_shape, dtype=object)
     for index in np.ndindex(expected_shape):
-        new_array[index] = array[index]
+        idx_iter = iter(index)
+        full_index = tuple(slice(None) if ax is None else next(idx_iter) for ax in full_dims)
+        new_array[index] = array[full_index]
     return new_array
 
 

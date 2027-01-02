@@ -557,3 +557,39 @@ def test_adaptive_run_dynamic_internal_shape():
 
     assert len(learner.data) == 10
     assert learner.to_numpy().shape == (10, 2)
+
+
+def test_iterate_axes_with_leading_and_interior_slices() -> None:
+    from pipefunc.map.adaptive import _maybe_iterate_axes
+
+    @pipefunc(output_name="b", mapspec="a[:, j] -> b[j]")
+    def col_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p_lead = Pipeline([col_sum])
+    a = np.arange(10, dtype=float).reshape(2, 5)
+    assert list(
+        _maybe_iterate_axes(
+            p_lead,
+            {"a": a},
+            None,
+            split_independent_axes=True,
+            internal_shapes=None,
+        ),
+    ) == [{"j": j} for j in range(5)]
+
+    @pipefunc(output_name="b", mapspec="a[i, :, j] -> b[i, j]")
+    def mid_sum(a: np.ndarray) -> float:
+        return float(np.sum(a))
+
+    p_mid = Pipeline([mid_sum])
+    a3 = np.arange(24, dtype=float).reshape(2, 3, 4)
+    assert list(
+        _maybe_iterate_axes(
+            p_mid,
+            {"a": a3},
+            None,
+            split_independent_axes=True,
+            internal_shapes=None,
+        ),
+    ) == [{"i": i, "j": j} for i in range(2) for j in range(4)]

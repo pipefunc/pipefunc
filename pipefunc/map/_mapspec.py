@@ -634,15 +634,27 @@ def mapspec_dimensions(mapspecs: list[MapSpec]) -> dict[str, int]:
     }
 
 
-def mapspec_axes(mapspecs: list[MapSpec]) -> dict[str, tuple[str, ...]]:
-    """Return the axes for each array parameter in the pipeline."""
-    axes: dict[str, dict[int, str]] = defaultdict(dict)
+def _mapspec_axes_with_slices(mapspecs: list[MapSpec]) -> dict[str, tuple[str | None, ...]]:
+    """Return the axes for each array parameter, preserving ``None`` for sliced dimensions."""
+    axes: dict[str, dict[int, str]] = {}
+    ranks: dict[str, int] = {}
     for mapspec in mapspecs:
         for arrayspec in itertools.chain(mapspec.inputs, mapspec.outputs):
+            name = arrayspec.name
+            axes.setdefault(name, {})
+            ranks[name] = max(ranks.get(name, 0), arrayspec.rank)
             for i, axis in enumerate(arrayspec.axes):
                 if axis is not None:
-                    axes[arrayspec.name][i] = axis
-    return {name: tuple(dct[i] for i in range(len(dct))) for name, dct in axes.items()}
+                    axes[name][i] = axis
+    return {name: tuple(axes[name].get(i) for i in range(ranks[name])) for name in axes}
+
+
+def mapspec_axes(mapspecs: list[MapSpec]) -> dict[str, tuple[str, ...]]:
+    """Return the axes for each array parameter in the pipeline."""
+    return {
+        name: tuple(ax for ax in axes if ax is not None)
+        for name, axes in _mapspec_axes_with_slices(mapspecs).items()
+    }
 
 
 def _validate_shapes(
