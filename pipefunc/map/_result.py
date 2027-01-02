@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 import numpy as np
 
 from pipefunc._utils import pandas_to_polars, requires
+from pipefunc.exceptions import ErrorSnapshot, PropagatedErrorSnapshot
 
+from ._ragged import RaggedArray
 from ._storage_array._base import StorageBase
 
 if TYPE_CHECKING:
@@ -95,6 +97,14 @@ class ResultDict(dict[str, Result]):
             if output_name not in self._pipeline.mapspec_names:
                 continue  # not an array
             if _is_np_subdtype(annotation):
+                if _contains_error_snapshot(result[output_name].output):
+                    warnings.warn(
+                        f"Could not cast output '{output_name}' to {annotation}"
+                        " because it contains error snapshots. Leaving as original dtype.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    continue
                 if not inplace:  # avoid modifying the original if inplace=False
                     result[output_name] = copy.deepcopy(result[output_name])
 
@@ -191,6 +201,15 @@ class ResultDict(dict[str, Result]):
             return pandas_to_polars(df)
         msg = f"Unknown backend '{backend}'. Expected 'pandas' or 'polars'."  # pragma: no cover
         raise ValueError(msg)  # pragma: no cover
+
+
+def _contains_error_snapshot(output: Any) -> bool:
+    arr = output.values if isinstance(output, RaggedArray) else output  # noqa: PD011
+    return (
+        isinstance(arr, np.ndarray)
+        and arr.dtype == object
+        and any(isinstance(v, (ErrorSnapshot, PropagatedErrorSnapshot)) for v in arr.flat)
+    )
 
 
 def _is_np_subdtype(annotation: Any) -> bool:
